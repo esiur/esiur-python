@@ -46,8 +46,13 @@ class EpServer:
         parser: ParserConfiguration | None = None,
         authentication_provider: AuthenticationProvider | None = None,
         encryption_providers: Iterable[EncryptionProvider] = (),
+        inline_tensor_limit: int = 0,
     ) -> None:
         self.warehouse = warehouse
+        #: A tensor above this many bytes is sent to every peer as a head, the tensor without
+        #: its elements, for a node that wants cheap attaches whatever the peers allow. 0, the
+        #: default, leaves the decision to the limits each peer advertised.
+        self.inline_tensor_limit = inline_tensor_limit
         if authentication_provider is not None:
             warehouse.register_authentication_provider(authentication_provider)
         for provider in encryption_providers:
@@ -74,6 +79,7 @@ class EpServer:
         parser: ParserConfiguration | None = None,
         authentication_provider: AuthenticationProvider | None = None,
         encryption_providers: Iterable[EncryptionProvider] = (),
+        inline_tensor_limit: int = 0,
     ) -> EpServer:
         """Create a server and start listening (``port=0`` picks a free port; see :attr:`port`).
 
@@ -87,6 +93,7 @@ class EpServer:
             parser=parser,
             authentication_provider=authentication_provider,
             encryption_providers=encryption_providers,
+            inline_tensor_limit=inline_tensor_limit,
         )
         await server.add_listener(transport, host, port)
         return server
@@ -144,6 +151,7 @@ class EpServer:
             allow_unauthorized=self.allow_unauthorized,
             authentication_timeout=self.authentication_timeout,
             warehouse=self.warehouse,
+            inline_tensor_limit=self.inline_tensor_limit,
         )
         connection.start_responder_handshake()  # wait for the peer's Initialize
         connection.assign(socket)

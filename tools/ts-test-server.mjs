@@ -1,6 +1,6 @@
 // Starts a real esiur-ts EpServer (WebSocket) for the interop tests: it bundles the esiur-ts SOURCE
 // with esbuild, serves two resources (sys/greeter, sys/other) that refer to each other and one with a
-// tensor property (sys/model), prints {"port": ..., "greeterId": ..., "otherId": ...} on one
+// tensor property (sys/model) and one with tensors above the node's inlineTensorLimit (sys/large), prints {"port": ..., "greeterId": ..., "otherId": ...} on one
 // line, and runs until stdin closes.
 // Usage: node tools/ts-test-server.mjs [path-to-esiur-ts]
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -16,7 +16,7 @@ import { EpServer } from "${root}/src/protocol/EpServer.ts";
 import { Warehouse } from "${root}/src/resource/Warehouse.ts";
 import { MemoryStore } from "${root}/src/stores/MemoryStore.ts";
 import { Resource } from "${root}/src/resource/Resource.ts";
-import { Export, AutoDelivered, event, type EventSource } from "${root}/src/resource/decorators.ts";
+import { Export, AutoDelivered, RegionWritable, event, type EventSource } from "${root}/src/resource/decorators.ts";
 import { t } from "${root}/src/data/descriptors.ts";
 import { Tensor } from "${root}/src/data/Tensor.ts";
 import { Ruling } from "${root}/src/security/permissions/Ruling.ts";
@@ -95,6 +95,31 @@ class Model extends Resource {
   }
 }
 
+// Tensors of 65536 bytes, above the inlineTensorLimit of this node: they reach a client as heads.
+// weights accepts region writes (unless refusal is set), fixed does not.
+class Large extends Resource {
+  @Export(t.tensor(t.f32, [64, 256])) @RegionWritable() accessor weights = Large.initial();
+  @Export(t.tensor(t.f32, [64, 256])) accessor fixed = Large.initial();
+  @Export(t.string) accessor refusal = "";
+  @Export(t.i32) accessor writes = 0;
+
+  static initial(): Tensor {
+    return new Tensor(t.f32, [64, 256], Float32Array.from({ length: 64 * 256 }, (_, i) => i));
+  }
+  onRegionWriting(name: string): void {
+    if (this.refusal) throw new Error(this.refusal);
+    this.writes++;
+  }
+  @Export(t.void) reset(): void {
+    this.refusal = "";
+    this.weights = Large.initial();
+  }
+  @Export(t.void, [t.i32, t.i32, t.f32]) fillRows(row: number, count: number, value: number): void {
+    (this.weights.data as Float32Array).fill(value, row * 256, (row + count) * 256);
+    this.instance!.modifiedRegion("weights", [row, 0], [count, 256]);
+  }
+}
+
 const warehouse = new Warehouse();
 warehouse.registerManager(new AllowAll() as never, true);
 warehouse.registerAuthenticationProvider(new Accounts());
@@ -103,11 +128,13 @@ await warehouse.put("sys", new MemoryStore());
 const greeter = await warehouse.put("sys/greeter", new Greeter());
 const other = await warehouse.put("sys/other", new Greeter());
 await warehouse.put("sys/model", new Model());
+await warehouse.put("sys/large", new Large());
 await warehouse.open();
 // Two resources that refer to each other.
 greeter.partner = other;
 other.partner = greeter;
-const server = await EpServer.listen({ port: 0, host: "127.0.0.1", warehouse });
+// 4096 bytes: the 24-byte tensors of sys/model stay inline, those of sys/large become heads.
+const server = await EpServer.listen({ port: 0, host: "127.0.0.1", warehouse, inlineTensorLimit: 4096 });
 console.log(JSON.stringify({ port: server.port, greeterId: greeter.instance!.id, otherId: other.instance!.id }));
 
 process.stdin.resume();

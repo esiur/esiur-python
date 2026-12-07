@@ -70,6 +70,7 @@ from .structure import IndexedStructure, to_indexed_map
 from .tdu import ParsedTdu, TduClass, compose_tdu, framed_header
 from .tdu import TduIdentifier as Id
 from .tensor import Tensor, as_tensor, tensor_value
+from .tensor_head import TensorHead, try_read_head
 from .tru import (
     TUPLE_IDENTIFIERS,
     Tru,
@@ -333,6 +334,9 @@ def _compose_tdu(value: Any, depth: int) -> _Tdu:
     if tensor is not None:
         # Its own descriptor, every size fixed, then the elements as one block.
         return _make(Id.TYPED, tensor.to_bytes(), tensor.descriptor)
+    if isinstance(value, TensorHead):
+        # The descriptor and no elements. A receiver reads it only as the state of a property.
+        return _make(Id.TYPED, b"", value.descriptor)
     if isinstance(value, TypeDefInfo):
         # The TypeDef slot wraps the structure's complete Typed TDU.
         return _make(Id.TYPEDEF, _compose_tdu(to_indexed_map(value), depth + 1).composed)
@@ -697,7 +701,11 @@ def _implied_typed(current: ParsedTdu, metadata: Tru) -> None:
     current.metadata = metadata
 
 
-def _parse_array(tdu: ParsedTdu, depth: int, lim: _Limits) -> list[Any]:
+def _parse_array(
+    tdu: ParsedTdu, depth: int, lim: _Limits, state_index: int | None = None
+) -> list[Any]:
+    """The items of a list. ``state_index`` names the one item that is the state of a property
+    and may therefore be a tensor head; everywhere else a head stays a parse error."""
     items: list[Any] = []
     offset = tdu.payload_offset
     ends = offset + tdu.payload_length
@@ -706,7 +714,8 @@ def _parse_array(tdu: ParsedTdu, depth: int, lim: _Limits) -> list[Any]:
         current = _parse_child(tdu.data, offset, ends, lim)
         if current.identifier == Id.TYPE_CONTINUATION and previous is not None:
             _inherit(current, previous)
-        items.append(_parse_tdu(current, depth + 1, lim))
+        head = try_read_head(current) if len(items) == state_index else None
+        items.append(head if head is not None else _parse_tdu(current, depth + 1, lim))
         ensure_collection_count(len(items), lim.items)
         offset += current.total_length
         previous = current
@@ -959,3 +968,53 @@ def parse(
 ) -> Any:
     """Decode one value at ``offset``."""
     return parse_with_length(data, offset, types=types, **limits)[0]
+
+
+def _limits(types: TypeRegistry | None, limits: dict[str, int]) -> _Limits:
+    return _Limits(
+        limits.get("maximum_payload_length", DEFAULT_MAXIMUM_PAYLOAD_LENGTH),
+        limits.get("maximum_collection_items", DEFAULT_MAXIMUM_COLLECTION_ITEMS),
+        limits.get("maximum_allocation_size", DEFAULT_MAXIMUM_ALLOCATION_SIZE),
+        limits.get("maximum_type_metadata_depth", DEFAULT_MAXIMUM_TYPE_METADATA_DEPTH),
+        types,
+    )
+
+
+def parse_state_with_length(
+    data: bytes | memoryview,
+    offset: int = 0,
+    *,
+    types: TypeRegistry | None = None,
+    **limits: int,
+) -> tuple[Any, int]:
+    """Decode the state of a property at ``offset``: any value, or a tensor without its
+    elements, which is returned as a :class:`~esiur.data.TensorHead`. Returns
+    ``(value, bytes_consumed)``. A head is read only as the value itself, never inside it."""
+    lim = _limits(types, limits)
+    tdu = ParsedTdu.parse(data, offset, len(data), lim.payload, lim.metadata_depth)
+    if not tdu.valid:
+        raise ParserError("Incomplete value.")
+    head = try_read_head(tdu)
+    if head is not None:
+        return head, tdu.total_length
+    return _parse_tdu(tdu, 0, lim), tdu.total_length
+
+
+def parse_with_state(
+    data: bytes | memoryview,
+    offset: int = 0,
+    *,
+    state_index: int,
+    types: TypeRegistry | None = None,
+    **limits: int,
+) -> Any:
+    """Decode the list of values of a property notification, whose item ``state_index`` is the
+    state of the property and may be a :class:`~esiur.data.TensorHead`. A value that is not a
+    plain list is decoded as :func:`parse` decodes it."""
+    lim = _limits(types, limits)
+    tdu = ParsedTdu.parse(data, offset, len(data), lim.payload, lim.metadata_depth)
+    if not tdu.valid:
+        raise ParserError("Incomplete value.")
+    if tdu.tdu_class == TduClass.DYNAMIC and tdu.identifier == Id.LIST:
+        return _parse_array(tdu, 0, lim, state_index)
+    return _parse_tdu(tdu, 0, lim)

@@ -80,18 +80,15 @@ async def test_a_value_larger_than_one_websocket_frame_round_trips(ts_server: di
         assert missing.value.code == ExceptionCode.RESOURCE_NOT_FOUND
 
 
-async def test_a_request_the_ts_server_does_not_handle_is_not_answered_by_this_node(
+async def test_a_request_the_ts_server_does_not_handle_is_refused(
     ts_server: dict[str, Any],
 ) -> None:
-    # esiur-ts has no KeepAlive handler, so nothing comes back; the request must stay pending
-    # (and be dropped cleanly when the connection closes) rather than break anything.
+    # esiur-ts has no KeepAlive handler. A request a node does not handle is answered with
+    # NotSupported, so the caller is not left waiting.
     async with await EpConnection.connect(url(ts_server)) as client:
-        silent = client.send_request(EpPacketRequest.KEEP_ALIVE)
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(silent), 0.3)
-    with pytest.raises(AsyncException) as lost:
-        await silent
-    assert lost.value.code == ExceptionCode.HOST_NOT_REACHABLE
+        with pytest.raises(AsyncException) as refused:
+            await asyncio.wait_for(client.send_request(EpPacketRequest.KEEP_ALIVE), 5)
+        assert refused.value.code == ExceptionCode.NOT_SUPPORTED
 
 
 async def test_connecting_to_a_closed_port_fails() -> None:

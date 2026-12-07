@@ -65,6 +65,8 @@ class ExceptionCode(enum.IntEnum):
     ALREADY_ATTACHED = 44
     CONNECTION_LIMIT_EXCEEDED = 45
     CURSOR_EXPIRED = 46
+    #: A conditional region write named a revision the property is no longer at.
+    REVISION_CONFLICT = 47
 
 
 class AsyncException(Exception):

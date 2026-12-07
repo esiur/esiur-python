@@ -5,6 +5,10 @@ A :class:`HostedSession` belongs to one connection. It answers the peer's reques
 invoke, set, subscribe, TypeDefs ...), and keeps the peer informed of the changes of every
 resource it attached to.
 
+A tensor that does not fit the limits the peer advertised is sent as a head, the tensor
+without its elements, in an attach reply and in a property notification; the peer reads the
+elements with ``GetPropertyRegion``, and writes a part of a tensor with ``SetPropertyRegion``.
+
 Not ported yet, and answered ``NOT_IMPLEMENTED``: reattach, TypeDef synchronization, queries,
 creating, deleting and moving resources, streaming calls and journal queries.
 """
@@ -23,16 +27,19 @@ from esiur.data import (
     ParserError,
     ResourceId,
     TensorDeclarationError,
+    TensorHead,
     TensorRegion,
     TypedList,
     UInt8,
     UInt16,
     UInt32,
     UInt64,
+    as_tensor,
     compose,
     t,
 )
-from esiur.data.tensor import describe_tensor_mismatch
+from esiur.data.tensor import describe_tensor_mismatch, region_fits
+from esiur.data.tensor_head import tensor_byte_length
 from esiur.resource import (
     EventOccurred,
     Function,
@@ -43,7 +50,7 @@ from esiur.resource import (
 )
 from esiur.security.permissions import ActionType
 
-from .packets import EpPacketNotification, EpPacketReply, EpPacketRequest
+from .packets import EpAuthPacketHeader, EpPacketNotification, EpPacketReply, EpPacketRequest
 
 if TYPE_CHECKING:
     from .connection import EpConnection
@@ -89,6 +96,8 @@ class HostedSession:
             EpPacketRequest.INVOKE_FUNCTION: self._invoke,
             EpPacketRequest.STATIC_CALL: self._static_call,
             EpPacketRequest.SET_PROPERTY: self._set_property,
+            EpPacketRequest.SET_PROPERTY_REGION: self._set_property_region,
+            EpPacketRequest.GET_PROPERTY_REGION: self._get_property_region,
             EpPacketRequest.SUBSCRIBE: self._subscribe,
             EpPacketRequest.UNSUBSCRIBE: self._unsubscribe,
         }
@@ -161,12 +170,13 @@ class HostedSession:
         action: ActionType,
         member: Any,
         code: ExceptionCode,
+        kind: ErrorType = ErrorType.MANAGEMENT,
     ) -> None:
         verdict = self.warehouse.evaluate(
             resource, getattr(self.connection, "session", None), action, member, self.connection
         )
         if not verdict.allowed:
-            raise _refuse(code, verdict.reason or "")
+            raise _Refusal(kind, code, verdict.reason or "")
 
     async def _materialize(self, value: Any) -> Any:
         """Replace the resource references of a decoded argument with the resources: the
@@ -206,13 +216,17 @@ class HostedSession:
             instance = resource.instance
             assert instance is not None
             cursor = instance.cursor
+            # A tensor the peer's limits refuse travels as a head, so that the resource
+            # attaches whatever it holds.
+            values = [instance.value_of(index) for index in range(len(instance.type.properties))]
+            self._apply_heads(values)
             snapshot = b"".join(
                 self._compose(part)
-                for index in range(len(instance.type.properties))
+                for index, value in enumerate(values)
                 for part in (
                     instance.age_of(index),
                     instance.modified_at(index),
-                    instance.value_of(index),
+                    value,
                 )
             )
             self._watch(instance_id, resource)
@@ -229,6 +243,54 @@ class HostedSession:
         finally:
             self._attaching.discard(instance_id)
 
+    # ---- head or inline -------------------------------------------------------------------
+
+    def _apply_heads(self, values: list[Any]) -> None:
+        """Decide, for the property values of an attach reply, which tensors travel as heads:
+        one that passes the peer's allocation limit or this node's inline limit, and then the
+        largest ones until the tensors left inline are at most half of the peer's packet limit."""
+        allocation = self.connection.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE)
+        packet = self.connection.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE)
+        inline_limit = self.connection.inline_tensor_limit
+        inline: list[tuple[int, int]] = []
+        total = 0
+        for index, value in enumerate(values):
+            size = tensor_byte_length(value)
+            if size == 0:
+                continue
+            if (allocation > 0 and size > allocation) or (inline_limit > 0 and size > inline_limit):
+                values[index] = TensorHead.of(value)
+                continue
+            inline.append((index, size))
+            total += size
+        if not inline or packet <= 0 or total <= packet // 2:
+            return
+        inline.sort(key=lambda entry: -entry[1])
+        for index, size in inline:
+            values[index] = TensorHead.of(values[index])
+            total -= size
+            if total <= packet // 2:
+                break
+
+    def _needs_head(self, tensor: Any, values: list[Any]) -> bool:
+        """Whether the peer receives the head of the tensor of a notification and not its
+        elements: they pass this node's inline limit or what the peer advertised. ``values``
+        is the notification with the elements, composed only when the packet limit is close."""
+        size = tensor_byte_length(tensor)
+        # A tensor without elements has no head, and always fits.
+        if size == 0:
+            return False
+        inline_limit = self.connection.inline_tensor_limit
+        if inline_limit > 0 and size > inline_limit:
+            return True
+        allocation = self.connection.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE)
+        if allocation > 0 and size > allocation:
+            return True
+        packet = self.connection.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE)
+        if packet > 0 and size + 4096 > packet:
+            return len(self._compose(values)) > packet
+        return False
+
     def _watch(self, instance_id: int, resource: Resource) -> None:
         instance = resource.instance
         assert instance is not None
@@ -237,22 +299,37 @@ class HostedSession:
             region = change.region
             if region is not None:
                 # Only the part that changed, and the age it builds on.
+                values = region_values(change.base_age, region)
+                heading = notification_values(
+                    instance_id, change.cursor, change.recorded_at, change.index
+                )
+                if self._needs_head(region.value, heading + values):
+                    # Too large to send: the size of the region, and no elements.
+                    values[-1] = TensorHead.of(region.value)
                 self._notify(
                     EpPacketNotification.PROPERTY_REGION_MODIFIED,
                     instance_id,
                     change.cursor,
                     change.recorded_at,
                     change.index,
-                    *region_values(change.base_age, region),
+                    *values,
                 )
                 return
+            value = change.value
+            if as_tensor(value) is not None and self._needs_head(
+                value,
+                notification_values(
+                    instance_id, change.cursor, change.recorded_at, change.index, value
+                ),
+            ):
+                value = TensorHead.of(value)
             self._notify(
                 EpPacketNotification.PROPERTY_MODIFIED,
                 instance_id,
                 change.cursor,
                 change.recorded_at,
                 change.index,
-                change.value,
+                value,
             )
 
         def event_raised(occurrence: EventOccurred) -> None:
@@ -432,6 +509,91 @@ class HostedSession:
         setattr(resource, property_.attribute, await self._materialize(values[2]))
         self.connection.send_reply(EpPacketReply.COMPLETED, callback_id)
 
+    # ---- regions --------------------------------------------------------------------------
+
+    def _property_at(self, resource: Resource, index: Any) -> tuple[int, Property[Any]]:
+        assert resource.instance is not None
+        properties = resource.instance.type.properties
+        position = self._integer(index, "property index")
+        if not 0 <= position < len(properties):
+            raise _refuse(ExceptionCode.PROPERTY_NOT_FOUND)
+        return position, properties[position]
+
+    async def _set_property_region(self, callback_id: int, tdu: ParsedTdu | None) -> None:
+        # resource id, index, base age (or null), offset, elements
+        values = self._values(tdu, 5)
+        resource = self._resource(values[0])
+        instance = resource.instance
+        assert instance is not None
+        position, property_ = self._property_at(resource, values[1])
+        base_age = None if values[2] is None else _region_base(values[2])
+        offset = _region_extent(values[3])
+        elements = as_tensor(values[4])
+        # A manager that lets a client set a property lets it set a part of it.
+        self._permit(
+            resource,
+            ActionType.SET_PROPERTY,
+            property_,
+            ExceptionCode.SET_PROPERTY_DENIED,
+            ErrorType.EXCEPTION,
+        )
+        if elements is None:
+            raise _Refusal(
+                ErrorType.EXCEPTION,
+                ExceptionCode.RUNTIME_EXCEPTION,
+                f"Property `{property_.name}` cannot take a region that is no tensor.",
+            )
+        try:
+            # The notification of the write is sent inside this call, before the reply.
+            revision = instance.write_region(position, offset, elements, base_age, self.connection)
+        except AsyncException:
+            raise
+        except Exception as error:
+            raise _Refusal(
+                ErrorType.EXCEPTION, ExceptionCode.RUNTIME_EXCEPTION, str(error)
+            ) from error
+        self.connection.send_reply(EpPacketReply.COMPLETED, callback_id, UInt64(revision))
+
+    async def _get_property_region(self, callback_id: int, tdu: ParsedTdu | None) -> None:
+        # resource id, index, offset, size
+        values = self._values(tdu, 4)
+        resource = self._resource(values[0])
+        instance = resource.instance
+        assert instance is not None
+        # The ordering a load relies on exists only between a reply and the notifications of
+        # the same connection.
+        if instance.id not in self._attached:
+            raise _refuse(ExceptionCode.NOT_ATTACHED)
+        position, property_ = self._property_at(resource, values[1])
+        self._permit(resource, ActionType.GET_PROPERTY, property_, ExceptionCode.NOT_ALLOWED)
+        offset = _region_extent(values[2])
+        size = _region_extent(values[3])
+
+        # A region the peer would refuse is not copied first.
+        allocation = self.connection.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE)
+        held = as_tensor(instance.value_of(position))
+        if allocation > 0 and held is not None and region_fits(held.shape, offset, size):
+            wanted = held.element_size
+            for extent in size:
+                wanted *= extent
+            if wanted > allocation:
+                raise _refuse(
+                    ExceptionCode.PARSER_LIMIT_EXCEEDED,
+                    f"A region of {wanted} bytes exceeds the peer's advertised "
+                    f"{allocation}-byte allocation limit.",
+                )
+
+        # The age and the elements are read and the reply is sent in one step, with nothing
+        # awaited in between: that is what orders the reply against the notifications of the
+        # property.
+        try:
+            age, region = instance.read_region(position, offset, size)
+        except Exception as error:
+            raise _Refusal(
+                ErrorType.EXCEPTION, ExceptionCode.RUNTIME_EXCEPTION, str(error)
+            ) from error
+        self.connection.send_reply(EpPacketReply.COMPLETED, callback_id, UInt64(age), region)
+
     # ---- events ---------------------------------------------------------------------------
 
     def _event_target(self, values: list[Any]) -> tuple[Resource, int]:
@@ -496,6 +658,33 @@ def region_values(base_age: int, region: TensorRegion) -> list[Any]:
     """What a ``PropertyRegionModified`` carries after the member's index: the age the region
     builds on, where it starts, and its elements."""
     return [UInt64(base_age), TypedList(t.u32, list(region.offset)), region.value]
+
+
+_NO_AGE = (1 << 64) - 1
+
+
+def _region_base(value: Any) -> int:
+    """The age a region write builds on. A base that is not a number matches no age, so the
+    write is refused like one that builds on another revision."""
+    base = getattr(value, "value", value)
+    if isinstance(base, bool) or not isinstance(base, int) or base < 0:
+        return _NO_AGE
+    return base
+
+
+def _region_extent(value: Any) -> tuple[int, ...]:
+    """The offset or the size of a region as the node uses it. One that is not a list of
+    numbers an index can hold becomes one no tensor has a region at."""
+    if not isinstance(value, list | tuple):
+        return (-1,)
+    extent: list[int] = []
+    for item in value:
+        number = getattr(item, "value", item)
+        if isinstance(number, bool) or not isinstance(number, int) or not 0 <= number <= 0x7FFF_FFFF:
+            extent.append(-1)
+        else:
+            extent.append(number)
+    return tuple(extent)
 
 
 def _has_reference(value: Any) -> bool:

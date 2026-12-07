@@ -9,8 +9,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from esiur.data import TensorRegion, as_tensor
-from esiur.data.tensor import describe_missing_region, region_fits
+from esiur.core import AsyncException, ErrorType, ExceptionCode
+from esiur.data import Tensor, TensorRegion, as_tensor
+from esiur.data.tensor import _numpy, describe_missing_region, region_fits
+from esiur.data.tru import tensor_element_name
 
 from .cursor import ResourceCursor
 from .hosted import HostedType
@@ -172,6 +174,11 @@ class Instance:
             )
         # Copied once, so nothing downstream keeps a reference into the live tensor.
         region = TensorRegion(tuple(offset), tensor.copy_region(offset, size))
+        self._commit_region(index, whole, region)
+
+    def _commit_region(self, index: int, whole: Any, region: TensorRegion) -> int:
+        """The tail of a region modification: the next revision, the store and the
+        notification. The region is already separate from the tensor. Returns the revision."""
         base_age = self._ages[index]
         cursor = self._next_cursor()
         now = dt.datetime.now(dt.timezone.utc)
@@ -183,6 +190,72 @@ class Instance:
         )
         for listener in list(self._property_listeners):
             self._call(listener, change)
+        return cursor.revision
+
+    def write_region(
+        self,
+        index: int,
+        offset: Sequence[int],
+        elements: Tensor,
+        base_age: int | None = None,
+        sender: Any = None,
+    ) -> int:
+        """Apply a region write of a client: the checks, the resource's own say, the elements
+        and the modification, as one step. Returns the revision the write was given.
+
+        The property has to be declared ``region_writable``, hold a tensor of the element type
+        of ``elements``, and have a region of their shape at ``offset``. With ``base_age`` the
+        write is refused with ``REVISION_CONFLICT`` unless the property is at that revision.
+        ``elements`` becomes the region of the notification and must not be changed afterwards."""
+        property_ = self.type.properties[index]
+        name = property_.name
+        if not getattr(property_, "region_writable", False):
+            raise ValueError(f"Property `{name}` does not accept region writes.")
+        whole = self.value_of(index)
+        tensor = as_tensor(whole)
+        if tensor is None:
+            raise ValueError(f"Property `{name}` holds no tensor to take a region of.")
+        if tensor.element != elements.element:
+            raise ValueError(
+                f"Property `{name}` is {tensor} and cannot take a region of "
+                f"Tensor<{tensor_element_name(elements.element)}>."
+            )
+        if not region_fits(tensor.shape, offset, elements.shape):
+            raise ValueError(
+                f"Property `{name}` is {tensor} and "
+                f"{describe_missing_region(offset, elements.shape)}."
+            )
+        current = self._ages[index]
+        if base_age is not None and base_age != current:
+            raise AsyncException(
+                ErrorType.EXCEPTION,
+                ExceptionCode.REVISION_CONFLICT,
+                f"Property `{name}` is at revision {current} and the write builds on "
+                f"revision {base_age}.",
+            )
+        region = TensorRegion(tuple(offset), elements)
+        # The resource sees the write before anything has changed.
+        hook = getattr(self.resource, "on_region_writing", None)
+        if callable(hook):
+            hook(name, region, sender)
+        _assign_region(whole, tensor, region)
+        return self._commit_region(index, whole, region)
+
+    def read_region(
+        self, index: int, offset: Sequence[int], size: Sequence[int]
+    ) -> tuple[int, Tensor]:
+        """Copy a region out of a tensor property, together with the age the property has at
+        that moment. A reply the caller sends before it yields to the event loop is therefore
+        in order with the notifications of the property."""
+        name = self.type.properties[index].name
+        tensor = as_tensor(self.value_of(index))
+        if tensor is None:
+            raise ValueError(f"Property `{name}` holds no tensor to take a region of.")
+        if not region_fits(tensor.shape, offset, size):
+            raise ValueError(
+                f"Property `{name}` is {tensor} and {describe_missing_region(offset, size)}."
+            )
+        return self._ages[index], tensor.copy_region(offset, size)
 
     def event_occurred(self, event: Event, value: Any) -> None:
         """An exported event was raised."""
@@ -247,3 +320,20 @@ class Instance:
         self.is_destroyed = True
         for listener in list(self._destroy_listeners):
             self._call(listener, resource)
+
+
+def _assign_region(whole: Any, tensor: Tensor, region: TensorRegion) -> None:
+    """Write a region into the value a property holds. ``tensor`` is ``whole`` as a tensor; for
+    an ``ndarray`` that is not C-contiguous it is a copy, so the array itself is written."""
+    if not isinstance(whole, Tensor):
+        numpy = _numpy()
+        if numpy is not None and isinstance(whole, numpy.ndarray):
+            if not whole.flags.writeable:
+                raise TypeError(f"{tensor} is read-only; assign into a copy() of it.")
+            box = tuple(
+                slice(start, start + extent)
+                for start, extent in zip(region.offset, region.value.shape, strict=True)
+            )
+            whole[box] = region.value.to_numpy()
+            return
+    tensor.assign_region(region)

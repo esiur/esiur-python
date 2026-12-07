@@ -33,14 +33,20 @@ from esiur.data import (
     ParserError,
     ParserLimitError,
     ResourceId,
+    Tensor,
     TypeDefInfo,
+    TypedList,
     TypedMap,
     TypeRegistry,
     UInt16,
+    UInt32,
     UInt64,
+    as_tensor,
     compose,
     parse,
+    parse_state_with_length,
     parse_with_length,
+    parse_with_state,
     t,
 )
 from esiur.resource import Resource, ResourceCursor, TypeDef, Warehouse
@@ -109,6 +115,10 @@ class _Pending:
     on_chunk: Callable[[Any], Any] | None = None
     #: Whether resource references in the result are attached before the request completes.
     resolve: bool = True
+    #: Takes the answer, ``(result, error)``, in the order of the notifications of the
+    #: connection instead of through the future: after every notification that precedes the
+    #: reply on the wire and before every later one.
+    ordered: Callable[[Any, AsyncException | None], None] | None = None
 
 
 class EpConnection:
@@ -130,9 +140,24 @@ class EpConnection:
         identity: str | None = None,
         responder_identity: str | None = None,
         encryption_providers: Iterable[EncryptionProvider] | None = None,
+        maximum_tensor_size: int = 0,
+        tensor_chunk_size: int = 1024 * 1024,
+        tensor_fetch_window: int = 4,
+        inline_tensor_limit: int = 0,
     ) -> None:
         #: Record and enum definitions used to encode and decode values.
         self.registry = registry
+        #: A tensor the node sent without its elements is loaded without being asked for when
+        #: it is at most this many bytes. With the default of 0 nothing loads by itself: the
+        #: property reads as ``None`` until :meth:`EpResource.load_tensor` is called.
+        self.maximum_tensor_size = maximum_tensor_size
+        #: Target size in bytes of a chunk asked for while a tensor loads.
+        self.tensor_chunk_size = tensor_chunk_size
+        #: Chunk requests a loading tensor keeps outstanding.
+        self.tensor_fetch_window = tensor_fetch_window
+        #: Node side: a tensor above this many bytes is sent as a head whatever the peer
+        #: allows; 0 for no such limit (see :class:`~esiur.net.EpServer`).
+        self.inline_tensor_limit = inline_tensor_limit
         #: The resources this node hosts for the peer (``None`` for a pure client).
         self.warehouse = warehouse
         #: Limits applied to what this connection receives (and advertised to the peer).
@@ -216,6 +241,21 @@ class EpConnection:
         value = self._remote_headers.get(header, 0)
         return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
+    @property
+    def chunk_bytes(self) -> int:
+        """The size of a chunk on this connection: the configured target, and never more than
+        what either side accepts in one value or in half a packet."""
+        size = max(self.tensor_chunk_size, 1)
+        for limit, divisor in (
+            (self.parser.maximum_allocation_size, 1),
+            (self.parser.maximum_packet_size, 2),
+            (self.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE), 1),
+            (self.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE), 2),
+        ):
+            if limit > 0 and limit // divisor < size:
+                size = limit // divisor
+        return max(size, 1)
+
     # ---- lifecycle ------------------------------------------------------------------------
 
     @classmethod
@@ -236,6 +276,9 @@ class EpConnection:
         identity: str | None = None,
         responder_identity: str | None = None,
         encryption_providers: Iterable[EncryptionProvider] | None = None,
+        maximum_tensor_size: int = 0,
+        tensor_chunk_size: int = 1024 * 1024,
+        tensor_fetch_window: int = 4,
     ) -> EpConnection:
         """Open a client connection to ``url`` (``ws://``, ``wss://``, ``ep://``, ``eps://`` or
         ``tcp://``), run the handshake, and return once the session is established.
@@ -243,7 +286,10 @@ class EpConnection:
         By default the handshake is anonymous. For an authenticated session give an
         ``authentication_mode``, a provider for the protocol (here, or registered on
         ``warehouse``) and the ``identity`` to prove; ``encryption_mode`` additionally encrypts
-        everything after the handshake (``pip install esiur[crypto]``)."""
+        everything after the handshake (``pip install esiur[crypto]``).
+
+        ``maximum_tensor_size``, ``tensor_chunk_size`` and ``tensor_fetch_window`` decide how
+        tensors the node sends without their elements are loaded (see the attributes)."""
         endpoint = normalize_endpoint(url)
         socket_url = websocket_url(endpoint)
         scheme = urlsplit(socket_url).scheme
@@ -270,6 +316,9 @@ class EpConnection:
             identity=identity,
             responder_identity=responder_identity,
             encryption_providers=encryption_providers,
+            maximum_tensor_size=maximum_tensor_size,
+            tensor_chunk_size=tensor_chunk_size,
+            tensor_fetch_window=tensor_fetch_window,
         )
         connection._host_name = urlsplit(socket_url).hostname
         connection.start_initiator_handshake(domain or urlsplit(socket_url).hostname or "")
@@ -366,13 +415,21 @@ class EpConnection:
                     "Connection closed during handshake.",
                 )
             )
+        # The requests of every load are gone with the connection.
+        for resource in list(self._attached.values()):
+            resource._connection_lost(closed)
         self._attached.clear()
         self._needed.clear()
         if self._hosted is not None:
             self._hosted.close()
         pending, self._requests = list(self._requests.values()), {}
         for request in pending:
-            if not request.future.done():
+            if request.ordered is not None:
+                # Nothing is left to be in order with.
+                self._run_ordered(request.ordered, None, closed)
+                if not request.future.done():
+                    request.future.set_result(None)
+            elif not request.future.done():
                 request.future.set_exception(closed)
         for task in list(self._tasks):
             task.cancel()
@@ -508,6 +565,7 @@ class EpConnection:
         on_propagated: Callable[[Any], Any] | None = None,
         on_chunk: Callable[[Any], Any] | None = None,
         resolve_resources: bool = True,
+        ordered: Callable[[Any, AsyncException | None], None] | None = None,
     ) -> asyncio.Future[Any]:
         """Send a request now and return a future for the peer's answer.
 
@@ -517,27 +575,41 @@ class EpConnection:
         abandons the request; a late reply is dropped. Resource references in the result are
         attached and returned as :class:`EpResource` proxies unless ``resolve_resources`` is
         false, which leaves them as :class:`~esiur.data.ResourceId`.
+
+        With ``ordered`` the answer is not delivered through the future (which then only
+        completes with ``None``): ``ordered(result, error)`` is called in the order of the
+        notifications of this connection, after every notification that precedes the reply on
+        the wire and before every later one.
         """
-        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Any] = loop.create_future()
+
+        def refuse(error: AsyncException) -> asyncio.Future[Any]:
+            if ordered is not None:
+                # Later, so the caller is never called back from inside its own call.
+                loop.call_soon(self._run_ordered, ordered, None, error)
+                future.set_result(None)
+            else:
+                future.set_exception(error)
+            return future
+
         if not self.is_connected:
-            future.set_exception(
+            return refuse(
                 AsyncException(
                     ErrorType.MANAGEMENT,
                     ExceptionCode.HOST_NOT_REACHABLE,
                     "Connection is not available.",
                 )
             )
-            return future
         callback_id = self._next_callback_id()
         self._requests[callback_id] = _Pending(
-            future, on_progress, on_warning, on_propagated, on_chunk, resolve_resources
+            future, on_progress, on_warning, on_propagated, on_chunk, resolve_resources, ordered
         )
         try:
             self.send(EpPacket.compose_request(action, callback_id, self._compose_args(args)))
         except Exception as error:
             self._requests.pop(callback_id, None)
-            future.set_exception(AsyncException.from_error(error))
-            return future
+            return refuse(AsyncException.from_error(error))
 
         def forget_if_cancelled(done: asyncio.Future[Any]) -> None:
             if done.cancelled():
@@ -600,6 +672,21 @@ class EpConnection:
             return None
         return parse(tdu.tdu_bytes, types=self.registry, **self.parser.parse_limits())
 
+    def _decode_notification(self, action: int, tdu: ParsedTdu | None) -> Any:
+        """Decode the values of a resource notification. The value of a ``PropertyModified``
+        and of a ``PropertyRegionModified`` is the state of a property, one of the positions
+        where a tensor may arrive without its elements; it is read as a head there and nowhere
+        else."""
+        state_index = _STATE_INDEX.get(action)
+        if tdu is None or state_index is None:
+            return self.decode(tdu)
+        return parse_with_state(
+            tdu.tdu_bytes,
+            state_index=state_index,
+            types=self.registry,
+            **self.parser.parse_limits(),
+        )
+
     # ---- inbound packets ------------------------------------------------------------------
 
     def _dispatch(self, packet: EpPacket) -> None:
@@ -626,6 +713,16 @@ class EpConnection:
                 return
         if self.on_request is not None:
             self._run_handler(self.on_request, self, action, callback_id, tdu)
+            return
+        if action not in _KNOWN_REQUESTS:
+            # A request this library does not know is answered, so that a peer that sends a
+            # later addition to the protocol is told and does not wait.
+            self.send_error(
+                ErrorType.MANAGEMENT,
+                callback_id,
+                ExceptionCode.NOT_SUPPORTED,
+                f"Request 0x{action:02X} is not supported.",
+            )
             return
         # esiur-ts leaves a request nobody handles unanswered, so the peer waits forever.
         self.send_error(
@@ -707,15 +804,42 @@ class EpConnection:
         except Exception as error:
             self._settle_error(pending, AsyncException.from_error(error))
 
-    @staticmethod
-    def _settle(pending: _Pending, value: Any) -> None:
+    def _settle(self, pending: _Pending, value: Any) -> None:
+        if pending.ordered is not None:
+            self._in_order(pending.ordered, value, None)
+            value = None
         if not pending.future.done():
             pending.future.set_result(value)
 
-    @staticmethod
-    def _settle_error(pending: _Pending, error: AsyncException) -> None:
-        if not pending.future.done():
+    def _settle_error(self, pending: _Pending, error: AsyncException) -> None:
+        if pending.ordered is not None:
+            self._in_order(pending.ordered, None, error)
+            if not pending.future.done():
+                pending.future.set_result(None)
+        elif not pending.future.done():
             pending.future.set_exception(error)
+
+    def _in_order(self, action: Callable[..., None], *args: Any) -> None:
+        """Run ``action`` in the order of the resource notifications of this connection: now,
+        unless a notification is still waiting for the resources its value refers to."""
+        previous = self._notifications
+        if previous is None or previous.done():
+            self._run_ordered(action, *args)
+        else:
+            self._notifications = self._spawn(self._queued_action(previous, action, args))
+
+    async def _queued_action(
+        self, previous: asyncio.Task[None], action: Callable[..., None], args: tuple[Any, ...]
+    ) -> None:
+        await asyncio.gather(previous, return_exceptions=True)
+        self._run_ordered(action, *args)
+
+    @staticmethod
+    def _run_ordered(action: Callable[..., None], *args: Any) -> None:
+        try:
+            action(*args)
+        except Exception:
+            logger.exception("EP ordered reply handler failed")
 
     # ---- remote resources -----------------------------------------------------------------
 
@@ -812,6 +936,9 @@ class EpConnection:
         if isinstance(raw, bytes):
             await self._apply_snapshot(resource, raw)
         self._attached[instance_id] = resource
+        # Tensors within the connection's bound are loaded before the attach completes, so
+        # code that reads the property finds them.
+        await resource._load_wanted()
         return resource
 
     async def _apply_snapshot(self, resource: EpResource, raw: bytes) -> None:
@@ -821,15 +948,18 @@ class EpConnection:
     async def _read_snapshot(
         self, resource: EpResource, raw: bytes
     ) -> list[tuple[int, int, dt.datetime | None, Any]]:
-        """Read the ``(age, date, value)`` triples, one per property in definition order."""
+        """Read the ``(age, date, value)`` triples, one per property in definition order. The
+        value is the state of a property: a tensor the node sent without its elements is read
+        as a :class:`~esiur.data.TensorHead` there, and nowhere inside it."""
         state: list[tuple[int, int, dt.datetime | None, Any]] = []
         offset = 0
         limits = self.parser.parse_limits()
         for property_ in resource.typedef.properties:
             parts: list[Any] = []
-            for _ in range(3):
+            for position in range(3):
+                reader = parse_state_with_length if position == 2 else parse_with_length
                 try:
-                    value, used = parse_with_length(raw, offset, types=self.registry, **limits)
+                    value, used = reader(raw, offset, types=self.registry, **limits)
                 except (ParserError, NotImplementedError) as error:
                     raise _decode_failure(error) from error
                 parts.append(value)
@@ -860,6 +990,7 @@ class EpConnection:
                 logger.warning(
                     "EP could not resynchronize resource %d: %s", resource.instance_id, error
                 )
+                resource._resume_loads()
 
         self._spawn(run())
 
@@ -937,6 +1068,69 @@ class EpConnection:
         """Write property ``index`` of the peer's resource ``instance_id``."""
         return self.send_request(EpPacketRequest.SET_PROPERTY, instance_id, UInt16(index), value)
 
+    async def set_property_region(
+        self,
+        instance_id: int,
+        index: int,
+        base_age: int | None,
+        offset: Iterable[int],
+        value: Any,
+    ) -> int:
+        """Write a part of tensor property ``index`` of the peer's resource ``instance_id``:
+        ``value`` is a tensor whose shape is the size of the region at ``offset``. With
+        ``base_age`` the write depends on the property being at that revision. Returns the
+        revision the write was given."""
+        revision = await self.send_request(
+            EpPacketRequest.SET_PROPERTY_REGION,
+            UInt32(instance_id),
+            UInt16(index),
+            None if base_age is None else UInt64(base_age),
+            TypedList(t.u32, list(offset)),
+            value,
+            resolve_resources=False,
+        )
+        if isinstance(revision, bool) or not isinstance(revision, int):
+            raise _malformed("SetPropertyRegion did not return a revision.")
+        return revision
+
+    def get_property_region(
+        self,
+        instance_id: int,
+        index: int,
+        offset: Iterable[int],
+        size: Iterable[int],
+        completed: Callable[[int, Tensor], None],
+        failed: Callable[[Exception], None],
+    ) -> None:
+        """Read a region of tensor property ``index`` of an attached resource of the peer.
+        ``completed(age, region)`` or ``failed(error)`` is called in the order of the
+        notifications of this connection: after every modification that precedes the answer on
+        the wire and before every later one."""
+
+        def ordered(result: Any, error: AsyncException | None) -> None:
+            if error is not None:
+                failed(error)
+                return
+            values = result if isinstance(result, list) else []
+            age = values[0] if values else None
+            region = as_tensor(values[1]) if len(values) > 1 else None
+            if isinstance(age, bool) or not isinstance(age, int):
+                failed(_malformed("The reply to a region read carried no age."))
+            elif region is None:
+                failed(_malformed("The reply to a region read carried no tensor."))
+            else:
+                completed(age, region)
+
+        self.send_request(
+            EpPacketRequest.GET_PROPERTY_REGION,
+            UInt32(instance_id),
+            UInt16(index),
+            TypedList(t.u32, list(offset)),
+            TypedList(t.u32, list(size)),
+            resolve_resources=False,
+            ordered=ordered,
+        )
+
     async def subscribe(
         self, instance_id: int, index: int, after: ResourceCursor | None = None
     ) -> ResourceCursor:
@@ -992,7 +1186,7 @@ class EpConnection:
         resources are attached first, and nothing overtakes a notification still waiting for
         that, so listeners see changes in the order the peer made them."""
         try:
-            values = self.decode(tdu)
+            values = self._decode_notification(action, tdu)
         except (ParserError, NotImplementedError) as error:
             logger.error("EP closing a connection after an undecodable notification: %s", error)
             self.close()
@@ -1593,6 +1787,14 @@ def _has_remote_reference(value: Any) -> bool:
 
 
 _RECORD_HEADER_SIZE = 4
+
+#: Where the state of the property is in the values of a property notification.
+_STATE_INDEX: dict[int, int] = {
+    EpPacketNotification.PROPERTY_MODIFIED: 5,
+    EpPacketNotification.PROPERTY_REGION_MODIFIED: 7,
+}
+
+_KNOWN_REQUESTS = frozenset(int(request) for request in EpPacketRequest)
 
 
 def _require_protocol_version(headers: dict[int, Any]) -> None:

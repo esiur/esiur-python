@@ -27,6 +27,10 @@ class EpPacketRequest(enum.IntEnum):
     SUBSCRIBE = 0x2
     UNSUBSCRIBE = 0x3
     QUERY_RESOURCE_JOURNAL = 0x4
+    #: Write a part of a tensor property: resource, index, base age or null, offset, elements.
+    SET_PROPERTY_REGION = 0x5
+    #: Read a part of a tensor property: resource, index, offset, size.
+    GET_PROPERTY_REGION = 0x6
     # Inquire
     TYPEDEF_IDS_BY_NAMES = 0x8  # request: list of names, reply: list of ids
     TYPEDEF_BY_ID = 0x9

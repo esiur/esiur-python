@@ -1,4 +1,4 @@
-from .codec import compose, parse, parse_with_length
+from .codec import compose, parse, parse_state_with_length, parse_with_length, parse_with_state
 from .guard import ParserError, ParserLimitError
 from .gvwie import (
     GROUP_INT16,
@@ -21,6 +21,8 @@ from .tensor import (
     is_tensor,
     set_numpy_mapping,
 )
+from .tensor_chunks import plan_box_chunks, plan_chunks
+from .tensor_head import TensorHead
 from .tru import Tru, TruComposite, TruIdentifier, TruPrimitive, TruTensor, TruTypeDef
 from .typed import TypedList, TypedMap, TypedTuple, t
 from .typedefinfo import (
@@ -65,10 +67,11 @@ __all__ = [
     "Int128", "MemberDefInfo", "NotModified", "OperationEffects", "OrderingControl",
     "ParsedTdu", "ParserError", "ParserLimitError", "PropertyDefFlags", "PropertyDefInfo",
     "ResourceId", "ResourceLink", "StreamMode", "TduClass", "TduIdentifier", "Tensor",
-    "TensorDeclarationError", "TensorRegion", "Tru", "TruComposite", "TruIdentifier",
+    "TensorDeclarationError", "TensorHead", "TensorRegion", "Tru", "TruComposite", "TruIdentifier",
     "TruPrimitive", "TruTensor", "TruTypeDef", "TypeDefConstant",
     "TypeDefInfo", "TypeDefKind", "TypeDefProperty", "TypeDefinition", "TypeRegistry",
     "TypedList", "TypedMap", "TypedTuple", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128",
     "as_tensor", "compose", "compose_tdu", "framed_header", "is_tensor", "member", "name64",
-    "parse", "parse_with_length", "set_numpy_mapping", "signature_mode", "signature_of", "t", "to_indexed_map",
+    "parse", "parse_state_with_length", "parse_with_length", "parse_with_state",
+    "plan_box_chunks", "plan_chunks", "set_numpy_mapping", "signature_mode", "signature_of", "t", "to_indexed_map",
 ]

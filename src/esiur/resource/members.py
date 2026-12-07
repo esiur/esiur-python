@@ -42,7 +42,14 @@ _NOT_GIVEN: Any = object()
 
 class Property(Generic[_T]):
     """A property that tells its resource's :class:`~esiur.resource.Instance` when it changes,
-    so attached peers are notified. Assign to it like any attribute."""
+    so attached peers are notified. Assign to it like any attribute.
+
+    ``region_writable=True`` lets a client change a part of a tensor property by sending that
+    part (``EpResource.set_region``). A region write goes around the setter, so it is off unless
+    the property says so. The marker is local to the node and not part of the type definition:
+    a client finds out by the refusal. A resource that wants a say defines
+    ``on_region_writing(self, name, region, sender)``, which runs before the elements are
+    written; an exception it raises refuses the write with its message."""
 
     def __init__(
         self,
@@ -54,6 +61,7 @@ class Property(Generic[_T]):
         historical: bool = False,
         description: str | None = None,
         name: str | None = None,
+        region_writable: bool = False,
     ) -> None:
         if historical:
             raise NotImplementedError("Historical members are not supported yet.")
@@ -61,6 +69,8 @@ class Property(Generic[_T]):
             raise ValueError("Give a default or a default_factory, not both.")
         self.type = type if type is not None else t.dynamic
         self.read_only = read_only
+        #: Whether a client may write a part of this (tensor) property.
+        self.region_writable = region_writable
         self.description = description
         self.name = name or ""
         self._default = default
@@ -70,6 +80,10 @@ class Property(Generic[_T]):
     def __set_name__(self, owner: type, name: str) -> None:
         self.attribute = name
         self.name = self.name or name
+        if self.region_writable and self.read_only:
+            raise TypeError(
+                f"Property `{owner.__name__}.{name}` is read-only and cannot be region writable."
+            )
 
     def initial(self) -> _T:
         if self._default_factory is not None:

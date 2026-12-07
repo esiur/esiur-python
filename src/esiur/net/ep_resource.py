@@ -12,30 +12,116 @@ calls to exported functions into requests, and delivers the peer's events to lis
 Members are found by name, ignoring case and underscores, so ``greeter.say_hi`` reaches a
 member the peer calls ``sayHi``. Attributes of the proxy itself (``connection``, ``link`` ...)
 come first; reach a member they shadow with :meth:`get`, :meth:`call` or :meth:`set`.
+
+A tensor property the node sent without its elements (a *head*: the tensor did not fit this
+side's limits) reads as ``None`` and is *unloaded*::
+
+    layer.get_tensor_head("weights")                              # element type and shape
+    rows = await layer.get_region("weights", (0, 0), (16, 768))   # a part, in every state
+    weights = await layer.load_tensor("weights")                  # the whole; stays loaded
+    layer.unload_tensor("weights")
+    revision = await layer.set_region("weights", (3, 0), row)     # write a part
 """
 
 from __future__ import annotations
 
 import asyncio
 import datetime as dt
-from collections.abc import Callable
+import enum
+import logging
+from collections import deque
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
 from esiur.data import (
     PropertyDefInfo,
     StreamMode,
+    Tensor,
     TensorDeclarationError,
+    TensorHead,
     TensorRegion,
+    TruTensor,
     as_tensor,
+    is_tensor,
+    plan_box_chunks,
+    plan_chunks,
 )
-from esiur.data.tensor import describe_tensor_mismatch, region_fits, tensor_value
+from esiur.data.tensor import (
+    describe_missing_region,
+    describe_tensor_mismatch,
+    region_fits,
+    tensor_value,
+)
+from esiur.data.tensor_chunks import Chunk
+from esiur.data.tensor_head import describe_head_mismatch
+from esiur.data.tru import tensor_element_name
 from esiur.resource import ResourceCursor, TypeDef
 
 if TYPE_CHECKING:
     from .connection import EpConnection
 
+logger = logging.getLogger("esiur.net")
+
 Listener = Callable[[Any], Any]
+#: Called while a tensor loads, with the bytes received and the bytes in total.
+ProgressListener = Callable[[int, int], Any]
+
+
+class TensorState(enum.Enum):
+    """What a proxy holds of a tensor property."""
+
+    #: The head and the age: the property reads as ``None``.
+    UNLOADED = "unloaded"
+    #: A buffer of the full shape that is being filled, or a loaded tensor a part of which is
+    #: being fetched again.
+    LOADING = "loading"
+    #: The tensor.
+    LOADED = "loaded"
+
+
+@dataclass(frozen=True, slots=True)
+class PropertyModification:
+    """A change of a property as the listeners of :meth:`EpResource.on_modification` see it."""
+
+    name: str
+    index: int
+    #: What the property reads as after the change; ``None`` for an unloaded tensor.
+    value: Any
+    #: The revision of the property after the change.
+    age: int
+    #: The part that changed, when the node sent its elements.
+    region: TensorRegion | None = None
+    #: Where a region update starts, also when its elements were not sent.
+    region_offset: tuple[int, ...] | None = None
+    #: A tensor that came without its elements: the new tensor of the property, or with
+    #: ``region_offset`` the size of the region that changed.
+    head: TensorHead | None = None
+
+
+class _TensorLoad:
+    """A tensor that is being filled, or a box of a loaded tensor that is being fetched again.
+    A load that was ended is told apart by identity."""
+
+    __slots__ = ("buffer", "done_bytes", "index", "outstanding", "pending", "total_bytes", "whole")
+
+    def __init__(self, index: int, buffer: Tensor, whole: bool, total_bytes: int = 0) -> None:
+        self.index = index
+        self.buffer = buffer
+        #: False when the buffer is the tensor the property already holds and only boxes of it
+        #: are fetched, after a region that was too large to send.
+        self.whole = whole
+        self.pending: deque[Chunk] = deque()
+        self.outstanding = 0
+        self.total_bytes = total_bytes
+        self.done_bytes = 0
+
+
+@dataclass(slots=True, eq=False)
+class _LoadWaiter:
+    future: asyncio.Future[Any]
+    progress: ProgressListener | None = None
 
 
 class EpResource:
@@ -67,6 +153,7 @@ class EpResource:
         self._property_cursors: dict[int, ResourceCursor] = {}
         self._event_cursors: dict[int, ResourceCursor] = {}
         self._property_listeners: dict[int, list[Listener]] = {}
+        self._modification_listeners: dict[int, list[Listener]] = {}
         self._event_listeners: dict[int, list[Listener]] = {}
         self._subscribed: set[int] = set()
         self._subscription_locks: dict[int, asyncio.Lock] = {}
@@ -74,6 +161,13 @@ class EpResource:
         #: newest revision that was discarded for it.
         self._unsynchronized: dict[int, int] = {}
         self._resynchronizing = False
+        # Tensors beyond one packet. ``_heads`` holds the properties whose tensor the node
+        # holds and this proxy does not, or not yet; ``_keep_loaded`` the ones load_tensor was
+        # called for, whose later heads load too.
+        self._heads: dict[int, TensorHead] = {}
+        self._loads: dict[int, _TensorLoad] = {}
+        self._load_waiters: dict[int, list[_LoadWaiter]] = {}
+        self._keep_loaded: set[int] = set()
 
     def __repr__(self) -> str:
         return f"<EpResource {self.typedef.name} #{self.instance_id} {self.link!r}>"
@@ -123,7 +217,9 @@ class EpResource:
         if mismatch is not None:
             raise TensorDeclarationError(f"Property `{property_.name}` {mismatch}")
         await self.connection.set_property(self.instance_id, property_.index, value)
-        self._values[property_.index] = value
+        # The node sends the modification. A tensor that is unloaded or loading is left to it.
+        if property_.index not in self._heads and property_.index not in self._loads:
+            self._values[property_.index] = value
 
     async def detach(self) -> None:
         """Stop receiving this resource's notifications."""
@@ -159,6 +255,18 @@ class EpResource:
 
     def off_property(self, name: str, callback: Listener) -> None:
         listeners = self._property_listeners.get(self._property(name).index, [])
+        if callback in listeners:
+            listeners.remove(callback)
+
+    def on_modification(self, name: str, callback: Listener) -> None:
+        """Call ``callback(modification)`` with a :class:`PropertyModification` whenever a
+        property changes. Besides the value it names the region that changed and, for a tensor
+        whose elements this proxy does not hold, the head: a consumer of an unloaded tensor
+        reads what it shows with :meth:`get_region`."""
+        self._modification_listeners.setdefault(self._property(name).index, []).append(callback)
+
+    def off_modification(self, name: str, callback: Listener) -> None:
+        listeners = self._modification_listeners.get(self._property(name).index, [])
         if callback in listeners:
             listeners.remove(callback)
 
@@ -205,13 +313,374 @@ class EpResource:
                 await self.connection.unsubscribe(self.instance_id, index)
                 self._subscribed.discard(index)
 
+    # ---- tensors beyond one packet --------------------------------------------------------
+
+    def get_tensor_head(self, name: str) -> TensorHead | None:
+        """The element type and shape of a tensor property whose elements this proxy does not
+        hold; ``None`` when the property is loaded or holds no tensor."""
+        return self._heads.get(self._property(name).index)
+
+    def tensor_state(self, name: str) -> TensorState | None:
+        """Whether a tensor property is unloaded, loading or loaded; ``None`` when it holds no
+        tensor."""
+        index = self._property(name).index
+        if index in self._loads:
+            return TensorState.LOADING
+        if index in self._heads:
+            return TensorState.UNLOADED
+        return TensorState.LOADED if is_tensor(self._values.get(index)) else None
+
+    async def load_tensor(self, name: str, on_progress: ProgressListener | None = None) -> Any:
+        """Load a tensor property the node sent without its elements, in chunks, and keep it
+        loaded: a later head for it loads too. The copy equals the node's tensor at the revision
+        this proxy holds, also while the node keeps changing it. ``on_progress`` is called with
+        the bytes received and the bytes in total. Returns the tensor, which is then also the
+        value of the property."""
+        property_ = self._property(name)
+        index = property_.index
+        self._keep_loaded.add(index)
+        head = self._heads.get(index)
+        if head is None:
+            value = self._values.get(index)
+            if is_tensor(value):
+                return value
+            raise RuntimeError(f"Property `{property_.name}` holds no tensor to load.")
+
+        waiter = _LoadWaiter(_new_future(), on_progress)
+        self._load_waiters.setdefault(index, []).append(waiter)
+        load = self._loads.get(index)
+        if load is None or not load.whole:
+            try:
+                started = self._begin_load(index, head)
+            except RuntimeError:
+                self._keep_loaded.discard(index)
+                self._forget_waiter(index, waiter)
+                raise
+            self._pump(started)
+        return await waiter.future
+
+    def unload_tensor(self, name: str) -> None:
+        """Drop the elements of a tensor property and stop keeping it loaded. The property
+        reads as ``None`` and :meth:`get_tensor_head` gives its shape. A load in flight ends,
+        and its callers get an error."""
+        property_ = self._property(name)
+        index = property_.index
+        self._keep_loaded.discard(index)
+        self._loads.pop(index, None)
+        if index not in self._heads:
+            tensor = as_tensor(self._values.get(index))
+            if tensor is not None and len(tensor.data) > 0:
+                self._heads[index] = TensorHead.of(tensor)
+        changed = index in self._heads and self._values.get(index) is not None
+        if changed:
+            self._values[index] = None
+        self._fail_waiters(index, RuntimeError(f"Property `{property_.name}` was unloaded."))
+        if changed:
+            self._dispatch(index)
+
+    async def get_region(self, name: str, offset: Sequence[int], size: Sequence[int]) -> Any:
+        """Read a part of a tensor property without holding the rest: ``size`` elements per
+        dimension starting at ``offset``. A loaded property is answered from the copy, with no
+        request; otherwise the node is asked. The result is the caller's own tensor."""
+        property_ = self._property(name)
+        index = property_.index
+        offset, size = tuple(offset), tuple(size)
+        head = self._heads.get(index)
+        load = self._loads.get(index)
+        held = as_tensor(self._values.get(index)) if head is None and load is None else None
+        known: Tensor | TensorHead | None = held or head or (load.buffer if load else None)
+        if known is None:
+            raise ValueError(f"Property `{property_.name}` holds no tensor to take a region of.")
+        if not region_fits(known.shape, offset, size):
+            raise ValueError(
+                f"Property `{property_.name}` is {known} and "
+                f"{describe_missing_region(offset, size)}."
+            )
+        if held is not None:
+            return tensor_value(held.copy_region(offset, size))
+
+        future = _new_future()
+
+        def completed(age: int, region: Tensor) -> None:
+            if not future.done():
+                future.set_result(tensor_value(region))
+
+        def failed(error: Exception) -> None:
+            if not future.done():
+                future.set_exception(error)
+
+        self.connection.get_property_region(
+            self.instance_id, index, offset, size, completed, failed
+        )
+        return await future
+
+    async def set_region(
+        self,
+        name: str,
+        offset: Sequence[int],
+        value: Any,
+        *,
+        base_age: int | None = None,
+    ) -> int:
+        """Change a part of a tensor property by sending that part: ``value`` is a tensor
+        whose shape is the size of the region at ``offset``. With ``base_age`` (see :meth:`age`)
+        the write is applied only if the property is still at that revision, and refused with
+        ``REVISION_CONFLICT`` otherwise. Returns the revision the write was given.
+
+        The copy of this proxy is not written here: it changes when the notification of the
+        write arrives, as it does for every other subscriber."""
+        property_ = self._property(name)
+        index = property_.index
+        offset = tuple(offset)
+        elements = as_tensor(value)
+        if elements is None:
+            raise TypeError("A region write takes a tensor; nothing is converted.")
+
+        # What can be checked here is checked before anything is sent, with the node's messages.
+        head = self._heads.get(index)
+        held = as_tensor(self._values.get(index)) if head is None else None
+        declared = property_.value_type if isinstance(property_.value_type, TruTensor) else None
+        known: Tensor | TensorHead | None = held or head
+        element = known.element if known is not None else (declared.element if declared else None)
+        description = str(known) if known is not None else _declared_text(declared)
+        if element is not None and element != elements.element:
+            raise ValueError(
+                f"Property `{property_.name}` is {description} and cannot take a region of "
+                f"Tensor<{tensor_element_name(elements.element)}>."
+            )
+        if known is not None and not region_fits(known.shape, offset, elements.shape):
+            raise ValueError(
+                f"Property `{property_.name}` is {description} and "
+                f"{describe_missing_region(offset, elements.shape)}."
+            )
+        return await self.connection.set_property_region(
+            self.instance_id, index, base_age, offset, elements
+        )
+
+    def _wanted(self, index: int, head: TensorHead) -> bool:
+        if index in self._keep_loaded or index in self._load_waiters:
+            return True
+        bound = self.connection.maximum_tensor_size
+        return bound > 0 and head.byte_length <= bound
+
+    def _begin_load(self, index: int, head: TensorHead) -> _TensorLoad:
+        """Start filling a buffer of the shape of ``head``; replaces whatever load the property
+        had. The caller pumps it."""
+        try:
+            buffer = Tensor(head.element, head.shape, bytearray(head.byte_length))
+        except (MemoryError, OverflowError) as error:
+            raise RuntimeError(
+                f"{head} needs {head.byte_length} bytes, which could not be allocated; "
+                "read it with get_region."
+            ) from error
+        load = _TensorLoad(index, buffer, whole=True, total_bytes=head.byte_length)
+        load.pending.extend(
+            plan_chunks(head.shape, buffer.element_size, self.connection.chunk_bytes)
+        )
+        self._loads[index] = load
+        return load
+
+    def _pump(self, load: _TensorLoad) -> None:
+        """Ask for the next chunks of a load, up to the window of the connection."""
+        window = max(self.connection.tensor_fetch_window, 1)
+        index = load.index
+        while (
+            self._loads.get(index) is load
+            and load.pending
+            and load.outstanding < window
+            # A resynchronization detaches and attaches again, and the node answers no region
+            # read in between.
+            and not self._resynchronizing
+        ):
+            offset, size = load.pending.popleft()
+            load.outstanding += 1
+            self._request_chunk(load, offset, size)
+
+    def _request_chunk(
+        self, load: _TensorLoad, offset: tuple[int, ...], size: tuple[int, ...]
+    ) -> None:
+        self.connection.get_property_region(
+            self.instance_id,
+            load.index,
+            offset,
+            size,
+            lambda age, region: self._on_chunk(load, offset, age, region),
+            lambda error: self._on_chunk_failed(load, offset, size, error),
+        )
+
+    def _resume_loads(self) -> None:
+        for load in list(self._loads.values()):
+            self._pump(load)
+
+    def _on_chunk(
+        self, load: _TensorLoad, offset: tuple[int, ...], age: int, region: Tensor
+    ) -> None:
+        """A chunk arrived. This runs in the order of the notifications of the connection: by
+        that order the chunk holds every modification up to its age, and every later one
+        arrives after it and is written over it, so the proxy only writes what arrives."""
+        index = load.index
+        if self._loads.get(index) is not load:
+            return
+        held = self._ages.get(index, 0)
+        reason: str | None = None
+        if age != held:
+            reason = f"is at revision {held} and a chunk of it was read at revision {age}"
+        elif region.element != load.buffer.element:
+            reason = (
+                f"is {load.buffer} and cannot take a chunk of "
+                f"{tensor_element_name(region.element)}"
+            )
+        elif not region_fits(load.buffer.shape, offset, region.shape):
+            reason = f"is {load.buffer} and {describe_missing_region(offset, region.shape)}"
+        if reason is not None:
+            # A notification was lost, or the node answered something else. The load is
+            # abandoned; the whole state brings a head, which starts it again if it is wanted.
+            del self._loads[index]
+            declared = self.typedef.property_by_index(index)
+            logger.warning(
+                "EP abandoned a load of `%s`: property `%s` %s.",
+                self.typedef.name,
+                declared.name if declared is not None else index,
+                reason,
+            )
+            self._request_resynchronization(index, max(age, held))
+            return
+
+        load.buffer.assign_region(TensorRegion(offset, region))
+        load.outstanding -= 1
+        load.done_bytes += len(region.data)
+        done = not load.pending and load.outstanding == 0
+        for waiter in list(self._load_waiters.get(index, ())):
+            if waiter.progress is not None:
+                _call(waiter.progress, load.done_bytes, load.total_bytes)
+        if done:
+            self._complete_load(load)
+        else:
+            self._pump(load)
+
+    def _on_chunk_failed(
+        self, load: _TensorLoad, offset: tuple[int, ...], size: tuple[int, ...], error: Exception
+    ) -> None:
+        index = load.index
+        if self._loads.get(index) is not load:
+            return
+        if (
+            self._resynchronizing
+            and isinstance(error, AsyncException)
+            and error.code == ExceptionCode.NOT_ATTACHED
+        ):
+            # Asked between the detach and the attach of a resynchronization: asked again
+            # when that has merged.
+            load.outstanding -= 1
+            load.pending.appendleft((offset, size))
+            return
+        del self._loads[index]
+        # The tensor of an earlier revision must not read as the current one.
+        if load.whole and index in self._heads:
+            self._values[index] = None
+        self._fail_waiters(index, error)
+        # A box that could not be fetched leaves the copy behind in that box.
+        if not load.whole and self.connection.is_connected:
+            self._request_resynchronization(index, self._ages.get(index, 0))
+
+    def _complete_load(self, load: _TensorLoad) -> None:
+        index = load.index
+        if self._loads.get(index) is not load:
+            return
+        del self._loads[index]
+        if load.whole:
+            self._heads.pop(index, None)
+        # A new object over the same elements, so code that compares references sees a change.
+        value = tensor_value(load.buffer if load.whole else load.buffer.with_same_buffer())
+        self._values[index] = value
+        waiters = self._load_waiters.pop(index, [])
+        self._dispatch(index)
+        for waiter in waiters:
+            if not waiter.future.done():
+                waiter.future.set_result(value)
+
+    def _take_state(self, index: int, value: Any) -> tuple[TensorHead | None, _TensorLoad | None]:
+        """Take a whole value, or a head, as the state of a property. It ends a load that is
+        in flight: an inline value makes the property loaded, a head makes it unloaded and
+        starts a new load when the tensor is wanted. Returns the head, if the value is one, and
+        the load that was started, which the caller pumps."""
+        self._loads.pop(index, None)
+        if not isinstance(value, TensorHead):
+            self._heads.pop(index, None)
+            self._values[index] = value
+            for waiter in self._load_waiters.pop(index, []):
+                if waiter.future.done():
+                    continue
+                if is_tensor(value):
+                    waiter.future.set_result(value)
+                else:
+                    waiter.future.set_exception(
+                        RuntimeError("The property no longer holds a tensor.")
+                    )
+            return None, None
+
+        started: _TensorLoad | None = None
+        self._heads[index] = value
+        if self._wanted(index, value):
+            try:
+                # The previous tensor stays readable until the new one is complete.
+                started = self._begin_load(index, value)
+            except RuntimeError as error:
+                self._keep_loaded.discard(index)
+                self._values[index] = None
+                self._fail_waiters(index, error)
+        else:
+            self._values[index] = None
+        return value, started
+
+    async def _load_wanted(self) -> None:
+        """Load the tensors the connection's ``maximum_tensor_size`` covers. An attach
+        completes when they are loaded, so code that reads the property finds the tensor; a
+        load that fails fails the attach."""
+        waiting: list[asyncio.Future[Any]] = []
+        started: list[_TensorLoad] = []
+        for index, head in list(self._heads.items()):
+            if index in self._loads or not self._wanted(index, head):
+                continue
+            started.append(self._begin_load(index, head))
+            waiter = _LoadWaiter(_new_future())
+            self._load_waiters.setdefault(index, []).append(waiter)
+            waiting.append(waiter.future)
+        for load in started:
+            self._pump(load)
+        if waiting:
+            await asyncio.gather(*waiting)
+
+    def _forget_waiter(self, index: int, waiter: _LoadWaiter) -> None:
+        waiters = self._load_waiters.get(index, [])
+        if waiter in waiters:
+            waiters.remove(waiter)
+        if not waiters:
+            self._load_waiters.pop(index, None)
+
+    def _fail_waiters(self, index: int, error: Exception) -> None:
+        for waiter in self._load_waiters.pop(index, []):
+            if not waiter.future.done():
+                waiter.future.set_exception(error)
+
+    def _connection_lost(self, error: Exception) -> None:
+        """The connection is gone, and the requests of every load with it."""
+        self._loads.clear()
+        for index in list(self._load_waiters):
+            self._fail_waiters(index, error)
+
     # ---- fed by the connection ------------------------------------------------------------
 
     def _set_snapshot(
         self, index: int, age: int, date: dt.datetime | None, value: Any
     ) -> None:
         """Seed a value from an attach reply: it is state, not a change, so nothing is raised."""
-        self._values[index] = value
+        if isinstance(value, TensorHead):
+            # A tensor the node sent without its elements reads as None until it is loaded.
+            self._heads[index] = value
+            self._values[index] = None
+        else:
+            self._values[index] = value
         self._ages[index] = age
         self._dates[index] = date
         if not self.cursor.is_empty:
@@ -228,12 +697,16 @@ class EpResource:
         # The node validates before it sends, so this is a peer that broke its own declaration.
         # The update is dropped, the copy keeps its last valid value and age, and the node is
         # asked for the whole state.
-        if describe_tensor_mismatch(declared.value_type, value) is not None:
+        if _describe_mismatch(declared, value) is not None:
             self._request_resynchronization(index, cursor.revision)
             return
         # A whole value is something later regions can build on again.
         self._unsynchronized.pop(index, None)
-        self._apply_property(index, value, cursor, date)
+        # A head ends a load in flight and starts a new one when the tensor is wanted.
+        head, started = self._take_state(index, value)
+        self._apply_property(index, cursor, date, head=head)
+        if started is not None:
+            self._pump(started)
 
     def _update_property_region(
         self,
@@ -246,53 +719,138 @@ class EpResource:
     ) -> None:
         """A region update from the peer: the elements are copied into the tensor this proxy
         holds, which is then replaced by a new object over the same elements. An update that
-        does not fit the copy is never guessed at: it is discarded and the whole state fetched."""
-        if self.typedef.property_by_index(index) is None or self._is_stale(
-            self._property_cursors.get(index), cursor
-        ):
+        does not fit the copy is never guessed at: it is discarded and the whole state fetched.
+
+        The property is in one of three states: loaded, where the tensor is its value; loading,
+        where a buffer is being filled; and unloaded, where only the head is held and the
+        elements are dropped. The age is checked the same way in all three."""
+        declared = self.typedef.property_by_index(index)
+        if declared is None or self._is_stale(self._property_cursors.get(index), cursor):
             return
         # The whole value is on its way; this region may or may not be in it.
         if index in self._unsynchronized:
             self._request_resynchronization(index, cursor.revision)
             return
 
-        current = as_tensor(self._values.get(index))
+        head = self._heads.get(index)
+        load = self._loads.get(index)
+        current: Tensor | None
+        if load is not None:
+            current = load.buffer
+        else:
+            current = as_tensor(self._values.get(index)) if head is None else None
+        known: Tensor | TensorHead | None = current or head
         elements = as_tensor(value)
+        # A region that was too large to send: its shape, and no elements.
+        region_head = value if isinstance(value, TensorHead) else None
+        incoming: Tensor | TensorHead | None = elements or region_head
         start = _region_offset(offset)
-        if (
-            # The update belongs to another generation than this copy.
-            self.cursor.generation != cursor.generation
-            # This copy is at another age than the one the update builds on.
-            or isinstance(base_age, bool)
-            or not isinstance(base_age, int)
-            or self._ages.get(index, 0) != base_age
-            or current is None
-            or elements is None
-            or start is None
-            or elements.element != current.element
-            or not region_fits(current.shape, start, elements.shape)
-        ):
+        held_age = self._ages.get(index, 0)
+
+        # The region is a change to one revision of the tensor. A copy at another revision has
+        # missed an update, whatever lost it, and the elements would land on old content.
+        reason: str | None = None
+        if self.cursor.generation != cursor.generation:
+            reason = "belongs to another generation than the update"
+        elif isinstance(base_age, bool) or not isinstance(base_age, int) or held_age != base_age:
+            reason = f"is at revision {held_age} and the update builds on revision {base_age}"
+        elif known is None:
+            reason = "holds no tensor"
+        elif incoming is None:
+            reason = f"is {known} and the update carries no tensor"
+        elif incoming.element != known.element:
+            reason = (
+                f"is {known} and cannot take a region of {tensor_element_name(incoming.element)}"
+            )
+        elif start is None or not region_fits(known.shape, start, incoming.shape):
+            reason = f"is {known} and {describe_missing_region(offset, incoming.shape)}"
+        if reason is not None:
+            logger.warning(
+                "EP discarded a region update of `%s`: property `%s` %s.",
+                self.typedef.name,
+                declared.name,
+                reason,
+            )
             self._request_resynchronization(index, cursor.revision)
             return
+        assert start is not None
 
-        if not current.writable:
+        region = TensorRegion(start, elements) if elements is not None else None
+        fetch: _TensorLoad | None = None
+        if current is not None and load is None and not current.writable:
             # A received tensor is a view over its packet: the first region gives the proxy
             # elements of its own.
             current = current.copy()
-        region = TensorRegion(start, elements)
-        current.assign_region(region)
-        self._apply_property(index, tensor_value(current.with_same_buffer()), cursor, date)
+            self._values[index] = tensor_value(current)
+
+        if current is not None and region is not None:
+            current.assign_region(region)
+        elif current is not None and region_head is not None:
+            # The elements are fetched in chunks into the tensor held. Until they arrive the
+            # copy is behind in that box.
+            if load is None:
+                load = _TensorLoad(index, current, whole=False)
+                self._loads[index] = load
+            load.pending.extend(
+                plan_box_chunks(
+                    start, region_head.shape, current.element_size, self.connection.chunk_bytes
+                )
+            )
+            load.total_bytes += region_head.byte_length
+            fetch = load
+
+        if current is not None and load is None:
+            # A new object over the same elements, so code that compares references sees a change.
+            self._values[index] = tensor_value(current.with_same_buffer())
+        self._apply_property(
+            index, cursor, date, region=region, region_offset=start, head=region_head
+        )
+        if fetch is not None:
+            self._pump(fetch)
 
     def _apply_property(
-        self, index: int, value: Any, cursor: ResourceCursor, date: dt.datetime | None
+        self,
+        index: int,
+        cursor: ResourceCursor,
+        date: dt.datetime | None,
+        *,
+        region: TensorRegion | None = None,
+        region_offset: tuple[int, ...] | None = None,
+        head: TensorHead | None = None,
     ) -> None:
+        """Record the revision of a change whose value is already in place, and tell the
+        listeners."""
         self._property_cursors[index] = cursor
         self._observe(cursor)
-        self._values[index] = value
         self._ages[index] = cursor.revision
         self._dates[index] = date or dt.datetime.now(dt.timezone.utc)
+        self._dispatch(index, region=region, region_offset=region_offset, head=head)
+
+    def _dispatch(
+        self,
+        index: int,
+        *,
+        region: TensorRegion | None = None,
+        region_offset: tuple[int, ...] | None = None,
+        head: TensorHead | None = None,
+    ) -> None:
+        value = self._values.get(index)
         for listener in list(self._property_listeners.get(index, ())):
             self.connection._notify_listener(listener, value)
+        listeners = self._modification_listeners.get(index)
+        if listeners:
+            declared = self.typedef.property_by_index(index)
+            modification = PropertyModification(
+                declared.name if declared is not None else "",
+                index,
+                value,
+                self._ages.get(index, 0),
+                region,
+                region_offset,
+                head,
+            )
+            for listener in list(listeners):
+                self.connection._notify_listener(listener, modification)
 
     def _request_resynchronization(self, index: int, discarded_revision: int) -> None:
         """Mark a property as not trustworthy and ask the node for the whole state, once for
@@ -335,7 +893,7 @@ class EpResource:
                 continue
             self._unsynchronized.pop(index, None)
             # Not applied, and not asked for again: the node would send the same value.
-            if describe_tensor_mismatch(declared.value_type, value) is not None:
+            if _describe_mismatch(declared, value) is not None:
                 continue
             # A marked property takes the snapshot even at the revision already recorded: the
             # revision is right and the content is what could not be trusted.
@@ -346,9 +904,13 @@ class EpResource:
                 and self._is_stale(self._property_cursors.get(index), property_cursor)
             ):
                 continue
-            self._apply_property(index, value, property_cursor, date)
+            # A head ends a load in flight and starts it again when the tensor is wanted.
+            head, _ = self._take_state(index, value)
+            self._apply_property(index, property_cursor, date, head=head)
 
         self._resynchronizing = False
+        # Loads waited for the new attachment, the ones just started included.
+        self._resume_loads()
 
         # The node dropped the event subscriptions with the old attachment.
         subscribed, self._subscribed = self._subscribed, set()
@@ -386,6 +948,36 @@ class EpResource:
             or cursor.revision > self.cursor.revision
         ):
             self.cursor = cursor
+
+
+def _new_future() -> asyncio.Future[Any]:
+    future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    # Whoever is waiting reports a failure; one nobody awaits must not warn.
+    future.add_done_callback(lambda done: done.cancelled() or done.exception())
+    return future
+
+
+def _call(callback: Callable[..., Any], *args: Any) -> None:
+    try:
+        result = callback(*args)
+        if asyncio.iscoroutine(result):
+            asyncio.ensure_future(result)
+    except Exception:
+        logger.exception("EP tensor progress callback failed")
+
+
+def _describe_mismatch(declared: PropertyDefInfo, value: Any) -> str | None:
+    """Why the declaration of a property does not accept a state: a value, or a head."""
+    if isinstance(value, TensorHead):
+        return describe_head_mismatch(declared.value_type, value)
+    return describe_tensor_mismatch(declared.value_type, value)
+
+
+def _declared_text(declared: TruTensor | None) -> str | None:
+    if declared is None:
+        return None
+    text = str(declared)
+    return text[:-1] if declared.nullable else text
 
 
 def _region_offset(value: Any) -> tuple[int, ...] | None:

@@ -7,7 +7,10 @@
 // Usage: node tools/ts-test-client.mjs <port> [path-to-esiur-ts] [options-json]
 // options: {authenticationMode, encryptionMode, identity, password, serverPassword} (numbers are the
 // AuthenticationMode / EncryptionMode values); without them the connection is anonymous. With
-// {model: true} it also uses the tensor property of sys/model and reports it under "model".
+// {model: true} it also uses the tensor property of sys/model and reports it under "model". With
+// {large: true} it uses the tensors of sys/node, which reach it as heads, and reports them under
+// "large"; {tensorChunkSize, maximumTensorSize} are the connection options of those names, and
+// with {bound: true} it reports the weights of sys/node as the attach left them under "bound".
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -48,7 +51,9 @@ const connectOptions = options.authenticationMode ? {
   encryptionMode: options.encryptionMode ?? 0,
   identity: options.authenticationMode === 2 ? undefined : (options.identity ?? "alice"),
   authenticationProvider: new Accounts(),
-} : undefined;
+} : {};
+if (options.tensorChunkSize != null) connectOptions.tensorChunkSize = options.tensorChunkSize;
+if (options.maximumTensorSize != null) connectOptions.maximumTensorSize = options.maximumTensorSize;
 let connection;
 try {
   connection = await EpConnection.connect("ws://127.0.0.1:${port}", warehouse, connectOptions);
@@ -120,6 +125,51 @@ if (options.model) {
   } catch (e) { out.model.badShape = message(e); }
   out.model.levels = Array.from(model.levels);
 }
+
+// Tensors beyond one packet and region writes: sys/node has \`weights\` (Float32[64,256], sent as a
+// head, region writable) and \`plain\` (Float32[2,3], not region writable).
+const failure = (e) => ({ type: e?.type ?? null, code: e?.code ?? null, message: message(e) });
+const refused = async (work) => { try { await work(); return "no error"; } catch (e) { return failure(e); } };
+const row = (value, columns = 256) => new Tensor(t.f32, [1, columns], new Float32Array(columns).fill(value));
+let node = null;
+if (options.large) {
+  node = await connection.get("sys/node");
+  const large = (out.large = {});
+  const head = node.getTensorHead("weights");
+  large.head = head ? { text: head.toString(), shape: [...head.shape] } : null;
+  large.unloaded = node.weights ?? null;
+  large.plain = tensorOf(node.plain);
+  large.plainHead = node.getTensorHead("plain")?.toString() ?? null;
+  large.region = tensorOf(await node.getRegion("weights", [3, 10], [2, 4]));
+  large.stillUnloaded = node.weights ?? null;
+
+  const progress = [];
+  const loaded = await node.loadTensor("weights", { onProgress: (done, total) => progress.push([done, total]) });
+  large.progress = progress;
+  large.loaded = tensorOf(loaded);
+  large.loadedIsProperty = node.weights === loaded;
+  large.headAfterLoad = node.getTensorHead("weights")?.toString() ?? null;
+
+  const age0 = node.getAge("weights");
+  large.age0 = age0;
+  large.revision = Number(await node.setRegion("weights", [1, 0], row(9)));
+  await sleep(200);
+  large.age1 = node.getAge("weights");
+  large.afterWrite = Array.from(node.weights.data.subarray(0, 3 * 256), Number);
+  large.conditional = Number(await node.setRegion("weights", [2, 0], row(4), { baseAge: large.age1 }));
+  await sleep(200);
+  large.age2 = node.getAge("weights");
+  large.conflict = await refused(() => node.setRegion("weights", [3, 0], row(5), { baseAge: age0 }));
+  large.notWritable = await refused(() => node.setRegion("plain", [0, 0], row(1, 3)));
+  large.outside = await refused(() => node.setRegion("weights", [64, 0], row(1)));
+  large.wrongElement = await refused(() => node.setRegion("weights", [0, 0], new Tensor(t.f64, [1, 256], new Float64Array(256))));
+  await sleep(200);
+  large.afterRefusals = tensorOf(node.weights);
+}
+if (options.bound) {
+  const bound = await connection.get("sys/node");
+  out.bound = { head: bound.getTensorHead("weights")?.toString() ?? null, weights: tensorOf(bound.weights) };
+}
 print(out);
 
 await new Promise((resolve) => {
@@ -135,6 +185,12 @@ print({
   pings: [...pings],
   ticks: [...ticks],
   model: model ? tensorOf(model.weights) : null,
+  // After the node changed 40 rows (sent as a head, read by this client) and began to refuse.
+  large: node ? {
+    weights: tensorOf(node.weights),
+    age: node.getAge("weights"),
+    refusedByNode: await refused(() => node.setRegion("weights", [0, 0], row(1))),
+  } : null,
 });
 connection.close();
 process.exit(0);
