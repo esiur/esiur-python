@@ -381,7 +381,8 @@ async def test_by_default_a_peer_may_read_and_call_but_not_write() -> None:
         assert await greeter.greet("x") == "Hi x"
         with pytest.raises(AsyncException) as denied:
             await greeter.set("label", "no")
-        assert denied.value.code == ExceptionCode.ACCESS_DENIED
+        assert denied.value.type == ErrorType.EXCEPTION
+        assert denied.value.code == ExceptionCode.SET_PROPERTY_DENIED
         assert other.label == "hello"
     await warehouse.close()
 
@@ -418,7 +419,8 @@ async def test_a_manager_decides_per_member_and_per_action() -> None:
         greeter = await connection.get("sys/greeter")
         with pytest.raises(AsyncException) as execute:
             await greeter.fail()
-        assert execute.value.code == ExceptionCode.ACCESS_DENIED
+        assert execute.value.type == ErrorType.MANAGEMENT
+        assert execute.value.code == ExceptionCode.INVOKE_DENIED
         assert await greeter.add(1, 1) == 2
         with pytest.raises(AsyncException) as attach:
             await connection.get("sys/denied")

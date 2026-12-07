@@ -1000,6 +1000,75 @@ def parse_state_with_length(
     return _parse_tdu(tdu, 0, lim), tdu.total_length
 
 
+class UndecodableValue:
+    """Stands for the value of a notification that this version cannot decode (a TDU or TRU
+    identifier it does not know, and the like). ``error`` says why."""
+
+    __slots__ = ("error",)
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def __repr__(self) -> str:
+        return f"<undecodable value: {self.error}>"
+
+
+def parse_notification(
+    data: bytes | memoryview,
+    offset: int = 0,
+    *,
+    value_index: int,
+    allow_head: bool = False,
+    types: TypeRegistry | None = None,
+    **limits: int,
+) -> Any:
+    """Decode the list of values of a property or event notification, whose item
+    ``value_index`` is the value.
+
+    The items before the value are decoded as :func:`parse` decodes them. The value is first
+    delimited and then decoded: one that cannot be decoded is returned as an
+    :class:`UndecodableValue` instead of failing the whole notification, while a value that
+    passes a parser limit still raises :class:`ParserLimitError`. With ``allow_head`` the value
+    is the state of a property and may be a :class:`~esiur.data.TensorHead`. Items after the
+    value are additions this version does not know: they are not decoded and not returned.
+    A value that is not a plain list is decoded as :func:`parse` decodes it."""
+    lim = _limits(types, limits)
+    tdu = ParsedTdu.parse(data, offset, len(data), lim.payload, lim.metadata_depth)
+    if not tdu.valid:
+        raise ParserError("Incomplete value.")
+    if tdu.tdu_class != TduClass.DYNAMIC or tdu.identifier != Id.LIST:
+        return _parse_tdu(tdu, 0, lim)
+
+    items: list[Any] = []
+    at = tdu.payload_offset
+    ends = at + tdu.payload_length
+    previous: ParsedTdu | None = None
+    while at < ends and len(items) <= value_index:
+        if len(items) < value_index:
+            current = _parse_child(tdu.data, at, ends, lim)
+            if current.identifier == Id.TYPE_CONTINUATION and previous is not None:
+                _inherit(current, previous)
+            items.append(_parse_tdu(current, 1, lim))
+            at += current.total_length
+            previous = current
+            continue
+        # The value: where it ends is known before anything in it is understood.
+        measured = ParsedTdu.measure(tdu.data, at, ends, lim.payload)
+        if not measured.valid:
+            raise ParserError("Truncated value inside a collection.")
+        try:
+            current = _parse_child(tdu.data, at, ends, lim)
+            if current.identifier == Id.TYPE_CONTINUATION and previous is not None:
+                _inherit(current, previous)
+            head = try_read_head(current) if allow_head else None
+            items.append(head if head is not None else _parse_tdu(current, 1, lim))
+        except ParserLimitError:
+            raise
+        except (ParserError, NotImplementedError) as error:
+            items.append(UndecodableValue(error))
+    return items
+
+
 def parse_with_state(
     data: bytes | memoryview,
     offset: int = 0,

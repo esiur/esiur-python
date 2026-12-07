@@ -10,8 +10,11 @@ With a ``warehouse`` the connection also serves the resources it hosts (see
 :mod:`esiur.net.hosting`); without one it is a pure client.
 
 Not yet ported, and refused rather than ignored: authentication providers (a peer asking for
-anything but anonymous access gets ``NotSupported``), transport encryption, reconnection and
-keep-alive.
+anything but anonymous access gets ``NotSupported``), transport encryption and reconnection.
+A peer's ``KeepAlive`` is answered; none is sent.
+
+What a connection does with what it does not know, and the ``FEATURES`` header that says what
+it answers, follow esiur-dotnet ``docs/protocol-compatibility.md``.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import inspect
 import logging
 import secrets
 import struct
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -41,12 +45,13 @@ from esiur.data import (
     UInt16,
     UInt32,
     UInt64,
+    UndecodableValue,
     as_tensor,
     compose,
     parse,
+    parse_notification,
     parse_state_with_length,
     parse_with_length,
-    parse_with_state,
     t,
 )
 from esiur.resource import Resource, ResourceCursor, TypeDef, Warehouse
@@ -79,6 +84,7 @@ from .packets import (
     EpAuthPacketCommand,
     EpAuthPacketHeader,
     EpAuthPacketMethod,
+    EpFeature,
     EpPacket,
     EpPacketMethod,
     EpPacketNotification,
@@ -104,6 +110,9 @@ _MAXIMUM_CALLBACK_ID = 0xFFFF_FFFF
 EP_PROTOCOL_VERSION = 2
 #: The version of a peer that states none.
 EP_PROTOCOL_VERSION_UNSTATED = 1
+#: What this library answers or understands beyond the baseline of the version, stated in the
+#: ``FEATURES`` header (docs/protocol-compatibility.md). There is no reattach and no journal.
+EP_FEATURES: tuple[int, ...] = (int(EpFeature.KEEP_ALIVE),)
 
 
 @dataclass(slots=True, eq=False)
@@ -219,6 +228,8 @@ class EpConnection:
         self._deadline: asyncio.TimerHandle | None = None
         self._local_headers: dict[int, Any] = {}
         self._remote_headers: dict[int, Any] = {}
+        #: When the peer's previous keep-alive arrived, on the monotonic clock.
+        self._last_keep_alive: float | None = None
 
     # ---- state ----------------------------------------------------------------------------
 
@@ -235,6 +246,19 @@ class EpConnection:
     def remote_headers(self) -> dict[int, Any]:
         """The headers of the peer's handshake packets, keyed by :class:`EpAuthPacketHeader`."""
         return dict(self._remote_headers)
+
+    @property
+    def remote_features(self) -> frozenset[int]:
+        """The numbers the peer listed in its ``FEATURES`` header (see :class:`EpFeature`):
+        what it answers or understands beyond the baseline. Numbers this version does not know
+        are kept. Empty when the peer sent no such header, or one that is not a list of
+        integers."""
+        return _features(self._remote_headers.get(EpAuthPacketHeader.FEATURES))
+
+    def supports(self, feature: EpFeature | int) -> bool:
+        """Whether the peer listed ``feature``. An optional feature is used only towards a
+        peer that lists it."""
+        return int(feature) in self.remote_features
 
     def remote_limit(self, header: EpAuthPacketHeader) -> int:
         """A budget the peer advertised in its headers; ``0`` when it advertised none."""
@@ -676,13 +700,14 @@ class EpConnection:
         """Decode the values of a resource notification. The value of a ``PropertyModified``
         and of a ``PropertyRegionModified`` is the state of a property, one of the positions
         where a tensor may arrive without its elements; it is read as a head there and nowhere
-        else."""
-        state_index = _STATE_INDEX.get(action)
-        if tdu is None or state_index is None:
-            return self.decode(tdu)
-        return parse_with_state(
+        else. A value this version cannot decode comes back as an
+        :class:`~esiur.data.UndecodableValue`, and the items after the value are left out."""
+        if tdu is None:
+            return None
+        return parse_notification(
             tdu.tdu_bytes,
-            state_index=state_index,
+            value_index=_VALUE_INDEX[action],
+            allow_head=action in _STATE_NOTIFICATIONS,
             types=self.registry,
             **self.parser.parse_limits(),
         )
@@ -706,13 +731,16 @@ class EpConnection:
         # Extension packets carry nothing this version understands.
 
     def _process_request(self, action: int, callback_id: int, tdu: ParsedTdu | None) -> None:
+        if action == EpPacketRequest.KEEP_ALIVE:
+            self._answer_keep_alive(callback_id, tdu)
+            return
         if self._hosted is not None:
             handler = self._hosted.handler_for(action)
             if handler is not None:
                 self._spawn(self._hosted.run(handler, callback_id, tdu))
                 return
         if self.on_request is not None:
-            self._run_handler(self.on_request, self, action, callback_id, tdu)
+            self._run_request_handler(self.on_request, action, callback_id, tdu)
             return
         if action not in _KNOWN_REQUESTS:
             # A request this library does not know is answered, so that a peer that sends a
@@ -731,6 +759,90 @@ class EpConnection:
             ExceptionCode.NOT_IMPLEMENTED,
             "This node does not handle that request.",
         )
+
+    def _answer_keep_alive(self, callback_id: int, tdu: ParsedTdu | None) -> None:
+        """Answer a ``KeepAlive``, ``[Time, Interval]``: the peer's UTC time and the
+        milliseconds since its previous keep-alive. The reply is ``[Time, Jitter]``: the UTC
+        time here, and how far the time since the previous keep-alive arrived is from
+        ``Interval``, in milliseconds; 0 for the first."""
+        try:
+            values = self.decode(tdu)
+        except (ParserError, NotImplementedError) as error:
+            self._refuse_request(ErrorType.MANAGEMENT, callback_id, ExceptionCode.PARSE_ERROR, error)
+            return
+        interval = values[1] if isinstance(values, list) and len(values) >= 2 else None
+        if (
+            interval is None
+            or not isinstance(values[0], dt.datetime)
+            or isinstance(interval, bool)
+            or not isinstance(interval, int)
+            or interval < 0
+        ):
+            self._refuse_request(
+                ErrorType.MANAGEMENT,
+                callback_id,
+                ExceptionCode.PARSE_ERROR,
+                "A keep-alive carries a time and an interval.",
+            )
+            return
+        arrived = time.monotonic()
+        jitter = 0
+        if self._last_keep_alive is not None:
+            elapsed = int((arrived - self._last_keep_alive) * 1000)
+            jitter = min(abs(elapsed - interval), 0xFFFF_FFFF)
+        self._last_keep_alive = arrived
+        try:
+            self.send_reply(
+                EpPacketReply.COMPLETED,
+                callback_id,
+                dt.datetime.now(dt.timezone.utc),
+                UInt32(jitter),
+            )
+        except Exception:
+            logger.debug("EP could not answer a keep-alive", exc_info=True)
+
+    def _refuse_request(
+        self, kind: ErrorType, callback_id: int, code: ExceptionCode, reason: object
+    ) -> None:
+        """Answer a request with an error; a connection that can no longer send is not one
+        anybody waits on."""
+        try:
+            self.send_error(kind, callback_id, code, str(reason))
+        except Exception:
+            logger.debug("EP could not answer a request with an error", exc_info=True)
+
+    def _run_request_handler(
+        self, handler: RequestHandler, action: int, callback_id: int, tdu: ParsedTdu | None
+    ) -> None:
+        """Run the application's request handler. One that raises has not answered, and every
+        request is answered: the peer is told, as it is for a failing function."""
+
+        def failed(error: Exception) -> None:
+            logger.exception("EP handler failed", exc_info=error)
+            self._refuse_request(
+                ErrorType.EXCEPTION,
+                callback_id,
+                ExceptionCode.RUNTIME_EXCEPTION,
+                f"{type(error).__name__}: {error}",
+            )
+
+        try:
+            result = handler(self, action, callback_id, tdu)
+        except Exception as error:
+            failed(error)
+            return
+        if not inspect.isawaitable(result):
+            return
+
+        async def run() -> None:
+            try:
+                await result
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                failed(error)
+
+        self._spawn(run())
 
     def _run_handler(self, handler: Callable[..., Any], *args: Any) -> None:
         try:
@@ -785,7 +897,20 @@ class EpConnection:
             elif action == EpPacketReply.PROGRESS:
                 values = _as_list(self.decode(tdu))
                 _notify(pending.on_progress, _int_at(values, 0), _int_at(values, 1))
-            # STREAM only announces that chunks follow.
+            elif action == EpPacketReply.STREAM:
+                pass  # only announces that chunks follow
+            else:
+                # A reply code of a later version. What it means is not known, so neither is
+                # whether the request has ended: it ends here and never stays pending.
+                del self._requests[callback_id]
+                self._settle_error(
+                    pending,
+                    AsyncException(
+                        ErrorType.MANAGEMENT,
+                        ExceptionCode.NOT_SUPPORTED,
+                        f"Reply 0x{action:02X} is not supported.",
+                    ),
+                )
         except (ParserError, NotImplementedError) as error:
             self._requests.pop(callback_id, None)
             self._settle_error(pending, _decode_failure(error))
@@ -946,11 +1071,13 @@ class EpConnection:
             resource._set_snapshot(index, age, date, value)
 
     async def _read_snapshot(
-        self, resource: EpResource, raw: bytes
+        self, resource: EpResource, raw: bytes, *, tolerant: bool = False
     ) -> list[tuple[int, int, dt.datetime | None, Any]]:
         """Read the ``(age, date, value)`` triples, one per property in definition order. The
         value is the state of a property: a tensor the node sent without its elements is read
-        as a :class:`~esiur.data.TensorHead` there, and nowhere inside it."""
+        as a :class:`~esiur.data.TensorHead` there, and nowhere inside it. With ``tolerant`` a
+        value this version cannot decode is read as an :class:`~esiur.data.UndecodableValue`
+        and the properties after it are still read."""
         state: list[tuple[int, int, dt.datetime | None, Any]] = []
         offset = 0
         limits = self.parser.parse_limits()
@@ -961,7 +1088,17 @@ class EpConnection:
                 try:
                     value, used = reader(raw, offset, types=self.registry, **limits)
                 except (ParserError, NotImplementedError) as error:
-                    raise _decode_failure(error) from error
+                    if not tolerant or position != 2 or isinstance(error, ParserLimitError):
+                        raise _decode_failure(error) from error
+                    try:
+                        measured = ParsedTdu.measure(
+                            raw, offset, len(raw), self.parser.maximum_packet_size
+                        )
+                    except ParserError as limit:
+                        raise _decode_failure(limit) from limit
+                    if not measured.valid:
+                        raise _decode_failure(error) from error
+                    value, used = UndecodableValue(error), measured.total_length
                 parts.append(value)
                 offset += used
             age, date, value = parts
@@ -1006,7 +1143,12 @@ class EpConnection:
             raise _malformed("AttachResource did not return the resource's description.")
         cursor = _cursor(reply[1], reply[2])
         raw = reply[5] if len(reply) > 5 else None
-        state = await self._read_snapshot(resource, raw) if isinstance(raw, bytes) else []
+        # A value that still cannot be decoded keeps its last valid copy; the rest is merged.
+        state = (
+            await self._read_snapshot(resource, raw, tolerant=True)
+            if isinstance(raw, bytes)
+            else []
+        )
         resource._merge_resynchronization(state, cursor)
 
     async def _typedef_of(self, instance_id: int, type_id: int) -> TypeDef:
@@ -1210,7 +1352,8 @@ class EpConnection:
 
     def _apply_notification(self, action: int, values: Any) -> None:
         # [instance id, generation, revision, date, member index, value]; a region update
-        # carries [..., member index, base age, offset, elements].
+        # carries [..., member index, base age, offset, elements]. What a later version adds
+        # follows the value, and is not read.
         try:
             region = action == EpPacketNotification.PROPERTY_REGION_MODIFIED
             if not isinstance(values, list) or len(values) < (8 if region else 6):
@@ -1223,7 +1366,21 @@ class EpConnection:
             if not 0 <= index <= 0xFFFF:
                 return  # no type has such a member
             date = values[3] if isinstance(values[3], dt.datetime) else None
-            if region:
+            value = values[7 if region else 5]
+            if isinstance(value, UndecodableValue):
+                # Something a later version sends. The notification is dropped and the
+                # connection stays; the copy of a property is no longer the node's state.
+                if action == EpPacketNotification.EVENT_OCCURRED:
+                    logger.warning(
+                        "EP dropped an occurrence of event %d of resource %d: its value "
+                        "cannot be decoded (%s).",
+                        index,
+                        resource.instance_id,
+                        value.error,
+                    )
+                else:
+                    resource._discard_undecodable(index, cursor, value.error)
+            elif region:
                 resource._update_property_region(index, values[5], values[6], values[7], cursor, date)
             elif action == EpPacketNotification.PROPERTY_MODIFIED:
                 resource._update_property(index, values[5], cursor, date)
@@ -1669,6 +1826,8 @@ class EpConnection:
             EpAuthPacketHeader.MAXIMUM_COLLECTION_ITEMS: parser.maximum_collection_items,
             EpAuthPacketHeader.MAXIMUM_TYPE_METADATA_DEPTH: parser.maximum_type_metadata_depth,
             EpAuthPacketHeader.MAXIMUM_ENCRYPTED_RECORD_SIZE: parser.maximum_encrypted_record_size,
+            # In every header map that carries the version.
+            EpAuthPacketHeader.FEATURES: TypedList(t.u16, list(EP_FEATURES)),
         }
 
     def _compose_auth_headers(self, headers: dict[int, Any]) -> bytes:
@@ -1788,11 +1947,17 @@ def _has_remote_reference(value: Any) -> bool:
 
 _RECORD_HEADER_SIZE = 4
 
-#: Where the state of the property is in the values of a property notification.
-_STATE_INDEX: dict[int, int] = {
+#: Where the value is in the values of a resource notification. The items before it are
+#: frozen; a later version adds items after it.
+_VALUE_INDEX: dict[int, int] = {
     EpPacketNotification.PROPERTY_MODIFIED: 5,
+    EpPacketNotification.EVENT_OCCURRED: 5,
     EpPacketNotification.PROPERTY_REGION_MODIFIED: 7,
 }
+#: The notifications whose value is the state of a property, and may be a tensor head.
+_STATE_NOTIFICATIONS = frozenset(
+    (EpPacketNotification.PROPERTY_MODIFIED, EpPacketNotification.PROPERTY_REGION_MODIFIED)
+)
 
 _KNOWN_REQUESTS = frozenset(int(request) for request in EpPacketRequest)
 
@@ -1810,6 +1975,16 @@ def _require_protocol_version(headers: dict[int, Any]) -> None:
             f"Protocol version mismatch: this peer speaks version {EP_PROTOCOL_VERSION} and "
             f"the remote peer speaks version {stated}.",
         )
+
+
+def _features(value: Any) -> frozenset[int]:
+    """The numbers of a ``FEATURES`` header: a list of integers of any width. Anything else,
+    an absent header included, is an empty list; the header never fails a handshake."""
+    if not isinstance(value, list | tuple):
+        return frozenset()
+    if any(isinstance(item, bool) or not isinstance(item, int) or item < 0 for item in value):
+        return frozenset()
+    return frozenset(int(item) for item in value)
 
 
 def _strings(value: Any) -> list[str]:

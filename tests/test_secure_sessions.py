@@ -337,7 +337,7 @@ async def test_a_permissions_manager_decides_by_the_peers_identity() -> None:
         ) as bob:
             with pytest.raises(AsyncException) as denied:
                 await (await bob.get("sys/greeter")).set("label", "set by bob")
-            assert denied.value.code == ExceptionCode.ACCESS_DENIED
+            assert denied.value.code == ExceptionCode.SET_PROPERTY_DENIED
         async with await EpConnection.connect(context.url) as anonymous:
             with pytest.raises(AsyncException):
                 await (await anonymous.get("sys/greeter")).set("label", "set by nobody")

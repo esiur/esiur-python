@@ -43,6 +43,7 @@ from esiur.data import (
     TensorHead,
     TensorRegion,
     TruTensor,
+    UndecodableValue,
     as_tensor,
     is_tensor,
     plan_box_chunks,
@@ -708,6 +709,21 @@ class EpResource:
         if started is not None:
             self._pump(started)
 
+    def _discard_undecodable(self, index: int, cursor: ResourceCursor, error: Exception) -> None:
+        """A change of a property whose value this version cannot decode. The update is
+        dropped, the copy keeps its last valid value and age, and since it is no longer the
+        state of the node, the whole state is asked for."""
+        declared = self.typedef.property_by_index(index)
+        if declared is None or self._is_stale(self._property_cursors.get(index), cursor):
+            return
+        logger.warning(
+            "EP discarded an update of `%s`: the value of property `%s` cannot be decoded (%s).",
+            self.typedef.name,
+            declared.name,
+            error,
+        )
+        self._request_resynchronization(index, cursor.revision)
+
     def _update_property_region(
         self,
         index: int,
@@ -893,6 +909,8 @@ class EpResource:
                 continue
             self._unsynchronized.pop(index, None)
             # Not applied, and not asked for again: the node would send the same value.
+            if isinstance(value, UndecodableValue):
+                continue
             if _describe_mismatch(declared, value) is not None:
                 continue
             # A marked property takes the snapshot even at the revision already recorded: the

@@ -8,11 +8,13 @@ dependencies is not available; point ``ESIUR_TS_PATH`` at a checkout other than 
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from typing import Any
 
 import pytest
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
+from esiur.data import UInt32
 from esiur.net import EpConnection
 from esiur.net.packets import EpAuthPacketHeader, EpPacketRequest
 
@@ -83,12 +85,26 @@ async def test_a_value_larger_than_one_websocket_frame_round_trips(ts_server: di
 async def test_a_request_the_ts_server_does_not_handle_is_refused(
     ts_server: dict[str, Any],
 ) -> None:
-    # esiur-ts has no KeepAlive handler. A request a node does not handle is answered with
+    # esiur-ts has no ProcedureCall handler. A request a node does not handle is answered with
     # NotSupported, so the caller is not left waiting.
     async with await EpConnection.connect(url(ts_server)) as client:
         with pytest.raises(AsyncException) as refused:
-            await asyncio.wait_for(client.send_request(EpPacketRequest.KEEP_ALIVE), 5)
+            await asyncio.wait_for(client.send_request(EpPacketRequest.PROCEDURE_CALL, "x"), 5)
         assert refused.value.code == ExceptionCode.NOT_SUPPORTED
+
+
+async def test_the_ts_server_lists_its_features_and_answers_keep_alive(
+    ts_server: dict[str, Any],
+) -> None:
+    # docs/protocol-compatibility.md of esiur-dotnet: the features header and KeepAlive.
+    async with await EpConnection.connect(url(ts_server)) as client:
+        assert {1, 2, 3, 4} <= set(client.remote_features)
+        sent = datetime.now(timezone.utc)
+        first = await asyncio.wait_for(
+            client.send_request(EpPacketRequest.KEEP_ALIVE, sent, UInt32(0)), 5
+        )
+        assert isinstance(first[0], datetime)
+        assert int(first[1]) == 0
 
 
 async def test_connecting_to_a_closed_port_fails() -> None:

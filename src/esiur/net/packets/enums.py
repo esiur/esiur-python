@@ -160,3 +160,20 @@ class EpAuthPacketHeader(enum.IntEnum):
     MAXIMUM_TYPE_METADATA_DEPTH = 21
     #: Maximum protected encryption-record size accepted by this peer.
     MAXIMUM_ENCRYPTED_RECORD_SIZE = 22
+    #: What the sender answers or understands: a list of :class:`EpFeature` numbers, sent as
+    #: ``TypedList<UInt16>`` in every header map that carries ``VERSION``.
+    FEATURES = 23
+
+
+class EpFeature(enum.IntEnum):
+    """The numbers of the ``FEATURES`` header (docs/protocol-compatibility.md). A number is
+    assigned once and never reused; one this version does not know is kept as a plain ``int``."""
+
+    #: Answers ``ReattachResource``.
+    REATTACH = 1
+    #: Reads the ``Ages`` argument of a reattach and answers with ``Regions``.
+    REATTACH_REGIONS = 2
+    #: Answers ``QueryResourceJournal``.
+    JOURNAL = 3
+    #: Answers ``KeepAlive``.
+    KEEP_ALIVE = 4

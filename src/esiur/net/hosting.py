@@ -11,6 +11,10 @@ elements with ``GetPropertyRegion``, and writes a part of a tensor with ``SetPro
 
 Not ported yet, and answered ``NOT_IMPLEMENTED``: reattach, TypeDef synchronization, queries,
 creating, deleting and moving resources, streaming calls and journal queries.
+
+A denied request is answered as docs/protocol-compatibility.md lists: an attach with the
+Management error ``ATTACH_DENIED``, a call with the Management error ``INVOKE_DENIED``, and a
+write of a property or of a part of it with the Exception ``SET_PROPERTY_DENIED``.
 """
 
 from __future__ import annotations
@@ -423,7 +427,7 @@ class HostedSession:
         resource = self._resource(values[0])
         assert resource.instance is not None
         function = self._function(resource.instance.type.functions, values[1])
-        self._permit(resource, ActionType.EXECUTE, function, ExceptionCode.ACCESS_DENIED)
+        self._permit(resource, ActionType.EXECUTE, function, ExceptionCode.INVOKE_DENIED)
         arguments = await self._arguments(values[2] if len(values) > 2 else None)
         await self._call(callback_id, function, resource, arguments)
 
@@ -503,7 +507,13 @@ class HostedSession:
         if not 0 <= position < len(properties):
             raise _refuse(ExceptionCode.PROPERTY_NOT_FOUND)
         property_: Property[Any] = properties[position]
-        self._permit(resource, ActionType.SET_PROPERTY, property_, ExceptionCode.ACCESS_DENIED)
+        self._permit(
+            resource,
+            ActionType.SET_PROPERTY,
+            property_,
+            ExceptionCode.SET_PROPERTY_DENIED,
+            ErrorType.EXCEPTION,
+        )
         if property_.read_only:
             raise _refuse(ExceptionCode.READ_ONLY_PROPERTY, f"'{property_.name}' is read-only.")
         setattr(resource, property_.attribute, await self._materialize(values[2]))

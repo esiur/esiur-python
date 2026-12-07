@@ -1,4 +1,12 @@
-from .codec import compose, parse, parse_state_with_length, parse_with_length, parse_with_state
+from .codec import (
+    UndecodableValue,
+    compose,
+    parse,
+    parse_notification,
+    parse_state_with_length,
+    parse_with_length,
+    parse_with_state,
+)
 from .guard import ParserError, ParserLimitError
 from .gvwie import (
     GROUP_INT16,
@@ -71,7 +79,8 @@ __all__ = [
     "TruPrimitive", "TruTensor", "TruTypeDef", "TypeDefConstant",
     "TypeDefInfo", "TypeDefKind", "TypeDefProperty", "TypeDefinition", "TypeRegistry",
     "TypedList", "TypedMap", "TypedTuple", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128",
+    "UndecodableValue",
     "as_tensor", "compose", "compose_tdu", "framed_header", "is_tensor", "member", "name64",
-    "parse", "parse_state_with_length", "parse_with_length", "parse_with_state",
+    "parse", "parse_notification", "parse_state_with_length", "parse_with_length", "parse_with_state",
     "plan_box_chunks", "plan_chunks", "set_numpy_mapping", "signature_mode", "signature_of", "t", "to_indexed_map",
 ]

@@ -312,7 +312,7 @@ async def test_a_failing_callback_does_not_stop_the_connection() -> None:
 async def test_a_request_nobody_handles_is_answered_with_an_error() -> None:
     client, _ = await handshake()
     with pytest.raises(AsyncException) as unhandled:
-        await client.send_request(EpPacketRequest.KEEP_ALIVE)
+        await client.send_request(EpPacketRequest.QUERY)
     assert unhandled.value.code == ExceptionCode.NOT_IMPLEMENTED
 
 
