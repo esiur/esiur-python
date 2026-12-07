@@ -577,10 +577,12 @@ class HostedSession:
             for extent in size:
                 wanted *= extent
             if wanted > allocation:
-                raise _refuse(
+                # The words and the error type esiur-dotnet answers with.
+                raise _Refusal(
+                    ErrorType.EXCEPTION,
                     ExceptionCode.PARSER_LIMIT_EXCEEDED,
-                    f"A region of {wanted} bytes exceeds the peer's advertised "
-                    f"{allocation}-byte allocation limit.",
+                    f"Composed tensor would allocate {wanted} bytes at the peer, exceeding "
+                    f"its advertised {allocation}-byte limit.",
                 )
 
         # The age and the elements are read and the reply is sent in one step, with nothing

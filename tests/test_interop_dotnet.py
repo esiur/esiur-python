@@ -1,0 +1,461 @@
+"""Tensors beyond one packet and region writes between this library and a real esiur-dotnet
+peer, in both directions (docs/tensor-large.md and docs/tensor-region-writes.md of esiur-dotnet).
+
+Opt-in: set ``ESIUR_DOTNET_INTEROP`` to the path of the built interop program of esiur-ts
+(``interop/bin/Release/net10.0/InteropServer.dll``); without it every test here is skipped.
+
+As a node the program hosts ``sys/large`` (interop/LargeTensorProbe.cs): ``Weights``, a
+region-writable ``Tensor<Float32>[64,256]`` whose element ``i`` is ``i / 2``, and ``Plain``, a
+``Tensor<Float32>[2,3]`` that is not region writable. As a client
+(interop/LargeTensorClient.cs) it expects a node with the same two tensors, named ``weights`` and
+``plain``, and prints one ``ESIUR-DOTNET-LARGE-*`` line for every step that went well.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import socket
+import subprocess
+import threading
+from collections.abc import AsyncIterator, Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+
+from esiur.core import AsyncException, ErrorType, ExceptionCode
+from esiur.data import Tensor, TensorHead, TensorRegion, as_tensor, t
+from esiur.net import (
+    EpConnection,
+    EpServer,
+    ParserConfiguration,
+    PropertyModification,
+    TensorState,
+)
+from esiur.resource import MemoryStore, Property, Resource, Warehouse
+from esiur.security import AllowAll
+
+ROWS = 64
+COLUMNS = 256
+TOTAL_BYTES = ROWS * COLUMNS * 4
+#: What ``Reset`` puts in ``Weights``, and what the C# client expects of ``weights``.
+INITIAL = [i * 0.5 for i in range(ROWS * COLUMNS)]
+#: Below the 65536 bytes of the tensor, as the C# client's own limit.
+ALLOCATION_LIMIT = 16 * 1024
+CHUNK = 8192
+
+DLL = os.environ.get("ESIUR_DOTNET_INTEROP", "")
+
+pytestmark = pytest.mark.skipif(
+    not DLL, reason="set ESIUR_DOTNET_INTEROP to the path of InteropServer.dll"
+)
+
+
+def program() -> list[str]:
+    if shutil.which("dotnet") is None or not Path(DLL).is_file():
+        pytest.fail(f"ESIUR_DOTNET_INTEROP is set, but dotnet or '{DLL}' was not found")
+    return ["dotnet", DLL]
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+async def eventually(condition: Callable[[], bool], timeout: float = 10.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not condition():
+        assert asyncio.get_running_loop().time() < deadline, "the condition never became true"
+        await asyncio.sleep(0.01)
+
+
+def values_of(value: Any) -> list[Any]:
+    tensor = as_tensor(value)
+    assert tensor is not None
+    return tensor.values()
+
+
+def row_of(value: float, columns: int = COLUMNS) -> Tensor:
+    return Tensor.from_values(t.f32, (1, columns), [value] * columns)
+
+
+def rows(values: list[Any], first: int, count: int = 1) -> list[Any]:
+    return values[first * COLUMNS : (first + count) * COLUMNS]
+
+
+def checksum(values: list[Any]) -> float:
+    """``Checksum`` of LargeTensorProbe: the sum of row ``r`` times ``r + 1``."""
+    return float(sum(value * (i // COLUMNS + 1) for i, value in enumerate(values)))
+
+
+# ---- a Python client and the esiur-dotnet node -------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def dotnet_node() -> Iterator[str]:
+    """The esiur-dotnet interop node on a port of its own; gives its WebSocket address."""
+    port = free_port()
+    process = subprocess.Popen(
+        program(),
+        env={**os.environ, "ESIUR_INTEROP_PORT": str(port)},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert process.stdout is not None
+    stdout = process.stdout
+    ready = threading.Event()
+
+    def read() -> None:
+        # Read to the end, so that the node never blocks on a full pipe.
+        for line in stdout:
+            if f"ESIUR-INTEROP-READY {port}" in line:
+                ready.set()
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    try:
+        if not ready.wait(60):
+            process.kill()
+            stderr = process.stderr.read() if process.stderr else ""
+            pytest.fail(f"the esiur-dotnet interop node did not start: {stderr}")
+        yield f"ws://127.0.0.1:{port}"
+    finally:
+        process.kill()
+        process.wait(10)
+        reader.join(10)
+        process.stdout.close()
+        if process.stderr:
+            process.stderr.close()
+
+
+async def connect(address: str, **settings: Any) -> EpConnection:
+    """A client that cannot take the node's tensor in one value."""
+    parser = ParserConfiguration(maximum_allocation_size=ALLOCATION_LIMIT)
+    return await EpConnection.connect(address, parser=parser, **settings)
+
+
+async def fresh_large(connection: EpConnection) -> Any:
+    """The node keeps its state, so each test starts from ``Reset``: the tensor is replaced,
+    which this client is told with a head."""
+    large = await connection.get("sys/large")
+    before = large.age("Weights")
+    await large.Reset()
+    await eventually(lambda: large.age("Weights") > before)
+    return large
+
+
+async def node_values(large: Any) -> list[Any]:
+    """The tensor as the node holds it, row by row."""
+    values: list[Any] = []
+    for row in range(ROWS):
+        values.extend(await large.Row(row))
+    return values
+
+
+async def test_the_tensor_of_a_dotnet_node_arrives_as_a_head(dotnet_node: str) -> None:
+    async with await connect(dotnet_node) as connection:
+        large = await connection.get("sys/large")
+        # As the attach reply gave them: a head, and the small tensor with its elements.
+        assert large.Weights is None
+        assert large.get_tensor_head("Weights") == TensorHead(t.f32, (ROWS, COLUMNS))
+        assert large.get_tensor_head("Weights").byte_length == TOTAL_BYTES
+        assert large.tensor_state("Weights") is TensorState.UNLOADED
+        assert large.get_tensor_head("Plain") is None
+        plain = as_tensor(large.Plain)
+        assert plain is not None and str(plain) == "Tensor<Float32>[2,3]"
+
+        # A whole value above the limit is a head in a notification too.
+        seen: list[PropertyModification] = []
+        large.on_modification("Weights", seen.append)
+        before = large.age("Weights")
+        await large.Reset()
+        await eventually(lambda: bool(seen))
+        assert seen[0].head == TensorHead(t.f32, (ROWS, COLUMNS))
+        assert seen[0].value is None and seen[0].region_offset is None
+        assert seen[0].age == large.age("Weights") > before
+        assert large.Weights is None
+        assert large.tensor_state("Weights") is TensorState.UNLOADED
+
+
+async def test_a_region_of_an_unloaded_tensor_of_a_dotnet_node(dotnet_node: str) -> None:
+    async with await connect(dotnet_node) as connection:
+        large = await fresh_large(connection)
+        region = as_tensor(await large.get_region("Weights", (5, 0), (2, COLUMNS)))
+        assert region is not None and str(region) == "Tensor<Float32>[2,256]"
+        assert region.values() == rows(INITIAL, 5, 2)
+        corner = await large.get_region("Weights", (63, 254), (1, 2))
+        assert values_of(corner) == [8191.0, 8191.5]
+        # Nothing was loaded by it.
+        assert large.Weights is None
+        assert large.tensor_state("Weights") is TensorState.UNLOADED
+
+        # 20 rows are 20480 bytes, above what this client said it allocates.
+        with pytest.raises(AsyncException) as too_large:
+            await large.get_region("Weights", (0, 0), (20, COLUMNS))
+        assert too_large.value.type == ErrorType.EXCEPTION
+        assert too_large.value.code == ExceptionCode.PARSER_LIMIT_EXCEEDED
+        assert (
+            "Composed tensor would allocate 20480 bytes at the peer, exceeding its advertised "
+            "16384-byte limit." in str(too_large.value)
+        )
+
+
+async def test_load_tensor_reads_the_tensor_of_a_dotnet_node(dotnet_node: str) -> None:
+    async with await connect(dotnet_node, tensor_chunk_size=CHUNK) as connection:
+        large = await fresh_large(connection)
+        progress: list[tuple[int, int]] = []
+        loaded = await large.load_tensor("Weights", lambda done, total: progress.append((done, total)))
+        assert values_of(loaded) == INITIAL
+        assert large.Weights is loaded
+        assert large.get_tensor_head("Weights") is None
+        assert large.tensor_state("Weights") is TensorState.LOADED
+        assert [done for done, _ in progress] == [
+            CHUNK * n for n in range(1, TOTAL_BYTES // CHUNK + 1)
+        ]
+        assert all(size == TOTAL_BYTES for _, size in progress)
+        assert await large.Checksum() == checksum(INITIAL)
+
+        # The loaded copy stays live: a region that fits comes with its elements...
+        await large.FillRows(2, 1, 5.0)
+        await eventually(lambda: rows(values_of(large.Weights), 2) == [5.0] * COLUMNS)
+        # ...and one that does not as a head, whose box this client reads.
+        seen: list[PropertyModification] = []
+        large.on_modification("Weights", seen.append)
+        await large.FillRows(8, 40, 7.0)
+        await eventually(lambda: bool(seen) and seen[-1].head is None)
+        assert seen[0].head == TensorHead(t.f32, (40, COLUMNS))
+        assert seen[0].region_offset == (8, 0)
+        expected = list(INITIAL)
+        expected[2 * COLUMNS : 3 * COLUMNS] = [5.0] * COLUMNS
+        expected[8 * COLUMNS : 48 * COLUMNS] = [7.0] * (40 * COLUMNS)
+        assert values_of(large.Weights) == expected
+        assert await large.Checksum() == checksum(expected)
+        assert not large._unsynchronized
+
+
+@pytest.mark.parametrize("chunk", [1024, 4096])
+async def test_a_load_while_a_dotnet_node_writes_ends_with_its_tensor(
+    dotnet_node: str, chunk: int
+) -> None:
+    async with await connect(
+        dotnet_node, tensor_chunk_size=chunk, tensor_fetch_window=2
+    ) as connection:
+        large = await fresh_large(connection)
+        loading = asyncio.ensure_future(large.load_tensor("Weights"))
+        # Rows change on the node while the chunks are read: some before their chunk was
+        # read, some after, one of them twice, and a box of several rows.
+        writes = [(0, 1, 11.0), (63, 1, 12.0), (30, 3, 13.0), (5, 1, 14.0), (31, 1, 15.0)]
+        for row, count, value in writes:
+            await large.FillRows(row, count, value)
+            await asyncio.sleep(0)
+        loaded = await asyncio.wait_for(loading, 30)
+        assert large.Weights is loaded
+        # And once more when the copy is loaded.
+        await large.FillRows(40, 2, 16.0)
+
+        expected = list(INITIAL)
+        for row, count, value in [*writes, (40, 2, 16.0)]:
+            expected[row * COLUMNS : (row + count) * COLUMNS] = [value] * (count * COLUMNS)
+        await eventually(
+            lambda: large.tensor_state("Weights") is TensorState.LOADED
+            and values_of(large.Weights) == expected
+        )
+        # What the node itself holds.
+        assert await node_values(large) == expected
+        assert await large.Checksum() == checksum(expected)
+        assert not large._unsynchronized and not large._resynchronizing
+
+
+async def test_a_region_write_to_a_dotnet_node(dotnet_node: str) -> None:
+    async with (
+        await connect(dotnet_node, tensor_chunk_size=CHUNK) as connection,
+        await connect(dotnet_node) as other,
+    ):
+        large = await fresh_large(connection)
+        watcher = await other.get("sys/large")
+        await large.load_tensor("Weights")
+        seen: list[PropertyModification] = []
+        large.on_modification("Weights", seen.append)
+        told: list[PropertyModification] = []
+        watcher.on_modification("Weights", told.append)
+        age = large.age("Weights")
+
+        revision = await large.set_region("Weights", (7, 0), row_of(5))
+        assert revision == age + 1
+        # The write comes back as a region update, to the writer and to everyone else.
+        await eventually(lambda: bool(seen) and bool(told))
+        assert seen[0].region_offset == (7, 0) and seen[0].head is None
+        assert seen[0].region is not None
+        assert values_of(seen[0].region.value) == [5.0] * COLUMNS
+        assert seen[0].age == large.age("Weights") == revision
+        assert rows(values_of(large.Weights), 6, 3) == (
+            rows(INITIAL, 6) + [5.0] * COLUMNS + rows(INITIAL, 8)
+        )
+        # The other client holds no elements: the region only advances its age.
+        assert watcher.Weights is None and watcher.age("Weights") == revision
+        assert told[0].region_offset == (7, 0)
+
+        # The node has the elements.
+        assert list(await large.Row(7)) == [5.0] * COLUMNS
+        assert list(await large.Row(8)) == rows(INITIAL, 8)
+        assert values_of(await watcher.get_region("Weights", (7, 254), (2, 2))) == [
+            5.0,
+            5.0,
+            INITIAL[8 * COLUMNS + 254],
+            INITIAL[8 * COLUMNS + 255],
+        ]
+
+
+async def test_a_conditional_region_write_to_a_dotnet_node(dotnet_node: str) -> None:
+    async with await connect(dotnet_node) as connection:
+        large = await fresh_large(connection)
+        seen = large.age("Weights")
+        # An unloaded tensor is written by regions too.
+        first = await large.set_region("Weights", (7, 0), row_of(5))
+        await eventually(lambda: large.age("Weights") == first)
+
+        # A write that builds on a revision the property has left.
+        with pytest.raises(AsyncException) as conflict:
+            await large.set_region("Weights", (2, 0), row_of(8), base_age=seen)
+        assert conflict.value.type == ErrorType.EXCEPTION
+        assert conflict.value.code == ExceptionCode.REVISION_CONFLICT
+        assert (
+            f"Property `Weights` is at revision {first} and the write builds on revision {seen}."
+            in str(conflict.value)
+        )
+        assert list(await large.Row(2)) == rows(INITIAL, 2)
+        assert large.age("Weights") == first
+
+        # And the same write on the revision the property has.
+        retried = await large.set_region(
+            "Weights", (2, 0), row_of(8), base_age=large.age("Weights")
+        )
+        assert retried == first + 1
+        await eventually(lambda: large.age("Weights") == retried)
+        assert list(await large.Row(2)) == [8.0] * COLUMNS
+
+
+async def test_region_writes_a_dotnet_node_refuses(dotnet_node: str) -> None:
+    async with await connect(dotnet_node) as connection:
+        large = await fresh_large(connection)
+        age = large.age("Weights")
+
+        with pytest.raises(AsyncException) as plain:
+            await large.set_region("Plain", (0, 0), Tensor.from_values(t.f32, (1, 1), [1]))
+        assert plain.value.type == ErrorType.EXCEPTION
+        assert "Property `Plain` does not accept region writes." in str(plain.value)
+
+        # What the proxy can see is refused before anything is sent, with the node's words.
+        with pytest.raises(ValueError, match="cannot take a region of Tensor<Float64>"):
+            await large.set_region("Weights", (0, 0), Tensor.from_values(t.f64, (1, 1), [1]))
+        with pytest.raises(ValueError, match="Tensor<Float32>\\[64,256\\]"):
+            await large.set_region("Weights", (ROWS, 0), row_of(1))
+
+        assert await large.Checksum() == checksum(INITIAL)
+        assert large.age("Weights") == age
+
+
+# ---- the esiur-dotnet client and a Python node -------------------------------------------------
+
+
+class Large(Resource):
+    """What interop/LargeTensorClient.cs expects at ``sys/large``."""
+
+    weights = Property(
+        t.tensor(t.f32, (ROWS, COLUMNS)),
+        default_factory=lambda: Tensor.from_values(t.f32, (ROWS, COLUMNS), INITIAL),
+        region_writable=True,
+    )
+    plain = Property(
+        t.tensor(t.f32, (2, 3)),
+        default_factory=lambda: Tensor.from_values(t.f32, (2, 3), [0] * 6),
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.written: list[TensorRegion] = []
+
+    def on_region_writing(self, name: str, region: TensorRegion, sender: Any) -> None:
+        self.written.append(region)
+
+
+@pytest_asyncio.fixture
+async def python_node() -> AsyncIterator[tuple[EpServer, Large]]:
+    warehouse = Warehouse()
+    warehouse.register_permissions(AllowAll())
+    await warehouse.put("sys", MemoryStore())
+    large = await warehouse.put("sys/large", Large())
+    await warehouse.open()
+    server = await EpServer.listen(warehouse, port=0)
+    try:
+        yield server, large
+    finally:
+        await server.close()
+        await warehouse.close()
+
+
+async def test_the_dotnet_client_uses_the_large_tensor_of_a_python_node(
+    python_node: tuple[EpServer, Large],
+) -> None:
+    server, large = python_node
+    process = await asyncio.create_subprocess_exec(
+        *program(),
+        env={
+            **os.environ,
+            "ESIUR_INTEROP_CLIENT_ENDPOINT": f"ws://127.0.0.1:{server.port}",
+            "ESIUR_INTEROP_CLIENT_MODE": "large",
+        },
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(process.communicate(), 90)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    stdout = out.decode(errors="replace")
+    report = f"exit code {process.returncode}\n{stdout}\n{err.decode(errors='replace')}"
+    assert process.returncode == 0, report
+    lines = [line.strip() for line in stdout.splitlines()]
+
+    def line(prefix: str) -> str:
+        found = [text for text in lines if text.startswith(prefix)]
+        assert len(found) == 1, f"{prefix}: {report}"
+        return found[0]
+
+    # Every line the client has, in its order.
+    steps = ["HEAD", "REGION-OK", "LOADED", "WROTE", "CONFLICT", "CONDITIONAL", "REFUSED"]
+    printed = [text.split()[0] for text in lines if text.startswith("ESIUR-DOTNET-LARGE-")]
+    assert printed == [f"ESIUR-DOTNET-LARGE-{step}" for step in steps], report
+
+    assert line("ESIUR-DOTNET-LARGE-HEAD") == f"ESIUR-DOTNET-LARGE-HEAD 64x256 {TOTAL_BYTES}"
+    assert line("ESIUR-DOTNET-LARGE-LOADED") == f"ESIUR-DOTNET-LARGE-LOADED {ROWS * COLUMNS}"
+    # The tensor was never changed before, so the two writes are the revisions 1 and 2.
+    assert line("ESIUR-DOTNET-LARGE-WROTE") == "ESIUR-DOTNET-LARGE-WROTE 1"
+    assert (
+        "Property `weights` is at revision 1 and the write builds on revision 0."
+        in line("ESIUR-DOTNET-LARGE-CONFLICT")
+    )
+    assert line("ESIUR-DOTNET-LARGE-CONDITIONAL") == "ESIUR-DOTNET-LARGE-CONDITIONAL 2"
+    assert "Property `plain` does not accept region writes." in line("ESIUR-DOTNET-LARGE-REFUSED")
+
+    # What the client wrote is what this node holds.
+    expected = list(INITIAL)
+    expected[7 * COLUMNS : 8 * COLUMNS] = [5.0] * COLUMNS
+    expected[2 * COLUMNS : 3 * COLUMNS] = [8.0] * COLUMNS
+    assert values_of(large.weights) == expected
+    assert [(region.offset, region.value.shape) for region in large.written] == [
+        ((7, 0), (1, COLUMNS)),
+        ((2, 0), (1, COLUMNS)),
+    ]
+    assert large.instance is not None
+    assert large.instance.age_of(0) == 2 and large.instance.age_of(1) == 0
+    assert values_of(large.plain) == [0] * 6

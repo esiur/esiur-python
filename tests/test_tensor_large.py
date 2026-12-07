@@ -559,7 +559,12 @@ async def test_a_region_too_large_for_the_reply_is_refused_and_a_smaller_one_is_
         # 32 rows are 32 KiB, twice what the client accepts in one value.
         with pytest.raises(AsyncException) as refused:
             await remote.get_region("weights", (0, 0), (32, COLUMNS))
+        assert refused.value.type == ErrorType.EXCEPTION
         assert refused.value.code == ExceptionCode.PARSER_LIMIT_EXCEEDED
+        assert (
+            "Composed tensor would allocate 32768 bytes at the peer, exceeding its advertised "
+            "16384-byte limit." in str(refused.value)
+        )
 
         rows = as_tensor(await remote.get_region("weights", (0, 0), (16, COLUMNS)))
         assert rows is not None and len(rows.values()) == 16 * COLUMNS

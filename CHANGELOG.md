@@ -51,8 +51,9 @@ release speaks protocol version 2, the version of the esiur-dotnet and esiur-ts 
   with `NotImplemented`, so a .NET or TypeScript proxy that has to resynchronize against a Python
   node gets that error. The region deltas of a reattach (`docs/tensor-reattach.md`) are therefore not
   here either: a proxy resynchronizes by detaching and attaching again.
-- The tests run against esiur-ts in both directions and against the shared wire vectors. This
-  release has not been run against esiur-dotnet.
+- The tests run against esiur-ts in both directions and against the shared wire vectors. Against
+  esiur-dotnet only the large tensors and the region writes are run, in both directions, by
+  `tests/test_interop_dotnet.py` when `ESIUR_DOTNET_INTEROP` names a built interop node.
 
 ### Migration notes
 
