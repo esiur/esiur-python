@@ -13,7 +13,15 @@ from .registry import TypeDefConstant, TypeDefinition, TypeDefProperty, TypeRegi
 from .signature import name64, signature_mode, signature_of
 from .structure import IndexedStructure, member, to_indexed_map
 from .tdu import ParsedTdu, TduClass, TduIdentifier, compose_tdu, framed_header
-from .tru import Tru, TruComposite, TruIdentifier, TruPrimitive, TruTypeDef
+from .tensor import (
+    Tensor,
+    TensorDeclarationError,
+    TensorRegion,
+    as_tensor,
+    is_tensor,
+    set_numpy_mapping,
+)
+from .tru import Tru, TruComposite, TruIdentifier, TruPrimitive, TruTensor, TruTypeDef
 from .typed import TypedList, TypedMap, TypedTuple, t
 from .typedefinfo import (
     ArgumentDefFlags,
@@ -56,10 +64,11 @@ __all__ = [
     "FunctionDefInfo", "GroupCodec", "IndexedStructure", "Int8", "Int16", "Int32", "Int64",
     "Int128", "MemberDefInfo", "NotModified", "OperationEffects", "OrderingControl",
     "ParsedTdu", "ParserError", "ParserLimitError", "PropertyDefFlags", "PropertyDefInfo",
-    "ResourceId", "ResourceLink", "StreamMode", "TduClass", "TduIdentifier", "Tru",
-    "TruComposite", "TruIdentifier", "TruPrimitive", "TruTypeDef", "TypeDefConstant",
+    "ResourceId", "ResourceLink", "StreamMode", "TduClass", "TduIdentifier", "Tensor",
+    "TensorDeclarationError", "TensorRegion", "Tru", "TruComposite", "TruIdentifier",
+    "TruPrimitive", "TruTensor", "TruTypeDef", "TypeDefConstant",
     "TypeDefInfo", "TypeDefKind", "TypeDefProperty", "TypeDefinition", "TypeRegistry",
     "TypedList", "TypedMap", "TypedTuple", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128",
-    "compose", "compose_tdu", "framed_header", "member", "name64", "parse",
-    "parse_with_length", "signature_mode", "signature_of", "t", "to_indexed_map",
+    "as_tensor", "compose", "compose_tdu", "framed_header", "is_tensor", "member", "name64",
+    "parse", "parse_with_length", "set_numpy_mapping", "signature_mode", "signature_of", "t", "to_indexed_map",
 ]

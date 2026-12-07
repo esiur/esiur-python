@@ -92,7 +92,8 @@ class ArgumentDefFlags(enum.IntFlag):
 class MemberDefInfo(IndexedStructure):
     """What every member kind (property, function, event, constant, argument) shares."""
 
-    index: int = member(0x00, 0, expect=int)
+    #: Numbered within its kind, 0 to 65535, and sent in the fewest bytes.
+    index: int = member(0x00, 0, wire=t.u16, expect=int)
     name: str = member(0x01, "", expect=str)
     #: Raw flags byte; interpret it with the subclass's own ``*DefFlags``.
     flags: int = member(0x02, 0, expect=int)

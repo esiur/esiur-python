@@ -76,6 +76,8 @@ class EpPacketNotification(enum.IntEnum):
     # Invoke
     PROPERTY_MODIFIED = 0x0
     EVENT_OCCURRED = 0x1
+    #: Part of a tensor property changed; carries the region and the age it builds on.
+    PROPERTY_REGION_MODIFIED = 0x2
     # Manage
     RESOURCE_DESTROYED = 0x8
     RESOURCE_REASSIGNED = 0x9

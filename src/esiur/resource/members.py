@@ -27,7 +27,8 @@ import types
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast, overload
 
-from esiur.data import Tru, t
+from esiur.data import TensorDeclarationError, Tru, t
+from esiur.data.tensor import describe_tensor_mismatch
 
 if TYPE_CHECKING:
     from .resource import Resource
@@ -88,6 +89,9 @@ class Property(Generic[_T]):
         return values[self.attribute]  # type: ignore[no-any-return]
 
     def __set__(self, obj: object, value: _T) -> None:
+        mismatch = describe_tensor_mismatch(self.type, value)
+        if mismatch is not None:
+            raise TensorDeclarationError(f"Property `{self.name}` {mismatch}")
         obj.__dict__[self.attribute] = value
         instance = getattr(obj, "instance", None)
         if instance is not None:
@@ -112,6 +116,9 @@ class EventSource:
 
     def emit(self, value: Any = None) -> None:
         """Raise the event: local listeners run, then attached peers that want it are told."""
+        mismatch = describe_tensor_mismatch(self._event.type, value)
+        if mismatch is not None:
+            raise TensorDeclarationError(f"Event `{self._event.name}` {mismatch}")
         for listener in list(self._listeners):
             try:
                 result = listener(value)

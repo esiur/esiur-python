@@ -20,6 +20,11 @@ from esiur.data import (
 
 _M = TypeVar("_M", PropertyDefInfo, FunctionDefInfo, EventDefInfo)
 
+#: Members of one kind a type can have: their indexes are 0 to 65535.
+MAXIMUM_MEMBERS = 65536
+#: Constants a type can have: an enum value is sent as its constant's index in one byte.
+MAXIMUM_CONSTANTS = 256
+
 
 class TypeDef:
     """The members of one type. Names are matched exactly first, then ignoring case and
@@ -32,6 +37,17 @@ class TypeDef:
         self.functions = tuple(info.functions or ())
         self.events = tuple(info.events or ())
         self.constants = tuple(info.constants or ())
+        # A member index is 16 bits wide on the wire, and members are numbered per kind. A
+        # constant is named by one byte, the form an enum value has on the wire.
+        full_name = f"{info.namespace}.{info.name}" if info.namespace else info.name
+        for members, kind, limit in (
+            (self.properties, "properties", MAXIMUM_MEMBERS),
+            (self.functions, "functions", MAXIMUM_MEMBERS),
+            (self.events, "events", MAXIMUM_MEMBERS),
+            (self.constants, "constants", MAXIMUM_CONSTANTS),
+        ):
+            if len(members) > limit:
+                raise ValueError(f"{full_name} has more than {limit} {kind}.")
         self._properties_by_index = {m.index: m for m in self.properties}
         self._functions_by_index = {m.index: m for m in self.functions}
         self._events_by_index = {m.index: m for m in self.events}

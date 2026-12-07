@@ -5,9 +5,12 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+
+from esiur.data import TensorRegion, as_tensor
+from esiur.data.tensor import describe_missing_region, region_fits
 
 from .cursor import ResourceCursor
 from .hosted import HostedType
@@ -31,6 +34,11 @@ class PropertyModified:
     age: int
     cursor: ResourceCursor
     recorded_at: dt.datetime
+    #: The part that changed, for a region update; ``None`` for a whole-value modification.
+    #: ``value`` is the whole value either way.
+    region: TensorRegion | None = None
+    #: The age the property had just before a region update; 0 for a whole value.
+    base_age: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +144,46 @@ class Instance:
         for listener in list(self._property_listeners):
             self._call(listener, change)
 
+    def modified_region(
+        self, name: str | Property[Any], offset: Sequence[int], size: Sequence[int]
+    ) -> None:
+        """Part of a tensor property was changed in place: publish only that part.
+
+        Change the elements first, then name the region::
+
+            self.weights[row, :] = 0
+            self.instance.modified_region("weights", (row, 0), (1, columns))
+
+        The region is copied out of the tensor here, takes the next revision like any
+        modification, and reaches attached peers as a ``PropertyRegionModified``. A region
+        never changes the shape; assign the property to replace the tensor."""
+        index = self._index_of_property(name)
+        if index < 0:
+            raise AttributeError(f"{self.type.name} has no property '{name}'.")
+        property_ = self.type.properties[index]
+        whole = self.value_of(index)
+        tensor = as_tensor(whole)
+        if tensor is None:
+            raise ValueError(f"Property `{property_.name}` holds no tensor to take a region of.")
+        if not region_fits(tensor.shape, offset, size):
+            raise ValueError(
+                f"Property `{property_.name}` is {tensor} and "
+                f"{describe_missing_region(offset, size)}."
+            )
+        # Copied once, so nothing downstream keeps a reference into the live tensor.
+        region = TensorRegion(tuple(offset), tensor.copy_region(offset, size))
+        base_age = self._ages[index]
+        cursor = self._next_cursor()
+        now = dt.datetime.now(dt.timezone.utc)
+        self._ages[index] = cursor.revision
+        self._dates[index] = now
+        self.store.modify_region(self.resource, index, region, whole, cursor.revision, now)
+        change = PropertyModified(
+            self.resource, index, whole, cursor.revision, cursor, now, region, base_age
+        )
+        for listener in list(self._property_listeners):
+            self._call(listener, change)
+
     def event_occurred(self, event: Event, value: Any) -> None:
         """An exported event was raised."""
         try:
@@ -149,11 +197,16 @@ class Instance:
         for listener in list(self._event_listeners):
             self._call(listener, occurrence)
 
-    def _index_of_property(self, property_: Property[Any]) -> int:
+    def _index_of_property(self, property_: Property[Any] | str) -> int:
+        """The index of a property, given the descriptor, its attribute or its exported name."""
         properties = self.type.properties
         for index, candidate in enumerate(properties):
             if candidate is property_:
                 return index
+        if isinstance(property_, str):
+            for index, candidate in enumerate(properties):
+                if property_ in (candidate.attribute, candidate.name):
+                    return index
         return -1
 
     def _next_cursor(self) -> ResourceCursor:

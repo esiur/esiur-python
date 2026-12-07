@@ -247,7 +247,7 @@
   {
     "name": "typed_list_f64",
     "python": "TypedList(t.f64, [1.5, 2, 3.25])",
-    "hex": "880e480d1a0000c03f09021a00005040"
+    "hex": "881a480d000000000000f83f00000000000000400000000000000a40"
   },
   {
     "name": "typed_list_of_typed_lists",

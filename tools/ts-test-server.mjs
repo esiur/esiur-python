@@ -1,5 +1,6 @@
 // Starts a real esiur-ts EpServer (WebSocket) for the interop tests: it bundles the esiur-ts SOURCE
-// with esbuild, serves two resources (sys/greeter, sys/other) that refer to each other, prints {"port": ..., "greeterId": ..., "otherId": ...} on one
+// with esbuild, serves two resources (sys/greeter, sys/other) that refer to each other and one with a
+// tensor property (sys/model), prints {"port": ..., "greeterId": ..., "otherId": ...} on one
 // line, and runs until stdin closes.
 // Usage: node tools/ts-test-server.mjs [path-to-esiur-ts]
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -17,6 +18,7 @@ import { MemoryStore } from "${root}/src/stores/MemoryStore.ts";
 import { Resource } from "${root}/src/resource/Resource.ts";
 import { Export, AutoDelivered, event, type EventSource } from "${root}/src/resource/decorators.ts";
 import { t } from "${root}/src/data/descriptors.ts";
+import { Tensor } from "${root}/src/data/Tensor.ts";
 import { Ruling } from "${root}/src/security/permissions/Ruling.ts";
 import { PasswordAuthenticationProvider, IdentityPassword, PasswordHash } from "${root}/src/security/providers/index.ts";
 import { AesEncryptionProvider } from "${root}/src/security/cryptography/AesEncryptionProvider.ts";
@@ -70,6 +72,29 @@ class Greeter extends Resource {
   }
 }
 
+// A tensor property that is replaced whole (reset) and changed in part (fillRow).
+class Model extends Resource {
+  @Export(t.tensor(t.f32, [2, 3])) accessor weights = Model.initial();
+  @Export(t.list(t.f32)) accessor levels = [1.5, 2.5];
+
+  static initial(): Tensor {
+    return new Tensor(t.f32, [2, 3], new Float32Array([0.5, 0.25, 1, 2, 3, 4]));
+  }
+  @Export(t.void) reset(): void {
+    this.weights = Model.initial();
+  }
+  @Export(t.void, [t.i32, t.f32]) fillRow(row: number, value: number): void {
+    (this.weights.data as Float32Array).fill(value, row * 3, row * 3 + 3);
+    this.instance!.modifiedRegion("weights", [row, 0], [1, 3]);
+  }
+  @Export(t.tensor(t.f32), [t.tensor(t.f32)]) double(input: Tensor): Tensor {
+    return new Tensor(t.f32, input.shape, Float32Array.from(input.data as Float32Array, (v) => v * 2));
+  }
+  @Export(t.tensor(t.i16, [null]), [t.i32]) count(length: number): Tensor {
+    return new Tensor(t.i16, [length], Int16Array.from({ length }, (_, i) => i));
+  }
+}
+
 const warehouse = new Warehouse();
 warehouse.registerManager(new AllowAll() as never, true);
 warehouse.registerAuthenticationProvider(new Accounts());
@@ -77,6 +102,7 @@ warehouse.registerEncryptionProvider(new AesEncryptionProvider());
 await warehouse.put("sys", new MemoryStore());
 const greeter = await warehouse.put("sys/greeter", new Greeter());
 const other = await warehouse.put("sys/other", new Greeter());
+await warehouse.put("sys/model", new Model());
 await warehouse.open();
 // Two resources that refer to each other.
 greeter.partner = other;

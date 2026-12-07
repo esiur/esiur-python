@@ -31,6 +31,9 @@ It is a port of [esiur-ts](https://github.com/esiur/esiur-ts) and must stay wire
 | Transports: WebSocket (`pip install esiur[websockets]`) and TCP | Done, client and server. HTTP long-poll not started |
 | Server: `EpServer` (WebSocket and TCP listeners) | Done. No connection-admission limits yet. `EpHttpHandler` (ASGI) not started |
 | Authentication: `password-sha3-v1` in all three modes (initiator, responder, dual identity), providers, sessions seen by permissions managers | Done, both directions against esiur-ts. Only the password protocol exists; others plug in as `AuthenticationProvider`s |
+| Tensors: `Tensor`, `TruTensor`, `t.tensor`, Float16 elements, packed `TypedList` of Float32/Float64, declared shapes checked on properties, arguments, events and return values | Done, checked against the shared `tensor-v1.json` vectors and a live esiur-ts peer. Not yet: casting a `list` to a declared tensor, NumPy scalars |
+| Region updates: `Instance.modified_region`, `Store.modify_region`, `PropertyRegionModified` on both sides | Done, both directions against esiur-ts. A proxy that misses an update detaches and attaches again (no reattach yet). No journal, so regions are not recorded |
+| Protocol version 2 and 16-bit member indexes | Done. A peer that sends another version, or none, is refused in the handshake |
 | Encryption: `aes-gcm` (AES-256-GCM records, HKDF-SHA256 keys), negotiated in the handshake (`pip install esiur[crypto]`) | Done, both directions against esiur-ts. Not yet: address-bound mode (`EncryptWithSessionKeyAndAddress`; esiur-ts cannot run it either) |
 
 The plan follows the order esiur-ts was built in, so each layer can be checked against
@@ -49,6 +52,8 @@ it before the next is added.
 | `list`/`tuple`, `dict` | List, Map |
 | `Int8`, `UInt32`, `Float32`, `Int128`, ... | pin a specific width |
 | `TypedList(t.i32, [...])`, `TypedMap(t.string, t.f64, {...})`, `TypedTuple([t.i32, t.string], (...))` | Typed list / map / tuple; decode back to `list` / `dict` / `tuple` |
+| `TypedList(t.f32, [...])`, `TypedList(t.f64, [...])` | Packed: the raw little-endian floats, no per-element header |
+| `Tensor`, `numpy.ndarray` | Tensor (`t.tensor(t.f32, (None, 768))` declares one; `None` is a free dimension). Decodes to a read-only `numpy.ndarray` over the packet when NumPy is installed (`pip install esiur[numpy]`), otherwise to a `Tensor`; `set_numpy_mapping(False)` always gives a `Tensor` |
 | `t.list(t.i32)`, `t.nullable(t.string)`, ... (a `Tru`) | TRU value |
 | `TypeDefInfo`, `PropertyDefInfo`, ... or any `IndexedStructure` dataclass | TypeDef (0x81) / sparse `TypedMap<UInt8, dynamic>`; decode back to the dataclass (`TypeDefInfo`) or a `dict` |
 | dataclass registered with `TypeRegistry.register_record`, `Enum` registered with `register_enum` | Typed value with a `TruTypeDef`; pass `types=registry` to `compose` and `parse` |
@@ -69,6 +74,9 @@ Regenerate it after building esiur-ts with `node tools/gen-ts-vectors.mjs ../esi
 source instead, with `node tools/gen-typedef-vectors.mjs ../esiur-ts`.
 `tests/fixtures/ts-packet-vectors.json` (packet composing, all 256 header bytes, every truncated prefix)
 comes from the esiur-ts build, with `node tools/gen-packet-vectors.mjs ../esiur-ts`.
+`tests/fixtures/tensor-v1.json` is a copy of `test/conformance/fixtures/tensor-v1.json` in esiur-ts, the
+vector set every Esiur library reads; copy it again when esiur-ts regenerates it.
+The NumPy half of the tensor tests is skipped when NumPy is not installed.
 
 ## Connecting
 
@@ -145,6 +153,31 @@ declared types describe the members to peers; values are written the way esiur-t
 (`RuntimeError: boom`), and one the permissions managers deny with `AccessDenied`. By default a
 peer may attach, read and call but not write; register a `PermissionsManager` (or `AllowAll`) to
 decide otherwise.
+
+### Tensors and region updates
+
+```python
+from esiur.data import Tensor, TensorRegion, as_tensor, t
+
+class Model(Resource):
+    weights = Property(t.tensor(t.f32, (2, 3)),
+                       default_factory=lambda: Tensor.from_values(t.f32, (2, 3), [0] * 6))
+    batch = Property(t.tensor(t.f32, (None, 4)))        # None is a free dimension
+
+    @function(t.void, [t.i32, t.f32])
+    def fill_row(self, row, value):
+        tensor = as_tensor(self.weights)                # a Tensor, whatever the property holds
+        tensor.assign_region(TensorRegion((row, 0), Tensor.from_values(t.f32, (1, 3), [value] * 3)))
+        self.instance.modified_region("weights", (row, 0), (1, 3))   # peers get this row only
+```
+
+A tensor is sent as its raw little-endian elements after a small header. Assigning the property
+replaces the tensor for every peer; `modified_region` sends only the part changed in place. A value
+that does not fit the declared element type and shape is refused where it is assigned, passed or
+returned (``Property `weights` is declared Tensor<Float32>[2,3] and cannot hold
+Tensor<Float32>[2,4].``). With NumPy installed a property may hold an `ndarray` directly, and what
+a peer receives is a read-only `ndarray`; a proxy that missed an update notices on the next region
+update, detaches and attaches again, and then holds the current tensor.
 
 ## Authentication and encryption
 

@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .tru import Tru, TruComposite, TruIdentifier, TruPrimitive, tuple_identifier
+from .tru import Tru, TruComposite, TruIdentifier, TruPrimitive, TruTensor, tuple_identifier
 
 
 class _Types:
@@ -36,6 +36,8 @@ class _Types:
     i64 = TruPrimitive(TruIdentifier.INT64)
     u128 = TruPrimitive(TruIdentifier.UINT128)
     i128 = TruPrimitive(TruIdentifier.INT128)
+    #: Valid only as the element type of a tensor: ``t.tensor(t.f16)``.
+    f16 = TruPrimitive(TruIdentifier.FLOAT16)
     f32 = TruPrimitive(TruIdentifier.FLOAT32)
     f64 = TruPrimitive(TruIdentifier.FLOAT64)
     decimal = TruPrimitive(TruIdentifier.DECIMAL)
@@ -56,6 +58,15 @@ class _Types:
     @staticmethod
     def tuple(*sub_types: Tru) -> TruComposite:
         return TruComposite(tuple_identifier(len(sub_types)), tuple(sub_types))
+
+    @staticmethod
+    def tensor(
+        element: Tru, shape: Sequence[int | None] | None = None
+    ) -> TruTensor:
+        """A tensor of ``element``. ``shape`` has one entry per dimension, ``None`` for a free
+        size: ``t.tensor(t.f32, (None, 768))``. Without a shape the declaration accepts any
+        rank."""
+        return TruTensor(element, None if shape is None else tuple(shape))  # type: ignore[arg-type]
 
     @staticmethod
     def nullable(type_: Tru) -> Tru:

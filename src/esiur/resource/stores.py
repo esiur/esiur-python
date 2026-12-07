@@ -6,6 +6,8 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
+from esiur.data import TensorRegion
+
 from .resource import Resource
 
 
@@ -30,6 +32,20 @@ class Store(Resource):
     ) -> bool:
         """A kept resource's property ``index`` changed; a persistent store writes it down."""
         return True
+
+    def modify_region(
+        self,
+        resource: Resource,
+        index: int,
+        region: TensorRegion,
+        value: Any,
+        age: int,
+        date: dt.datetime,
+    ) -> bool:
+        """Part of a kept resource's tensor property changed. ``region`` is the part and
+        ``value`` the whole tensor after the change. A store that can write a part overrides
+        this; by default the whole tensor goes through :meth:`modify`."""
+        return self.modify(resource, index, value, age, date)
 
     async def remove(self, resource: Resource) -> bool:
         """Forget ``resource``; ``False`` if this store was not keeping it."""

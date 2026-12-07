@@ -6,7 +6,8 @@
 // server has changed things on its own.
 // Usage: node tools/ts-test-client.mjs <port> [path-to-esiur-ts] [options-json]
 // options: {authenticationMode, encryptionMode, identity, password, serverPassword} (numbers are the
-// AuthenticationMode / EncryptionMode values); without them the connection is anonymous.
+// AuthenticationMode / EncryptionMode values); without them the connection is anonymous. With
+// {model: true} it also uses the tensor property of sys/model and reports it under "model".
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -23,6 +24,8 @@ import { Warehouse } from "${root}/src/resource/Warehouse.ts";
 import { PasswordAuthenticationProvider, IdentityPassword, PasswordHash } from "${root}/src/security/providers/index.ts";
 import { AesEncryptionProvider } from "${root}/src/security/cryptography/AesEncryptionProvider.ts";
 import { stringToBytes } from "${root}/src/data/DC.ts";
+import { t } from "${root}/src/data/descriptors.ts";
+import { Tensor } from "${root}/src/data/Tensor.ts";
 
 const options = ${JSON.stringify(options)};
 // This client hosts the server account (so it can check the server) and proves its own identity.
@@ -97,6 +100,26 @@ await sleep(200);
 out.visitsAfterGreets = greeter.visits;
 out.pings = [...pings];
 out.ticks = [...ticks];
+
+// Tensors: a whole value, a region the server publishes, and tensors as argument and result.
+const tensorOf = (v) => v instanceof Tensor ? { shape: [...v.shape], values: Array.from(v.data, Number), type: v.toString() } : null;
+let model = null;
+if (options.model) {
+  model = await connection.get("sys/model");
+  const declared = model.template.properties.find((p) => p.name === "weights");
+  const before = model.weights;
+  out.model = { declared: declared.valueType.toString(), weights0: tensorOf(before) };
+  await model.fill_row(1, 7.5);
+  await sleep(200);
+  out.model.afterRegion = tensorOf(model.weights);
+  out.model.replaced = model.weights !== before;
+  out.model.scaled = tensorOf(await model.scale(new Tensor(t.f32, [1, 4], new Float32Array([1, 2, 3, 4]))));
+  try {
+    await model.scale(new Tensor(t.f32, [2, 3], new Float32Array(6)));
+    out.model.badShape = "no error";
+  } catch (e) { out.model.badShape = message(e); }
+  out.model.levels = Array.from(model.levels);
+}
 print(out);
 
 await new Promise((resolve) => {
@@ -111,6 +134,7 @@ print({
   partnerId: greeter.partner?.ResourceInstanceId ?? null,
   pings: [...pings],
   ticks: [...ticks],
+  model: model ? tensorOf(model.weights) : null,
 });
 connection.close();
 process.exit(0);

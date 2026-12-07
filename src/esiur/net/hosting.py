@@ -22,10 +22,17 @@ from esiur.data import (
     ParsedTdu,
     ParserError,
     ResourceId,
+    TensorDeclarationError,
+    TensorRegion,
+    TypedList,
     UInt8,
+    UInt16,
+    UInt32,
     UInt64,
     compose,
+    t,
 )
+from esiur.data.tensor import describe_tensor_mismatch
 from esiur.resource import (
     EventOccurred,
     Function,
@@ -99,6 +106,11 @@ class HostedSession:
             self.connection.send_error(refusal.kind, callback_id, refusal.code, refusal.message)
         except AsyncException as error:
             self.connection.send_error(error.type, callback_id, error.code, error.message)
+        except TensorDeclarationError as error:
+            # A tensor the member's declaration does not accept: the message names the member.
+            self.connection.send_error(
+                ErrorType.EXCEPTION, callback_id, ExceptionCode.RUNTIME_EXCEPTION, str(error)
+            )
         except (ParserError, NotImplementedError) as error:
             self.connection.send_error(
                 ErrorType.MANAGEMENT, callback_id, ExceptionCode.PARSE_ERROR, str(error)
@@ -222,6 +234,18 @@ class HostedSession:
         assert instance is not None
 
         def property_changed(change: PropertyModified) -> None:
+            region = change.region
+            if region is not None:
+                # Only the part that changed, and the age it builds on.
+                self._notify(
+                    EpPacketNotification.PROPERTY_REGION_MODIFIED,
+                    instance_id,
+                    change.cursor,
+                    change.recorded_at,
+                    change.index,
+                    *region_values(change.base_age, region),
+                )
+                return
             self._notify(
                 EpPacketNotification.PROPERTY_MODIFIED,
                 instance_id,
@@ -263,17 +287,11 @@ class HostedSession:
         cursor: Any,
         recorded_at: dt.datetime,
         index: int,
-        value: Any,
+        *values: Any,
     ) -> None:
         try:
             self.connection.send_notification(
-                action,
-                instance_id,
-                cursor.generation_bytes,
-                UInt64(cursor.revision),
-                recorded_at,
-                index,
-                value,
+                action, *notification_values(instance_id, cursor, recorded_at, index, *values)
             )
         except Exception:
             # A value this peer cannot be sent must not stop the others from being told.
@@ -366,6 +384,14 @@ class HostedSession:
         resource: Resource | None,
         arguments: list[Any],
     ) -> None:
+        for parameter, declared, argument in zip(
+            function.parameters, function.argument_types, arguments, strict=False
+        ):
+            mismatch = describe_tensor_mismatch(declared, argument)
+            if mismatch is not None:
+                raise TensorDeclarationError(
+                    f"Argument `{parameter.name}` of `{function.name}` {mismatch}"
+                )
         try:
             if resource is None or function.static:
                 result = function.implementation(*arguments)
@@ -373,6 +399,14 @@ class HostedSession:
                 result = function.implementation(resource, *arguments)
             if inspect.isawaitable(result):
                 result = await result
+            mismatch = describe_tensor_mismatch(function.returns, result)
+            if mismatch is not None:
+                raise TensorDeclarationError(f"Return value of `{function.name}` {mismatch}")
+        except TensorDeclarationError as error:
+            self.connection.send_error(
+                ErrorType.EXCEPTION, callback_id, ExceptionCode.RUNTIME_EXCEPTION, str(error)
+            )
+            return
         except Exception as error:
             self.connection.send_error(
                 ErrorType.EXCEPTION,
@@ -440,6 +474,28 @@ class HostedSession:
         self._permit(resource, ActionType.UNSUBSCRIBE, event, ExceptionCode.ACCESS_DENIED)
         subscribed.discard(index)
         self.connection.send_reply(EpPacketReply.COMPLETED, callback_id)
+
+
+def notification_values(
+    instance_id: int, cursor: Any, recorded_at: dt.datetime, index: int, *values: Any
+) -> list[Any]:
+    """The values of a ``PropertyModified``, ``PropertyRegionModified`` or ``EventOccurred``
+    notification: the resource, the cursor and time of the change, the member's index (16 bits
+    wide, in the fewest bytes), then what the notification carries."""
+    return [
+        UInt32(instance_id),
+        cursor.generation_bytes,
+        UInt64(cursor.revision),
+        recorded_at,
+        UInt16(index),
+        *values,
+    ]
+
+
+def region_values(base_age: int, region: TensorRegion) -> list[Any]:
+    """What a ``PropertyRegionModified`` carries after the member's index: the age the region
+    builds on, where it starts, and its elements."""
+    return [UInt64(base_age), TypedList(t.u32, list(region.offset)), region.value]
 
 
 def _has_reference(value: Any) -> bool:

@@ -22,7 +22,14 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
-from esiur.data import PropertyDefInfo, StreamMode
+from esiur.data import (
+    PropertyDefInfo,
+    StreamMode,
+    TensorDeclarationError,
+    TensorRegion,
+    as_tensor,
+)
+from esiur.data.tensor import describe_tensor_mismatch, region_fits, tensor_value
 from esiur.resource import ResourceCursor, TypeDef
 
 if TYPE_CHECKING:
@@ -63,6 +70,10 @@ class EpResource:
         self._event_listeners: dict[int, list[Listener]] = {}
         self._subscribed: set[int] = set()
         self._subscription_locks: dict[int, asyncio.Lock] = {}
+        #: Properties whose copy cannot be trusted until a whole value arrives, each with the
+        #: newest revision that was discarded for it.
+        self._unsynchronized: dict[int, int] = {}
+        self._resynchronizing = False
 
     def __repr__(self) -> str:
         return f"<EpResource {self.typedef.name} #{self.instance_id} {self.link!r}>"
@@ -108,6 +119,9 @@ class EpResource:
                 ExceptionCode.READ_ONLY_PROPERTY,
                 f"'{property_.name}' is read-only.",
             )
+        mismatch = describe_tensor_mismatch(property_.value_type, value)
+        if mismatch is not None:
+            raise TensorDeclarationError(f"Property `{property_.name}` {mismatch}")
         await self.connection.set_property(self.instance_id, property_.index, value)
         self._values[property_.index] = value
 
@@ -126,6 +140,13 @@ class EpResource:
         assert function is not None
         if function.stream_mode != StreamMode.NONE:
             raise NotImplementedError("Streaming functions are not supported yet.")
+        # A tensor the declaration does not accept is refused before anything is sent.
+        for argument, value in zip(function.arguments or (), args, strict=False):
+            mismatch = describe_tensor_mismatch(argument.value_type, value)
+            if mismatch is not None:
+                raise TensorDeclarationError(
+                    f"Argument `{argument.name}` of `{function.name}` {mismatch}"
+                )
         if self.typedef.is_static(function):
             return self.connection.static_call(self.type_id or self.typedef.id, index, *args)
         return self.connection.invoke(self.instance_id, index, *args)
@@ -201,8 +222,70 @@ class EpResource:
     def _update_property(
         self, index: int, value: Any, cursor: ResourceCursor, date: dt.datetime | None
     ) -> None:
-        if self._is_stale(self._property_cursors.get(index), cursor):
+        declared = self.typedef.property_by_index(index)
+        if declared is None or self._is_stale(self._property_cursors.get(index), cursor):
             return
+        # The node validates before it sends, so this is a peer that broke its own declaration.
+        # The update is dropped, the copy keeps its last valid value and age, and the node is
+        # asked for the whole state.
+        if describe_tensor_mismatch(declared.value_type, value) is not None:
+            self._request_resynchronization(index, cursor.revision)
+            return
+        # A whole value is something later regions can build on again.
+        self._unsynchronized.pop(index, None)
+        self._apply_property(index, value, cursor, date)
+
+    def _update_property_region(
+        self,
+        index: int,
+        base_age: Any,
+        offset: Any,
+        value: Any,
+        cursor: ResourceCursor,
+        date: dt.datetime | None,
+    ) -> None:
+        """A region update from the peer: the elements are copied into the tensor this proxy
+        holds, which is then replaced by a new object over the same elements. An update that
+        does not fit the copy is never guessed at: it is discarded and the whole state fetched."""
+        if self.typedef.property_by_index(index) is None or self._is_stale(
+            self._property_cursors.get(index), cursor
+        ):
+            return
+        # The whole value is on its way; this region may or may not be in it.
+        if index in self._unsynchronized:
+            self._request_resynchronization(index, cursor.revision)
+            return
+
+        current = as_tensor(self._values.get(index))
+        elements = as_tensor(value)
+        start = _region_offset(offset)
+        if (
+            # The update belongs to another generation than this copy.
+            self.cursor.generation != cursor.generation
+            # This copy is at another age than the one the update builds on.
+            or isinstance(base_age, bool)
+            or not isinstance(base_age, int)
+            or self._ages.get(index, 0) != base_age
+            or current is None
+            or elements is None
+            or start is None
+            or elements.element != current.element
+            or not region_fits(current.shape, start, elements.shape)
+        ):
+            self._request_resynchronization(index, cursor.revision)
+            return
+
+        if not current.writable:
+            # A received tensor is a view over its packet: the first region gives the proxy
+            # elements of its own.
+            current = current.copy()
+        region = TensorRegion(start, elements)
+        current.assign_region(region)
+        self._apply_property(index, tensor_value(current.with_same_buffer()), cursor, date)
+
+    def _apply_property(
+        self, index: int, value: Any, cursor: ResourceCursor, date: dt.datetime | None
+    ) -> None:
         self._property_cursors[index] = cursor
         self._observe(cursor)
         self._values[index] = value
@@ -211,8 +294,76 @@ class EpResource:
         for listener in list(self._property_listeners.get(index, ())):
             self.connection._notify_listener(listener, value)
 
+    def _request_resynchronization(self, index: int, discarded_revision: int) -> None:
+        """Mark a property as not trustworthy and ask the node for the whole state, once for
+        any number of properties that fail while the request is in flight."""
+        newest = self._unsynchronized.get(index)
+        if newest is None or discarded_revision > newest:
+            self._unsynchronized[index] = discarded_revision
+        if self._resynchronizing:
+            return
+        self._resynchronizing = True
+        self.connection._start_resynchronization(self)
+
+    def _merge_resynchronization(
+        self,
+        state: list[tuple[int, int, dt.datetime | None, Any]],
+        cursor: ResourceCursor,
+    ) -> None:
+        """Merge the whole state the node sent in answer to a resynchronization. A property
+        this proxy already holds at a newer revision is kept, and so is the last valid value of
+        a property whose new value breaks its declaration."""
+        same_generation = not self.cursor.is_empty and self.cursor.generation == cursor.generation
+        if same_generation:
+            self._observe(cursor)
+        else:
+            # A new generation discards the cursors of the old one, so every property is taken.
+            self.cursor = cursor
+            self._property_cursors.clear()
+            self._event_cursors.clear()
+
+        again = False
+        for index, age, date, value in state:
+            declared = self.typedef.property_by_index(index)
+            if declared is None:
+                continue
+            discarded = self._unsynchronized.get(index)
+            marked = discarded is not None
+            # An update newer than this snapshot was discarded while it was on its way.
+            if discarded is not None and same_generation and discarded > age:
+                again = True
+                continue
+            self._unsynchronized.pop(index, None)
+            # Not applied, and not asked for again: the node would send the same value.
+            if describe_tensor_mismatch(declared.value_type, value) is not None:
+                continue
+            # A marked property takes the snapshot even at the revision already recorded: the
+            # revision is right and the content is what could not be trusted.
+            property_cursor = ResourceCursor(cursor.generation, age)
+            if (
+                not marked
+                and same_generation
+                and self._is_stale(self._property_cursors.get(index), property_cursor)
+            ):
+                continue
+            self._apply_property(index, value, property_cursor, date)
+
+        self._resynchronizing = False
+
+        # The node dropped the event subscriptions with the old attachment.
+        subscribed, self._subscribed = self._subscribed, set()
+        for index in subscribed:
+            self.connection._spawn(self._reconcile(index))
+
+        if again:
+            for index, revision in self._unsynchronized.items():
+                self._request_resynchronization(index, revision)
+                break
+
     def _apply_event(self, index: int, value: Any, cursor: ResourceCursor) -> None:
-        if self._is_stale(self._event_cursors.get(index), cursor):
+        if self.typedef.event_by_index(index) is None or self._is_stale(
+            self._event_cursors.get(index), cursor
+        ):
             return
         self._event_cursors[index] = cursor
         self._observe(cursor)
@@ -235,3 +386,17 @@ class EpResource:
             or cursor.revision > self.cursor.revision
         ):
             self.cursor = cursor
+
+
+def _region_offset(value: Any) -> tuple[int, ...] | None:
+    """The offset of a region as the receiver uses it, or ``None`` when it is not a list of
+    numbers an index can hold."""
+    if not isinstance(value, list | tuple):
+        return None
+    offset: list[int] = []
+    for item in value:
+        start = getattr(item, "value", item)
+        if isinstance(start, bool) or not isinstance(start, int) or not 0 <= start <= 0x7FFF_FFFF:
+            return None
+        offset.append(start)
+    return tuple(offset)

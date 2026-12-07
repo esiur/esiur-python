@@ -522,7 +522,8 @@ async def test_a_server_refuses_unknown_encryption_modes_and_missing_authenticat
             network_close=lambda s: None,
         )
         headers = TypedMap(
-            t.u8, t.dynamic, {EpAuthPacketHeader.SUPPORTED_CIPHERS: ["aes-gcm"],
+            t.u8, t.dynamic, {EpAuthPacketHeader.VERSION: 2,
+                              EpAuthPacketHeader.SUPPORTED_CIPHERS: ["aes-gcm"],
                               EpAuthPacketHeader.CIPHER_NONCE: b"n" * 32}
         )
         left.send(EpAuthPacket.compose_initialize(auth_mode, enc_mode, compose(headers)))

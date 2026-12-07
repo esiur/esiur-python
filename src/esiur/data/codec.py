@@ -17,7 +17,10 @@ Python <-> wire mapping for self-describing (dynamic) values::
     dict                         Map
     ResourceLink                 ResourceLink
     TypedList / TypedMap /       Typed (0x80) with TypedList / TypedMap / TupleN metadata;
-    TypedTuple                   decode to list / dict / tuple
+    TypedTuple                   decode to list / dict / tuple. A list of Float32 or Float64
+                                 is one packed block of little-endian elements
+    Tensor / numpy.ndarray       Typed (0x80) with a Tensor descriptor, then the elements;
+                                 decodes to an ndarray when NumPy is installed, else a Tensor
     Tru                          TRU (0x82)
 
     IndexedStructure             Typed (0x80) ``TypedMap<UInt8, dynamic>``, sparse
@@ -30,11 +33,13 @@ Resources and resource references that need a connection are not decoded here.
 
 from __future__ import annotations
 
+import array
 import contextvars
 import datetime as _dt
 import decimal
 import math
 import struct
+import sys
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -64,7 +69,17 @@ from .registry import TypeDefinition, TypeRegistry
 from .structure import IndexedStructure, to_indexed_map
 from .tdu import ParsedTdu, TduClass, compose_tdu, framed_header
 from .tdu import TduIdentifier as Id
-from .tru import TUPLE_IDENTIFIERS, Tru, TruComposite, TruIdentifier, TruTypeDef, tuple_identifier
+from .tensor import Tensor, as_tensor, tensor_value
+from .tru import (
+    TUPLE_IDENTIFIERS,
+    Tru,
+    TruComposite,
+    TruIdentifier,
+    TruTensor,
+    TruTypeDef,
+    can_use_type_of_target,
+    tuple_identifier,
+)
 from .typed import TypedList, TypedMap, TypedTuple
 from .typedefinfo import TypeDefInfo, TypeDefKind
 from .values import NotModified, ResourceId, ResourceLink
@@ -284,7 +299,7 @@ class _Tdu:
         )
 
 
-def _make(identifier: int, payload: bytes, metadata: Tru | None = None) -> _Tdu:
+def _make(identifier: int, payload: bytes | memoryview, metadata: Tru | None = None) -> _Tdu:
     if identifier >> 6 == TduClass.FIXED:
         return _Tdu(bytes([identifier]) + payload, identifier, None, 1)
     if identifier != Id.TYPED:
@@ -314,6 +329,10 @@ def _compose_tdu(value: Any, depth: int) -> _Tdu:
         return _compose_typed_tuple(value, depth)
     if isinstance(value, Tru):
         return _make(Id.TRU, value.compose())
+    tensor = as_tensor(value)
+    if tensor is not None:
+        # Its own descriptor, every size fixed, then the elements as one block.
+        return _make(Id.TYPED, tensor.to_bytes(), tensor.descriptor)
     if isinstance(value, TypeDefInfo):
         # The TypeDef slot wraps the structure's complete Typed TDU.
         return _make(Id.TYPEDEF, _compose_tdu(to_indexed_map(value), depth + 1).composed)
@@ -349,7 +368,7 @@ def _compose_defined(value: Any, definition: TypeDefinition, depth: int) -> _Tdu
             tdu.identifier == Id.TYPED
             and prop.value_type is not None
             and tdu.metadata is not None
-            and prop.value_type.match(tdu.metadata)
+            and can_use_type_of_target(prop.value_type, tdu.metadata)
         ):
             parts.append(compose_tdu(Id.TYPE_OF_TARGET, tdu.composed[tdu.content_offset :]))
         else:
@@ -407,16 +426,79 @@ def _compose_typed_element(value: Any, element: Tru, depth: int) -> _Tdu:
     return _compose_tdu(value, depth + 1)
 
 
+_PACKED_FLOATS: dict[int, tuple[str, int]] = {
+    TruIdentifier.FLOAT32: ("f", 4),
+    TruIdentifier.FLOAT64: ("d", 8),
+}
+_QUIET_NAN32 = bytes.fromhex("0000c07f")
+
+
+def _is_packed_float(element: Tru) -> bool:
+    """A list of non-nullable Float32 or Float64 travels as one block of raw elements."""
+    return not element.nullable and element.identifier in _PACKED_FLOATS
+
+
+def _pack_floats(values: Any, element: Tru) -> bytes:
+    """The content of a packed float list. An ``array.array`` or an ``ndarray`` of the element
+    type is copied as it is, so every bit pattern survives. Python floats are rounded to the
+    element type; a NaN in a Float32 list becomes the one quiet NaN."""
+    code, width = _PACKED_FLOATS[element.identifier]
+    name = "Float32" if width == 4 else "Float64"
+    numpy = sys.modules.get("numpy")
+    if numpy is not None and isinstance(values, numpy.ndarray):
+        if values.dtype.kind == "f" and values.dtype.itemsize == width and values.ndim == 1:
+            return bytes(numpy.ascontiguousarray(values, dtype=f"<f{width}").data)
+        values = values.tolist()
+    elif isinstance(values, array.array) and values.typecode == code:
+        if sys.byteorder == "little":
+            return values.tobytes()
+        swapped = array.array(code, values)
+        swapped.byteswap()
+        return swapped.tobytes()
+
+    numbers: list[float] = []
+    for value in values:
+        number = getattr(value, "value", value)
+        if isinstance(number, bool) or not isinstance(number, int | float):
+            raise TypeError(
+                f"Typed {name} values must be numbers; received {type(value).__name__}."
+            )
+        numbers.append(float(number))
+    if width == 8:
+        return struct.pack(f"<{len(numbers)}d", *numbers)
+    try:
+        if not any(math.isnan(number) for number in numbers):
+            return struct.pack(f"<{len(numbers)}f", *numbers)
+    except OverflowError:
+        pass  # a magnitude beyond Float32 rounds to an infinity, element by element
+    parts: list[bytes] = []
+    for number in numbers:
+        if math.isnan(number):
+            parts.append(_QUIET_NAN32)
+            continue
+        try:
+            parts.append(struct.pack("<f", number))
+        except OverflowError:
+            parts.append(struct.pack("<f", math.copysign(math.inf, number)))
+    return b"".join(parts)
+
+
 def _compose_typed_array(values: Sequence[Any], element: Tru, depth: int) -> bytes:
     spec = _GVWIE.get(element.identifier)
     if spec is not None:
         return spec[0].encode(getattr(v, "value", v) for v in values)
+    if _is_packed_float(element):
+        return _pack_floats(values, element)
 
     parts: list[bytes] = []
     previous: _Tdu | None = None
     for value in values:
         tdu = _compose_typed_element(value, element, depth)
-        if tdu.identifier == Id.TYPED and tdu.metadata is not None and element.match(tdu.metadata):
+        if (
+            tdu.identifier == Id.TYPED
+            and tdu.metadata is not None
+            and can_use_type_of_target(element, tdu.metadata)
+        ):
             # The element has exactly the declared type: its metadata is implied.
             parts.append(compose_tdu(Id.TYPE_OF_TARGET, tdu.composed[tdu.content_offset :]))
         elif previous is not None and tdu.match_type(previous):
@@ -439,7 +521,11 @@ def _compose_typed_tuple(value: TypedTuple, depth: int) -> _Tdu:
     parts: list[bytes] = []
     for target, item in zip(value.elements, value.values, strict=True):
         tdu = _compose_tdu(item, depth + 1)
-        if tdu.identifier == Id.TYPED and tdu.metadata is not None and target.match(tdu.metadata):
+        if (
+            tdu.identifier == Id.TYPED
+            and tdu.metadata is not None
+            and can_use_type_of_target(target, tdu.metadata)
+        ):
             parts.append(compose_tdu(Id.TYPE_OF_TARGET, tdu.composed[tdu.content_offset :]))
         else:
             parts.append(tdu.composed)
@@ -640,6 +726,18 @@ def _parse_typed_array(tdu: ParsedTdu, element: Tru, depth: int, lim: _Limits) -
         end = tdu.payload_offset + tdu.payload_length
         return codec.decode(tdu.data, tdu.payload_offset, end, guard)
 
+    if _is_packed_float(element):
+        code, width = _PACKED_FLOATS[element.identifier]
+        if tdu.payload_length % width:
+            raise ParserError(
+                f"A packed float list of {tdu.payload_length} bytes is not a whole number of "
+                f"{width}-byte elements."
+            )
+        count = tdu.payload_length // width
+        ensure_collection_count(count, lim.items)
+        ensure_allocation(tdu.payload_length, lim.allocation, "typed array")
+        return list(struct.unpack_from(f"<{count}{code}", tdu.data, tdu.payload_offset))
+
     items: list[Any] = []
     offset = tdu.payload_offset
     ends = offset + tdu.payload_length
@@ -690,8 +788,30 @@ def _parse_typed_tuple(
     return tuple(results)
 
 
+def _parse_tensor(tdu: ParsedTdu, tru: TruTensor, lim: _Limits) -> Any:
+    """The descriptor gives the element type and the shape; the content is the elements and
+    nothing else. A tensor is one object, so it is bounded by the allocation limit (checked
+    before anything is read) and not by the collection limit. Nothing is copied: the tensor is
+    a view over the bytes it was parsed from."""
+    if not tru.is_fixed:
+        raise ParserError(
+            "A tensor value needs a descriptor with a fixed rank and fixed sizes; "
+            f"received {tru}."
+        )
+    length = tru.content_length
+    ensure_allocation(length, lim.allocation, "tensor")
+    if tdu.payload_length != length:
+        raise ParserError(
+            f"Tensor content is {tdu.payload_length} bytes; {tru} requires exactly {length}."
+        )
+    view = memoryview(tdu.data)[tdu.payload_offset : tdu.payload_offset + length]
+    return tensor_value(Tensor(tru.element, tru.sizes or (), view))  # type: ignore[arg-type]
+
+
 def _parse_typed(tdu: ParsedTdu, depth: int, lim: _Limits) -> Any:
     tru = tdu.metadata
+    if isinstance(tru, TruTensor):
+        return _parse_tensor(tdu, tru, lim)
     if isinstance(tru, TruComposite):
         ident = tru.identifier
         if ident == TruIdentifier.TYPED_LIST:

@@ -50,6 +50,8 @@ class TruIdentifier(enum.IntEnum):
     RECORD = 0x15
     LIST = 0x16
     MAP = 0x17
+    #: Valid only as the element type of a tensor.
+    FLOAT16 = 0x18
 
     LOCAL_TYPE8 = 0x40
     REMOTE_TYPE8 = 0x41
@@ -61,6 +63,8 @@ class TruIdentifier(enum.IntEnum):
     REMOTE_TYPE64 = 0x47
 
     TYPED_LIST = 0x48
+    #: An element type and a shape; the only composite with bytes after its sub-type.
+    TENSOR = 0x49
 
     TUPLE2 = 0x50
     TYPED_MAP = 0x51
@@ -145,6 +149,8 @@ class TruPrimitive(Tru):
     nullable: bool = False
 
     def compose(self) -> bytes:
+        if self.identifier == TruIdentifier.FLOAT16:
+            raise ValueError(_FLOAT16_OUTSIDE_TENSOR)
         return bytes([self._header])
 
     def match(self, other: Tru) -> bool:
@@ -152,6 +158,153 @@ class TruPrimitive(Tru):
 
     def __str__(self) -> str:
         return _name(self.identifier) + ("?" if self.nullable else "")
+
+
+#: Element types of a tensor: identifier -> (name, bytes per element).
+TENSOR_ELEMENTS: dict[int, tuple[str, int]] = {
+    TruIdentifier.BOOL: ("Bool", 1),
+    TruIdentifier.UINT8: ("UInt8", 1),
+    TruIdentifier.INT8: ("Int8", 1),
+    TruIdentifier.UINT16: ("UInt16", 2),
+    TruIdentifier.INT16: ("Int16", 2),
+    TruIdentifier.UINT32: ("UInt32", 4),
+    TruIdentifier.INT32: ("Int32", 4),
+    TruIdentifier.FLOAT32: ("Float32", 4),
+    TruIdentifier.UINT64: ("UInt64", 8),
+    TruIdentifier.INT64: ("Int64", 8),
+    TruIdentifier.FLOAT64: ("Float64", 8),
+    TruIdentifier.FLOAT16: ("Float16", 2),
+}
+
+#: Highest rank a tensor can have.
+MAXIMUM_TENSOR_RANK = 8
+_ANY_RANK = 0xFF
+_FREE_SIZE = 0xFFFF_FFFF
+
+
+def tensor_element_size(identifier: int) -> int:
+    """Bytes per element of a tensor element type, or 0 when ``identifier`` is not one."""
+    found = TENSOR_ELEMENTS.get(identifier)
+    return found[1] if found is not None else 0
+
+
+def tensor_element_name(identifier: int) -> str:
+    found = TENSOR_ELEMENTS.get(identifier)
+    return found[0] if found is not None else _name(identifier)
+
+
+@dataclass(frozen=True, slots=True)
+class TruTensor(Tru):
+    """The Tru of a tensor: an element type and a shape.
+
+    ``sizes`` has one entry per dimension, ``None`` for a free size; ``sizes=None`` is a
+    declaration that accepts any rank. The descriptor of a value has every size fixed."""
+
+    element: int
+    sizes: tuple[int | None, ...] | None = None
+    nullable: bool = False
+
+    def __post_init__(self) -> None:
+        element = self.element
+        if isinstance(element, Tru):
+            if not isinstance(element, TruPrimitive):
+                raise ValueError(f"{element} is not a tensor element type.")  # noqa: TRY004
+            if element.nullable:
+                raise ValueError("A tensor element type cannot be nullable.")
+            element = element.identifier
+        if tensor_element_size(element) == 0:
+            raise ValueError(f"{_name(element)} is not a tensor element type.")
+        object.__setattr__(self, "element", int(element))
+        if self.sizes is not None:
+            sizes = tuple(self.sizes)
+            if len(sizes) > MAXIMUM_TENSOR_RANK:
+                raise ValueError(
+                    f"A tensor has at most {MAXIMUM_TENSOR_RANK} dimensions; received {len(sizes)}."
+                )
+            for size in sizes:
+                if size is not None and (
+                    isinstance(size, bool) or not isinstance(size, int) or not 0 <= size < _FREE_SIZE
+                ):
+                    raise ValueError(f"Invalid tensor size {size}.")
+            object.__setattr__(self, "sizes", sizes)
+
+    @property
+    def identifier(self) -> int:  # type: ignore[override]
+        return TruIdentifier.TENSOR
+
+    @property
+    def rank(self) -> int | None:
+        """Number of dimensions, or ``None`` when the declaration accepts any rank."""
+        return None if self.sizes is None else len(self.sizes)
+
+    @property
+    def element_size(self) -> int:
+        return tensor_element_size(self.element)
+
+    @property
+    def is_fixed(self) -> bool:
+        """True when the rank is known and no size is free, as in the descriptor of a value."""
+        return self.sizes is not None and all(size is not None for size in self.sizes)
+
+    @property
+    def content_length(self) -> int:
+        """Byte length of the elements of a value with this descriptor."""
+        if self.sizes is None or not self.is_fixed:
+            raise ValueError(f"{self} has a free size or rank and no content length.")
+        total = self.element_size
+        for size in self.sizes:
+            assert size is not None
+            total *= size
+        return total
+
+    def compose(self) -> bytes:
+        if self.sizes is None:
+            return bytes([self._header, self.element, _ANY_RANK])
+        return bytes([self._header, self.element, len(self.sizes)]) + b"".join(
+            (_FREE_SIZE if size is None else size).to_bytes(4, "little") for size in self.sizes
+        )
+
+    def match(self, other: Tru) -> bool:
+        """Exact structural comparison: a free size equals only a free size. Whether a
+        declaration admits a value is :meth:`accepts`."""
+        return (
+            isinstance(other, TruTensor)
+            and other.element == self.element
+            and other.sizes == self.sizes
+        )
+
+    def accepts(self, value: Tru) -> bool:
+        """Whether this declaration accepts a value with the descriptor ``value``: equal
+        element types, an equal rank or a free one, and every size equal or free."""
+        if not isinstance(value, TruTensor) or value.element != self.element:
+            return False
+        if self.sizes is None:
+            return True
+        if value.sizes is None or len(value.sizes) != len(self.sizes):
+            return False
+        return all(
+            mine is None or mine == theirs
+            for mine, theirs in zip(self.sizes, value.sizes, strict=True)
+        )
+
+    def __str__(self) -> str:
+        shape = (
+            ""
+            if self.sizes is None
+            else "[" + ",".join("*" if size is None else str(size) for size in self.sizes) + "]"
+        )
+        return f"Tensor<{tensor_element_name(self.element)}>{shape}" + ("?" if self.nullable else "")
+
+
+def can_use_type_of_target(declared: Tru, value: Tru) -> bool:
+    """Whether a container may leave out a value's descriptor and write it as ``TypeOfTarget``.
+
+    For every type but a tensor the declared descriptor is the whole type. A tensor's shape
+    lives in the value's descriptor, so the declaration can stand in for it only when it has
+    every size fixed and equals the value's."""
+    if isinstance(declared, TruTensor) or isinstance(value, TruTensor):
+        return isinstance(declared, TruTensor) and declared.is_fixed and declared.match(value)
+    return declared.match(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +368,36 @@ class TruTypeDef(Tru):
         )
 
 
+_FLOAT16_OUTSIDE_TENSOR = "Float16 is valid only as the element type of a tensor."
+
+
+def _parse_tensor(
+    data: bytes | memoryview, start: int, ends: int, nullable: bool, depth: int, maximum_depth: int
+) -> tuple[Tru, int]:
+    # The element is a sub-type, one level below the tensor.
+    ensure_type_metadata_depth(depth + 1, maximum_depth)
+    if ends - start < 3:
+        raise ParserError("Truncated tensor type descriptor.")
+    element = data[start + 1]
+    if element & 0x80:
+        raise ParserError("A tensor element type cannot be nullable.")
+    if tensor_element_size(element) == 0:
+        raise ParserError(f"TRU 0x{element:x} is not a tensor element type.")
+    rank = data[start + 2]
+    if rank == _ANY_RANK:
+        return TruTensor(element, None, nullable), 3
+    if rank > MAXIMUM_TENSOR_RANK:
+        raise ParserError(f"Tensor rank {rank} exceeds the maximum of {MAXIMUM_TENSOR_RANK}.")
+    if ends - (start + 3) < rank * 4:
+        raise ParserError("Truncated tensor type descriptor.")
+    sizes: list[int | None] = []
+    for i in range(rank):
+        at = start + 3 + i * 4
+        size = int.from_bytes(data[at : at + 4], "little")
+        sizes.append(None if size == _FREE_SIZE else size)
+    return TruTensor(element, tuple(sizes), nullable), 3 + rank * 4
+
+
 def _name(identifier: int) -> str:
     try:
         return TruIdentifier(identifier).name.title().replace("_", "")
@@ -235,7 +418,13 @@ def _parse(
     identifier = header & 0x7F
 
     if not header & 0x40:
+        if identifier == TruIdentifier.FLOAT16:
+            raise ParserError(_FLOAT16_OUTSIDE_TENSOR)
         return TruPrimitive(identifier, nullable), 1
+
+    # A tensor has bytes after its sub-type, so it is read before the general composite rule.
+    if identifier == TruIdentifier.TENSOR:
+        return _parse_tensor(data, start, ends, nullable, depth, maximum_depth)
 
     sub_count = (header >> 3) & 0x7
     if sub_count == 0:

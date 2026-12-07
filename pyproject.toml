@@ -34,7 +34,8 @@ Issues = "https://github.com/esiur/esiur-python/issues"
 [project.optional-dependencies]
 websockets = ["websockets>=13"]
 crypto = ["cryptography>=42"]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5", "mypy>=1.10", "websockets>=13", "cryptography>=42"]
+numpy = ["numpy>=1.24"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5", "mypy>=1.10", "websockets>=13", "cryptography>=42", "numpy>=1.24"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/esiur"]

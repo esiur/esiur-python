@@ -6,7 +6,7 @@ import pytest
 from memory_socket import MemorySocket
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
-from esiur.data import ParsedTdu, TypeRegistry, compose
+from esiur.data import ParsedTdu, TypedMap, TypeRegistry, compose, t
 from esiur.net import EpConnection, ParserConfiguration
 from esiur.net.packets import (
     EpAuthPacket,
@@ -105,6 +105,10 @@ class _Wire:
         return packets
 
 
+#: The headers every peer of this protocol version states.
+VERSION_HEADERS = compose(TypedMap(t.u8, t.dynamic, {EpAuthPacketHeader.VERSION: 2}))
+
+
 async def settle() -> None:
     for _ in range(5):
         await asyncio.sleep(0)
@@ -130,7 +134,7 @@ async def test_a_server_refuses_what_this_version_cannot_do(
     wire = _Wire()
     server.start_responder_handshake()
     server.assign(wire.socket)
-    wire.send(EpAuthPacket.compose_initialize(auth_mode, encryption_mode))
+    wire.send(EpAuthPacket.compose_initialize(auth_mode, encryption_mode, VERSION_HEADERS))
     await settle()
     assert [p.method for p in wire.packets()] == [expected]
     await asyncio.wait_for(server.wait_closed(), 1)
@@ -189,7 +193,7 @@ async def test_a_packet_may_follow_the_handshake_in_the_same_chunk() -> None:
     client.assign(wire.socket)
     await settle()
     wire.send(
-        EpAuthPacket.compose_method(EpAuthPacketMethod.SESSION_ESTABLISHED)
+        EpAuthPacket.compose_method(EpAuthPacketMethod.SESSION_ESTABLISHED, VERSION_HEADERS)
         + EpPacket.compose_notification(EpPacketNotification.RESOURCE_MOVED, compose("hi"))
     )
     await client.when_ready()

@@ -36,7 +36,7 @@ from esiur.data import (
     TypeDefInfo,
     TypedMap,
     TypeRegistry,
-    UInt8,
+    UInt16,
     UInt64,
     compose,
     parse,
@@ -91,6 +91,13 @@ RequestHandler = Callable[["EpConnection", int, int, ParsedTdu | None], Any]
 NotificationHandler = Callable[["EpConnection", int, ParsedTdu | None], Any]
 
 _MAXIMUM_CALLBACK_ID = 0xFFFF_FFFF
+
+#: The protocol version this library speaks and states in its handshake headers. Version 2
+#: added tensors, packed float lists, region updates and 16-bit member indexes. Nothing is
+#: negotiated: a peer of another version is refused.
+EP_PROTOCOL_VERSION = 2
+#: The version of a peer that states none.
+EP_PROTOCOL_VERSION_UNSTATED = 1
 
 
 @dataclass(slots=True, eq=False)
@@ -603,6 +610,7 @@ class EpConnection:
         elif packet.method == EpPacketMethod.NOTIFICATION:
             if packet.action in (
                 EpPacketNotification.PROPERTY_MODIFIED,
+                EpPacketNotification.PROPERTY_REGION_MODIFIED,
                 EpPacketNotification.EVENT_OCCURRED,
             ):
                 self._resource_notification(packet.action, packet.tdu)
@@ -807,7 +815,14 @@ class EpConnection:
         return resource
 
     async def _apply_snapshot(self, resource: EpResource, raw: bytes) -> None:
+        for index, age, date, value in await self._read_snapshot(resource, raw):
+            resource._set_snapshot(index, age, date, value)
+
+    async def _read_snapshot(
+        self, resource: EpResource, raw: bytes
+    ) -> list[tuple[int, int, dt.datetime | None, Any]]:
         """Read the ``(age, date, value)`` triples, one per property in definition order."""
+        state: list[tuple[int, int, dt.datetime | None, Any]] = []
         offset = 0
         limits = self.parser.parse_limits()
         for property_ in resource.typedef.properties:
@@ -820,12 +835,48 @@ class EpConnection:
                 parts.append(value)
                 offset += used
             age, date, value = parts
-            resource._set_snapshot(
-                property_.index,
-                _as_int(age),
-                date if isinstance(date, dt.datetime) else None,
-                await self._resolve_value(value),
+            state.append(
+                (
+                    property_.index,
+                    _as_int(age),
+                    date if isinstance(date, dt.datetime) else None,
+                    await self._resolve_value(value),
+                )
             )
+        return state
+
+    def _start_resynchronization(self, resource: EpResource) -> None:
+        """Fetch the whole state of a resource whose copy can no longer be trusted (a region
+        update that does not fit it)."""
+
+        async def run() -> None:
+            try:
+                await self._resynchronize(resource)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                # The properties stay marked, so the next update that cannot be applied asks again.
+                resource._resynchronizing = False
+                logger.warning(
+                    "EP could not resynchronize resource %d: %s", resource.instance_id, error
+                )
+
+        self._spawn(run())
+
+    async def _resynchronize(self, resource: EpResource) -> None:
+        # This library has no reattach yet, so the whole state comes from a detach and a new
+        # attach. The proxy stays the attached one meanwhile.
+        instance_id = resource.instance_id
+        await self.send_request(EpPacketRequest.DETACH_RESOURCE, instance_id)
+        reply = await self.send_request(
+            EpPacketRequest.ATTACH_RESOURCE, instance_id, resolve_resources=False
+        )
+        if not isinstance(reply, list) or len(reply) < 5:
+            raise _malformed("AttachResource did not return the resource's description.")
+        cursor = _cursor(reply[1], reply[2])
+        raw = reply[5] if len(reply) > 5 else None
+        state = await self._read_snapshot(resource, raw) if isinstance(raw, bytes) else []
+        resource._merge_resynchronization(state, cursor)
 
     async def _typedef_of(self, instance_id: int, type_id: int) -> TypeDef:
         """The definition of an attached resource's type: by the id the peer reported, and
@@ -873,18 +924,18 @@ class EpConnection:
     def invoke(self, instance_id: int, index: int, *args: Any) -> asyncio.Future[Any]:
         """Call function ``index`` of the peer's resource ``instance_id``."""
         return self.send_request(
-            EpPacketRequest.INVOKE_FUNCTION, instance_id, UInt8(index), list(args)
+            EpPacketRequest.INVOKE_FUNCTION, instance_id, UInt16(index), list(args)
         )
 
     def static_call(self, type_id: int, index: int, *args: Any) -> asyncio.Future[Any]:
         """Call static function ``index`` of the peer's type ``type_id``; no resource is involved."""
         return self.send_request(
-            EpPacketRequest.STATIC_CALL, UInt64(type_id), UInt8(index), list(args)
+            EpPacketRequest.STATIC_CALL, UInt64(type_id), UInt16(index), list(args)
         )
 
     def set_property(self, instance_id: int, index: int, value: Any) -> asyncio.Future[Any]:
         """Write property ``index`` of the peer's resource ``instance_id``."""
-        return self.send_request(EpPacketRequest.SET_PROPERTY, instance_id, UInt8(index), value)
+        return self.send_request(EpPacketRequest.SET_PROPERTY, instance_id, UInt16(index), value)
 
     async def subscribe(
         self, instance_id: int, index: int, after: ResourceCursor | None = None
@@ -896,7 +947,7 @@ class EpConnection:
         result = await self.send_request(
             EpPacketRequest.SUBSCRIBE,
             instance_id,
-            UInt8(index),
+            UInt16(index),
             after.generation_bytes,
             UInt64(after.revision),
         )
@@ -908,7 +959,7 @@ class EpConnection:
 
     def unsubscribe(self, instance_id: int, index: int) -> asyncio.Future[Any]:
         """Stop the peer pushing event ``index`` of resource ``instance_id``."""
-        return self.send_request(EpPacketRequest.UNSUBSCRIBE, instance_id, UInt8(index))
+        return self.send_request(EpPacketRequest.UNSUBSCRIBE, instance_id, UInt16(index))
 
     async def detach(self, instance_id: int) -> None:
         """Stop receiving a resource's notifications; it keeps living for other peers."""
@@ -964,17 +1015,23 @@ class EpConnection:
             self.close()
 
     def _apply_notification(self, action: int, values: Any) -> None:
-        # [instance id, generation, revision, date, member index, value]
+        # [instance id, generation, revision, date, member index, value]; a region update
+        # carries [..., member index, base age, offset, elements].
         try:
-            if not isinstance(values, list) or len(values) < 6:
-                raise ValueError("a notification carries six values")
+            region = action == EpPacketNotification.PROPERTY_REGION_MODIFIED
+            if not isinstance(values, list) or len(values) < (8 if region else 6):
+                raise ValueError(f"a notification carries {'eight' if region else 'six'} values")
             resource = self._attached.get(_as_int(values[0]))
             if resource is None:
                 return  # detached, or still being attached
             cursor = _cursor(values[1], values[2])
             index = _as_int(values[4])
-            if action == EpPacketNotification.PROPERTY_MODIFIED:
-                date = values[3] if isinstance(values[3], dt.datetime) else None
+            if not 0 <= index <= 0xFFFF:
+                return  # no type has such a member
+            date = values[3] if isinstance(values[3], dt.datetime) else None
+            if region:
+                resource._update_property_region(index, values[5], values[6], values[7], cursor, date)
+            elif action == EpPacketNotification.PROPERTY_MODIFIED:
                 resource._update_property(index, values[5], cursor, date)
             else:
                 resource._apply_event(index, values[5], cursor)
@@ -1412,6 +1469,7 @@ class EpConnection:
     def _limit_headers(self) -> dict[int, Any]:
         parser = self.parser
         return {
+            EpAuthPacketHeader.VERSION: EP_PROTOCOL_VERSION,
             EpAuthPacketHeader.MAXIMUM_PACKET_SIZE: parser.maximum_packet_size,
             EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE: parser.maximum_allocation_size,
             EpAuthPacketHeader.MAXIMUM_COLLECTION_ITEMS: parser.maximum_collection_items,
@@ -1457,6 +1515,7 @@ class EpConnection:
         """The headers of an auth packet, and the authentication data among them."""
         value = self.decode(packet.tdu)
         if value is None:
+            _require_protocol_version({})
             return {}, None
         if not isinstance(value, dict):
             raise AsyncException(
@@ -1465,6 +1524,7 @@ class EpConnection:
                 "Authentication headers must be a map.",
             )
         headers = {int(key): item for key, item in value.items()}
+        _require_protocol_version(headers)
         return headers, headers.pop(EpAuthPacketHeader.AUTHENTICATION_DATA, None)
 
     def _read_auth_error_message(self, packet: EpAuthPacket) -> str:
@@ -1533,6 +1593,21 @@ def _has_remote_reference(value: Any) -> bool:
 
 
 _RECORD_HEADER_SIZE = 4
+
+
+def _require_protocol_version(headers: dict[int, Any]) -> None:
+    """Refuse a peer of another protocol version, naming both, instead of failing at the first
+    value the other side cannot parse. A peer that states no version is version 1."""
+    stated = headers.get(EpAuthPacketHeader.VERSION)
+    if stated is None:
+        stated = EP_PROTOCOL_VERSION_UNSTATED
+    if isinstance(stated, bool) or stated != EP_PROTOCOL_VERSION:
+        raise AsyncException(
+            ErrorType.MANAGEMENT,
+            ExceptionCode.NOT_SUPPORTED,
+            f"Protocol version mismatch: this peer speaks version {EP_PROTOCOL_VERSION} and "
+            f"the remote peer speaks version {stated}.",
+        )
 
 
 def _strings(value: Any) -> list[str]:
