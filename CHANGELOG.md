@@ -1,9 +1,9 @@
 # Release notes
 
-## Unreleased
+## 0.2.0b1
 
 Tensor values and region updates, as designed in `docs/tensor-type.md` of esiur-dotnet. This
-release speaks protocol version 2, the version of the esiur-dotnet and esiur-ts releases after 3.2.
+release speaks protocol version 2, the version of esiur-dotnet and esiur-ts 4.0.
 
 - **Breaking protocol change: protocol version 2.** A peer states its protocol version in the
   session header `VERSION` (key 0) and refuses a handshake whose version differs from its own; an

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "esiur"
-version = "0.1.0"
+version = "0.2.0b1"
 description = "Distributed object framework for Python: real-time properties, async invocation and events over the Esiur EP protocol."
 readme = "README.md"
 license = { file = "LICENSE" }

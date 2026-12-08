@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -79,6 +80,20 @@ SET_REGION_ARGS_BASE_9 = (
 
 def row_789() -> Tensor:
     return Tensor.from_values(t.f32, (1, 3), [7, 8, 9])
+
+
+def same_elements(first: Any, second: Any) -> bool:
+    """Whether two tensors are the same memory. Under the NumPy mapping a tensor is an
+    ``ndarray`` and every ``as_tensor`` of it makes a new view object, so the objects that own
+    the buffers are compared by the memory they share."""
+    a, b = as_tensor(first), as_tensor(second)
+    assert a is not None and b is not None
+    numpy = sys.modules.get("numpy")
+    if numpy is not None and isinstance(a.data.obj, numpy.ndarray):
+        return isinstance(b.data.obj, numpy.ndarray) and bool(
+            numpy.shares_memory(a.data.obj, b.data.obj)
+        )
+    return a.data.obj is b.data.obj
 
 
 def values_of(value: Any) -> list[Any]:
@@ -621,13 +636,12 @@ async def test_load_tensor_fetches_the_chunks_and_keeps_the_copy_live() -> None:
         assert states[-1] is TensorState.LOADED
 
         # From here a region is applied to the copy like to any loaded tensor.
-        buffer = as_tensor(loaded).data.obj  # type: ignore[union-attr]
         node.fill_rows(20, 1, 9)
         await eventually(lambda: cluster.in_step(remote))
         current = remote.weights
         assert current is not loaded
         assert values_of(current) == node.snapshot()
-        assert as_tensor(current).data.obj is buffer  # type: ignore[union-attr]
+        assert same_elements(current, loaded)
 
         # A loaded property answers a region from the copy, without a request.
         requests = len(cluster.client._requests)
@@ -695,7 +709,7 @@ async def test_a_load_while_the_node_writes_ends_with_the_nodes_tensor(
         assert remote.tensor_state("weights") is TensorState.LOADED
         assert values_of(remote.weights) == node.snapshot()
         # The same elements all along: the regions after the load went into the loaded buffer.
-        assert as_tensor(remote.weights).data.obj is as_tensor(loaded).data.obj  # type: ignore[union-attr]
+        assert same_elements(remote.weights, loaded)
         assert not remote._unsynchronized
     finally:
         await cluster.close()
@@ -850,7 +864,6 @@ async def test_a_region_too_large_to_send_is_fetched_into_the_loaded_tensor() ->
     cluster, node, remote = await started()
     try:
         loaded = await remote.load_tensor("weights")
-        buffer = as_tensor(loaded).data.obj  # type: ignore[union-attr]
         seen: list[PropertyModification] = []
         states: list[TensorState] = []
 
@@ -874,7 +887,7 @@ async def test_a_region_too_large_to_send_is_fetched_into_the_loaded_tensor() ->
         )
         assert values_of(remote.weights) == node.snapshot()
         assert node.cell(47, 255) == 7
-        assert as_tensor(remote.weights).data.obj is buffer  # type: ignore[union-attr]
+        assert same_elements(remote.weights, loaded)
         # Told again when the box is in.
         assert seen[-1].value is remote.weights and seen[-1].head is None
     finally:
