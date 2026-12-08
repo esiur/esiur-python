@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
+import inspect
 import json
 import os
 import shutil
 import subprocess
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +18,38 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 TS_PATH = Path(os.environ.get("ESIUR_TS_PATH", ROOT.parent / "esiur-ts")).resolve()
+
+#: The lease tests await loads, reads and replies that a regression of the read window, the
+#: sender guard or admission would leave waiting forever. Each of their async tests is bounded,
+#: so such a regression fails that test with a pointed message instead of hanging the run.
+BOUNDED_MODULES = frozenset({"test_connection_leases", "test_tensor_calls", "test_tensor_leases"})
+BOUNDED_SECONDS = float(os.environ.get("ESIUR_TEST_TIMEOUT", "60"))
+
+
+def _bounded(test: Callable[..., Awaitable[Any]], name: str) -> Callable[..., Awaitable[Any]]:
+    @functools.wraps(test)
+    async def run(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await asyncio.wait_for(test(*args, **kwargs), BOUNDED_SECONDS)
+        except asyncio.TimeoutError:
+            pytest.fail(
+                f"{name} did not finish within {BOUNDED_SECONDS:g} s: a load, a read or a reply "
+                "it awaits never completed.",
+                pytrace=False,
+            )
+
+    return run
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    for item in items:
+        if (
+            isinstance(item, pytest.Function)
+            and item.module is not None
+            and item.module.__name__ in BOUNDED_MODULES
+            and inspect.iscoroutinefunction(item.obj)
+        ):
+            item.obj = _bounded(item.obj, item.nodeid)
 
 
 @pytest.fixture(scope="session")

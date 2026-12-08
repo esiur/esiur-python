@@ -11,6 +11,11 @@
 // {large: true} it uses the tensors of sys/node, which reach it as heads, and reports them under
 // "large"; {tensorChunkSize, maximumTensorSize} are the connection options of those names, and
 // with {bound: true} it reports the weights of sys/node as the attach left them under "bound".
+// The line on stdin may be JSON: with {lease: {id, shape, missing}} the client holds lease `id` of
+// the server, a Float32 tensor of `shape` whose element i is i (docs/tensor-arguments.md), reads
+// a region of it, loads it, releases it, and loads lease `missing`, which the server does not
+// own; it reports them under "lease" in the final phase. With {calls: true} it calls sys/calls with
+// tensors above the limits, served by leases, and reports the outcomes under "calls".
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -29,6 +34,8 @@ import { AesEncryptionProvider } from "${root}/src/security/cryptography/AesEncr
 import { stringToBytes } from "${root}/src/data/DC.ts";
 import { t } from "${root}/src/data/descriptors.ts";
 import { Tensor } from "${root}/src/data/Tensor.ts";
+import { TensorHead } from "${root}/src/data/TensorHead.ts";
+import { LeaseRef } from "${root}/src/data/LeaseRef.ts";
 
 const options = ${JSON.stringify(options)};
 // This client hosts the server account (so it can check the server) and proves its own identity.
@@ -54,6 +61,7 @@ const connectOptions = options.authenticationMode ? {
 } : {};
 if (options.tensorChunkSize != null) connectOptions.tensorChunkSize = options.tensorChunkSize;
 if (options.maximumTensorSize != null) connectOptions.maximumTensorSize = options.maximumTensorSize;
+if (options.calls) connectOptions.inlineTensorLimit = 1024;
 let connection;
 try {
   connection = await EpConnection.connect("ws://127.0.0.1:${port}", warehouse, connectOptions);
@@ -89,6 +97,10 @@ out.slow = await greeter.slow("quiet");
 try { await greeter.fail(); out.fail = "no error"; } catch (e) { out.fail = message(e); }
 try { await greeter.add(1); out.badCall = "no error"; } catch (e) { out.badCall = message(e); }
 out.echoId = (await greeter.echo(other)).ResourceInstanceId;
+// The indexed form of the arguments (docs/tensor-arguments.md, "Call requests"): a Map of argument
+// index to value goes out as TypedMap<UInt8, Dynamic>, in any order.
+const addIndex = greeter.typeDef.getFunctionByName("add").index;
+out.indexed = await connection.invokeWith(greeter.ResourceInstanceId, addIndex, new Map([[1, 40], [0, 2]]), {});
 
 greeter.label = "written by ts";
 await sleep(200);
@@ -124,6 +136,9 @@ if (options.model) {
     out.model.badShape = "no error";
   } catch (e) { out.model.badShape = message(e); }
   out.model.levels = Array.from(model.levels);
+  // BFloat16 both ways: 1, -2, a NaN with payload, the smallest subnormal, -0, the largest finite.
+  const bf16 = await model.twice(new Tensor(t.bf16, [2, 3], new Uint16Array([0x3f80, 0xc000, 0x7fc5, 0x0001, 0x8000, 0x7f7f])));
+  out.model.twice = { type: bf16.toString(), element: bf16.element, bits: Array.from(bf16.data) };
 }
 
 // Tensors beyond one packet and region writes: sys/node has \`weights\` (Float32[64,256], sent as a
@@ -166,17 +181,71 @@ if (options.large) {
   await sleep(200);
   large.afterRefusals = tensorOf(node.weights);
 }
+// Tensors above the limits as arguments and results (docs/tensor-arguments.md, layer 3), against
+// sys/calls of the server: an 8 MiB argument in the list and the map form, a 16 MiB result, an
+// argument echoed back, a TensorLease parameter, a lease passed back, handles, a return to owner, and
+// the node's refusals of heads. This client leases every tensor above 1024 bytes.
+const floatsOf = (rows, columns) => new Tensor(t.f32, [rows, columns], Float32Array.from({ length: rows * columns }, (_, i) => i));
+const total = (tensor) => { let sum = 0; for (const value of tensor.data) sum += value; return sum; };
+if (options.calls) {
+  const calls = await connection.get("sys/calls");
+  const index = (name) => calls.typeDef.getFunctionByName(name).index;
+  const id = calls.ResourceInstanceId;
+  const result = (out.calls = {});
+  const big = floatsOf(2048, 1024);
+  const small = floatsOf(2, 2);
+  result.sum = await calls.sum(big);
+  result.three = await connection.invokeWith(id, index("three"), new Map([[0, small], [1, big], [2, small]]), {});
+  result.argumentsOwnedAfter = connection.leases.ownedCount;
+  const made = await calls.make(4096, 1024);
+  result.made = { type: made.toString(), sum: total(made) };
+  const echoed = await calls.echo(big);
+  result.echoed = { type: echoed.toString(), same: echoed !== big && echoed.data.every((v, i) => v === i) };
+  result.corner = await calls.corner(floatsOf(64, 64));
+  const own = floatsOf(64, 64);
+  result.passBackIsOwn = (await calls.pass_back(own)) === own;
+  const handle = await calls.invokeLeased(index("make"), [64, 64]);
+  result.handle = { id: handle.leaseId, head: handle.head.toString() };
+  result.handle.region = tensorOf(await handle.getRegion([63, 60], [1, 4]));
+  result.handle.returned = await calls.sum(handle);
+  result.handle.endedAfterReturn = handle.isEnded;
+  handle.release();
+  result.shaped = await refused(() => connection.invoke(id, index("shaped"), floatsOf(64, 64)));
+  result.bounded = await refused(() => connection.invoke(id, index("bounded"), floatsOf(32, 32)));
+  await sleep(200);
+  result.heldAfter = connection.leases.heldCount;
+  result.ownedAfter = connection.leases.ownedCount;
+}
 if (options.bound) {
   const bound = await connection.get("sys/node");
   out.bound = { head: bound.getTensorHead("weights")?.toString() ?? null, weights: tensorOf(bound.weights) };
 }
 print(out);
 
-await new Promise((resolve) => {
+const line = await new Promise((resolve) => {
   process.stdin.once("data", resolve);
   process.stdin.resume();
 });
+let instruction = {};
+try { instruction = JSON.parse(String(line)); } catch { /* "go" */ }
 await sleep(300);
+
+// The server owns the lease; this client holds it.
+let lease = null;
+if (instruction.lease) {
+  const { id, shape, missing } = instruction.lease;
+  const handle = connection.leases.createHandle(new LeaseRef(id, new TensorHead(t.f32, shape)), "result");
+  lease = {};
+  lease.region = tensorOf(await handle.getRegion([1, 2], [2, 2]));
+  const progress = [];
+  const loaded = await handle.load({ onProgress: (done, total) => progress.push([done, total]) });
+  lease.progress = progress;
+  lease.loaded = { type: loaded.toString(), counts: Array.from(loaded.data).every((v, i) => v === i) };
+  handle.release();
+  lease.released = handle.isReleased;
+  const unknown = connection.leases.createHandle(new LeaseRef(missing, new TensorHead(t.f32, [1])), "result");
+  lease.missing = await refused(() => unknown.load());
+}
 print({
   phase: "final",
   visits: greeter.visits,
@@ -185,6 +254,7 @@ print({
   pings: [...pings],
   ticks: [...ticks],
   model: model ? tensorOf(model.weights) : null,
+  lease,
   // After the node changed 40 rows (sent as a head, read by this client) and began to refuse.
   large: node ? {
     weights: tensorOf(node.weights),

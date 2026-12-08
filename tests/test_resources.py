@@ -295,9 +295,10 @@ async def test_calls_carry_the_instance_the_member_index_and_the_arguments() -> 
     node = Node()
     client = await node.start()
     thing = await client.attach(1)
-    assert await thing.say_hi("a", 2) == [1, 0, ["a", 2]]
-    assert node.sent(EpPacketRequest.INVOKE_FUNCTION)[-1] == [1, 0, ["a", 2]]
-    assert await thing.say_hi() == [1, 0, []]
+    # [ResourceId, Index, Arguments, Leases]: Leases is null when no argument is leased.
+    assert await thing.say_hi("a", 2) == [1, 0, ["a", 2], None]
+    assert node.sent(EpPacketRequest.INVOKE_FUNCTION)[-1] == [1, 0, ["a", 2], None]
+    assert await thing.say_hi() == [1, 0, [], None]
 
 
 async def test_a_static_function_is_called_on_the_type() -> None:
@@ -305,7 +306,7 @@ async def test_a_static_function_is_called_on_the_type() -> None:
     client = await node.start()
     thing = await client.attach(1)
     await thing.build(5)
-    assert node.sent(EpPacketRequest.STATIC_CALL) == [[7, 2, [5]]]
+    assert node.sent(EpPacketRequest.STATIC_CALL) == [[7, 2, [5], None]]
 
 
 async def test_streaming_functions_are_not_supported_yet() -> None:
@@ -319,8 +320,8 @@ async def test_resource_valued_results_are_attached() -> None:
     node = Node()
     client = await node.start()
     thing = await client.attach(1)
-    other = await thing.say_hi()  # the node echoes its arguments: [id, index, args]
-    assert other == [1, 0, []]
+    other = await thing.say_hi()  # the node echoes its arguments: [id, index, args, leases]
+    assert other == [1, 0, [], None]
 
     async def answer(conn: EpConnection, action: int, cb: int, value: Any) -> None:
         conn.send_reply(EpPacketReply.COMPLETED, cb, [ResourceId(False, 1), {"x": ResourceId(False, 1)}])

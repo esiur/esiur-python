@@ -7,6 +7,8 @@ from memory_socket import MemorySocket
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
 from esiur.data import ParsedTdu, TypedMap, TypeRegistry, compose, t
+from esiur.data.registry import TypeDefinition
+from esiur.data.typedefinfo import TypeDefKind
 from esiur.net import EpConnection, ParserConfiguration
 from esiur.net.packets import (
     EpAuthPacket,
@@ -366,6 +368,27 @@ async def test_callback_ids_wrap_and_skip_ids_in_use() -> None:
     assert held == [0xFFFF_FFFF, 1, 2]  # 0 is never used
 
 
+async def test_a_callback_id_still_pending_is_skipped_after_the_wrap() -> None:
+    client, server = await handshake()
+    held: list[int] = []
+    server.on_request = lambda conn, action, cb, tdu: held.append(cb)
+    # Request 1 stays pending: the server never answers it.
+    pending = client.send_request(EpPacketRequest.QUERY)
+    await settle()
+    assert held == [1]
+    client._callback_counter = 0xFFFF_FFFE
+    client.send_request(EpPacketRequest.QUERY)
+    client.send_request(EpPacketRequest.QUERY)
+    await settle()
+    # After the wrap, 0 is never used and 1 is skipped while its request waits.
+    assert held == [1, 0xFFFF_FFFF, 2]
+    assert not pending.done()
+
+    # The answer to 1 is still the first request's.
+    server.send_reply(EpPacketReply.COMPLETED, 1, "first")
+    assert await asyncio.wait_for(pending, 2) == "first"
+
+
 async def test_records_and_enums_use_the_connections_registry() -> None:
     @dataclasses.dataclass
     class Point:
@@ -382,6 +405,38 @@ async def test_records_and_enums_use_the_connections_registry() -> None:
     )
     echo_server(server)
     assert await client.send_request(EpPacketRequest.QUERY, Point(3, -4)) == Point(3, -4)
+
+
+async def test_a_reply_value_this_side_cannot_decode_fails_its_request_with_parse_error() -> None:
+    """Whatever stops a reply's value from being decoded, other than a limit, fails its request
+    with the Management error PARSE_ERROR, as for a Leased reply and as esiur-ts does."""
+
+    @dataclasses.dataclass
+    class Point:
+        x: int = 0
+        y: int = 0
+
+    # The client knows type 5 as a resource type, which the codec does not decode.
+    known = TypeRegistry()
+    known.add(TypeDefinition(5, TypeDefKind.RESOURCE, "Resource"))
+    sent = TypeRegistry()
+    sent.register_record(Point, id=5)
+    client, server = await handshake(
+        client=EpConnection(registry=known), server=EpConnection(registry=sent)
+    )
+    held: list[int] = []
+    server.on_request = lambda conn, action, cb, tdu: held.append(cb)
+    for reply in (EpPacketReply.COMPLETED, EpPacketReply.CHUNK):
+        request = client.send_request(EpPacketRequest.QUERY)
+        await settle()
+        server.send_reply(reply, held[-1], Point(1, 2))
+        with pytest.raises(AsyncException) as failed:
+            await asyncio.wait_for(request, 2)
+        assert (failed.value.type, failed.value.code) == (
+            ErrorType.MANAGEMENT,
+            ExceptionCode.PARSE_ERROR,
+        )
+        assert held[-1] not in client._requests
 
 
 async def test_a_value_the_peer_cannot_accept_is_refused_before_sending() -> None:

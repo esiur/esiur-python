@@ -60,6 +60,13 @@ class Warehouse:
         self._permissions: list[PermissionsManager] = []
         self._authentication_providers: dict[str, AuthenticationProvider] = {}
         self._encryption_providers: dict[str, EncryptionProvider] = {}
+        #: Bytes of the result leases the connections of this warehouse may hold together, the
+        #: process bound of esiur-dotnet ``docs/tensor-arguments.md`` ("Limits and memory
+        #: bounds"). A result lease that would pass it is not created, and the call is answered
+        #: ``PARSER_LIMIT_EXCEEDED``. 0, the default, is no bound.
+        self.maximum_leased_bytes = 0
+        #: Bytes of the result leases its connections hold now; kept by the connections.
+        self.leased_bytes = 0
 
     # ---- authentication and encryption providers ------------------------------------------
 

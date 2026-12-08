@@ -7,9 +7,11 @@ import json
 from collections.abc import Callable
 from typing import Any
 
-from hosted_types import Greeter
+from hosted_types import Calls, Greeter
 from test_hosting_net import build_warehouse
 
+from esiur.core import ErrorType, ExceptionCode
+from esiur.data import Tensor, t
 from esiur.net import EpServer
 from esiur.security import AllowAll
 
@@ -64,6 +66,8 @@ async def test_a_ts_client_uses_a_python_server(ts_client_command: Callable[[int
             assert "RuntimeError: boom" in attached["fail"]
             assert "TypeError" in attached["badCall"]
             assert attached["echoId"] == other.instance.id  # a resource out and back in
+            # The arguments as TypedMap<UInt8, Dynamic>, by index and out of order.
+            assert attached["indexed"] == 42
 
             # What the client did to the server's objects.
             assert greeter.label == "written by ts"
@@ -77,8 +81,17 @@ async def test_a_ts_client_uses_a_python_server(ts_client_command: Callable[[int
             greeter.partner = extra  # a resource the client has not attached yet
             greeter.ping.emit("from python")
             greeter.tick.emit("tick from python")
+            # This node owns a lease on the client's connection (docs/tensor-arguments.md): the
+            # esiur-ts client reads it at the connection level, then releases it. 600 rows of
+            # 4 KiB: three chunks of at most 1 MiB.
+            (connection,) = server.connections
+            rows = 600
+            tensor = Tensor.from_values(t.f32, (rows, 1024), range(rows * 1024))
+            lease_id = connection.leases.register_owned_lease(tensor)
+            assert lease_id == 1  # this side accepted the connection: odd ids
+            instruction = {"lease": {"id": lease_id, "shape": [rows, 1024], "missing": 7}}
             assert process.stdin is not None
-            process.stdin.write(b"go\n")
+            process.stdin.write(json.dumps(instruction).encode() + b"\n")
             await process.stdin.drain()
 
             final = await read_phase(process, "final")
@@ -87,9 +100,101 @@ async def test_a_ts_client_uses_a_python_server(ts_client_command: Callable[[int
             assert final["partnerId"] == extra.instance.id
             assert final["pings"] == ["from ts", "from python"]
             assert final["ticks"] == ["tick from ts", "tick from python"]
+
+            lease = final["lease"]
+            assert lease["region"]["values"] == [1026, 1027, 2050, 2051]
+            assert lease["loaded"] == {"type": "Tensor<Float32>[600,1024]", "counts": True}
+            total = rows * 1024 * 4
+            progress = lease["progress"]
+            assert len(progress) == 3 and progress[-1] == [total, total]
+            assert all(done <= 1024 * 1024 * (i + 1) for i, (done, _) in enumerate(progress))
+            assert lease["released"] is True
+            assert lease["missing"]["code"] == ExceptionCode.TRANSFER_FAILED
+            assert lease["missing"]["message"] == (
+                "Lease 7 could not be read: Lease 7 is not held on this connection."
+            )
+            # The release reached this node: it owns nothing on the connection any more.
+            for _ in range(100):
+                if connection.leases.owned_count == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert connection.leases.owned_count == 0
+            assert connection.leases.owned_result_bytes == 0
             assert await asyncio.wait_for(process.wait(), 30) == 0
         finally:
             if process.returncode is None:
                 process.kill()
                 await process.wait()
     await warehouse.close()
+
+
+async def test_a_ts_client_calls_a_python_node_with_tensors_above_the_limits(
+    ts_client_command: Callable[[int], list[str]],
+) -> None:
+    # docs/tensor-arguments.md, layer 3: the esiur-ts client leases its arguments under even ids
+    # and loads the results this node leases under odd ids.
+    warehouse, _, _ = await build_warehouse(AllowAll())
+    calls = await warehouse.put("sys/calls", Calls())
+    async with await EpServer.listen(warehouse, port=0, inline_tensor_limit=1024) as server:
+        process = await asyncio.create_subprocess_exec(
+            *ts_client_command(server.port),
+            json.dumps({"calls": True}),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            result = (await read_phase(process, "attached"))["calls"]
+            big = 2048 * 1024  # 8 MiB of Float32, above this node's 4 MiB allocation limit
+            assert result["sum"] == triangle(big)
+            assert result["three"] == 6 + 1000 * triangle(big) + 6_000_000
+            assert result["argumentsOwnedAfter"] == 0
+            assert result["made"] == {
+                "type": "Tensor<Float32>[4096,1024]",
+                "sum": triangle(4096 * 1024),
+            }
+            assert result["echoed"] == {"type": "Tensor<Float32>[2048,1024]", "same": True}
+            assert result["corner"] == 65 + 66
+            assert result["passBackIsOwn"] is True
+            handle = result["handle"]
+            assert handle["id"] % 2 == 1  # this node accepted the connection: odd ids
+            assert handle["head"] == "Tensor<Float32>[64,64]"
+            assert handle["region"]["values"] == [4092, 4093, 4094, 4095]
+            assert handle["returned"] == triangle(64 * 64)  # returned to this node, its own
+            assert handle["endedAfterReturn"] is False
+            assert result["shaped"] == {
+                "type": ErrorType.EXCEPTION,
+                "code": ExceptionCode.RUNTIME_EXCEPTION,
+                "message": "Argument `x` of `shaped` is declared Tensor<Float32>[*,4] and cannot "
+                "hold Tensor<Float32>[64,64].",
+            }
+            assert (result["bounded"]["type"], result["bounded"]["code"]) == (
+                ErrorType.MANAGEMENT,
+                ExceptionCode.PARSER_LIMIT_EXCEEDED,
+            )
+            assert (result["heldAfter"], result["ownedAfter"]) == (0, 0)
+            # shaped and bounded were refused before the function ran.
+            assert calls.calls == 8
+
+            (connection,) = server.connections
+            for _ in range(100):
+                if connection.leases.owned_count == connection.leases.held_count == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert connection.leases.owned_count == connection.leases.held_count == 0
+            assert connection.leases.admitted_argument_load == 0
+
+            assert process.stdin is not None
+            process.stdin.write(b"go\n")
+            await process.stdin.drain()
+            await read_phase(process, "final")
+            assert await asyncio.wait_for(process.wait(), 30) == 0
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+    await warehouse.close()
+
+
+def triangle(n: int) -> float:
+    return n * (n - 1) / 2

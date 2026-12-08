@@ -8,15 +8,36 @@ dependencies is not available; point ``ESIUR_TS_PATH`` at a checkout other than 
 from __future__ import annotations
 
 import asyncio
+from array import array
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
 import pytest
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
-from esiur.data import UInt32
-from esiur.net import EpConnection
-from esiur.net.packets import EpAuthPacketHeader, EpPacketRequest
+from esiur.data import (
+    LeaseErrors,
+    LeaseRef,
+    Tensor,
+    TensorHead,
+    TypedList,
+    UInt16,
+    UInt32,
+    as_tensor,
+    compose,
+    compose_tdu,
+    t,
+)
+from esiur.data import TduIdentifier as Id
+from esiur.data.leases import compose_lease_ended, region_request_tail
+from esiur.net import EpConnection, TensorLease
+from esiur.net.packets import (
+    EpAuthPacketHeader,
+    EpPacket,
+    EpPacketNotification,
+    EpPacketRequest,
+)
 
 
 def url(server: dict[str, Any], scheme: str = "ws") -> str:
@@ -107,6 +128,266 @@ async def test_the_ts_server_lists_its_features_and_answers_keep_alive(
         assert int(first[1]) == 0
 
 
+
+async def test_calls_in_the_list_and_the_indexed_form_with_a_ts_server(
+    ts_server: dict[str, Any],
+) -> None:
+    # docs/tensor-arguments.md, "Call requests": [ResourceId, Index, Arguments, Leases], the
+    # arguments a positional list or a TypedMap<UInt8, Dynamic> by argument index.
+    async with await EpConnection.connect(url(ts_server)) as client:
+        greeter = await client.get("sys/greeter")
+        add = greeter.typedef.find_function("add")
+        assert add is not None
+        target = (UInt32(ts_server["greeterId"]), UInt16(add.index))
+        assert await client.send_call(EpPacketRequest.INVOKE_FUNCTION, target, [2, 40]) == 42
+        assert await client.send_call(EpPacketRequest.INVOKE_FUNCTION, target, {1: 40, 0: 2}) == 42
+        assert await greeter.add(2, 40) == 42
+
+
+async def test_a_ts_server_refuses_a_call_value_that_breaks_a_rule(
+    ts_server: dict[str, Any],
+) -> None:
+    async with await EpConnection.connect(url(ts_server)) as client:
+        greeter = await client.get("sys/greeter")
+        add = greeter.typedef.find_function("add")
+        assert add is not None
+
+        def call(arguments: bytes, leases: bytes) -> Any:
+            items = compose(UInt32(ts_server["greeterId"])) + compose(UInt16(add.index))
+            value = compose_tdu(Id.LIST, items + arguments + leases)
+            return client._request(EpPacketRequest.INVOKE_FUNCTION, lambda: value)
+
+        refusals = [
+            # A bare value is no argument form any more.
+            (compose(2), compose(None), LeaseErrors.ARGUMENTS),
+            # A head with Leases null.
+            (
+                compose_tdu(Id.LIST, TensorHead(t.f32, (2, 3)).compose()),
+                compose(None),
+                LeaseErrors.leases_null(1),
+            ),
+            # An empty Leases list.
+            (compose([2, 40]), compose(TypedList(t.u32, [])), LeaseErrors.LEASES_EMPTY),
+        ]
+        for arguments, leases, message in refusals:
+            with pytest.raises(AsyncException) as refused:
+                await asyncio.wait_for(call(arguments, leases), 5)
+            assert (refused.value.type, refused.value.code, refused.value.message) == (
+                ErrorType.MANAGEMENT, ExceptionCode.PARSE_ERROR, message,
+            )
+        assert await greeter.add(2, 40) == 42  # still serving
+
+
+async def test_an_argument_above_the_ts_servers_allocation_is_leased_not_refused(
+    ts_server: dict[str, Any],
+) -> None:
+    # Layer 1 refused this tensor here; layer 3 sender rule 1 leases it instead, and the
+    # esiur-ts node loads it.
+    async with await EpConnection.connect(url(ts_server)) as client:
+        model = await client.get("sys/model")
+        allocation = client.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE)
+        packet = client.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE)
+        count = allocation // 4 + 1  # above the allocation limit, within a packet
+        assert 0 < count * 4 < packet
+        values = [float(i % 7) for i in range(count)]
+        doubled = await asyncio.wait_for(
+            model.double(Tensor.from_values(t.f32, (count,), values)), 30
+        )
+        assert as_tensor(doubled).values() == [v * 2 for v in values]  # type: ignore[union-attr]
+        assert client.leases.owned_count == 0  # the argument lease ended with the reply
+        doubled = await model.double(Tensor.from_values(t.f32, (2,), [1, 2]))
+        assert as_tensor(doubled).values() == [2, 4]  # type: ignore[union-attr]
+
+
+async def test_a_python_holder_reads_and_releases_a_lease_an_esiur_ts_node_owns(
+    ts_server: dict[str, Any],
+) -> None:
+    # docs/tensor-arguments.md, "Holder: loading a lease": GetLeaseRegion, its [Age, Value]
+    # reply, the read window, LeaseEnded, and the errors of the owner, against esiur-ts.
+    async with await EpConnection.connect(
+        url(ts_server), tensor_chunk_size=4096, lease_read_window=2
+    ) as client:
+        leaser = await client.get("sys/leaser")
+        before = await leaser.owned()
+        assert await leaser.lend(64, 64) >= 1  # 16 KiB; on this fresh connection, lease 1
+        values = [float(i) for i in range(64 * 64)]
+        handle = client.leases.create_handle(LeaseRef(1, TensorHead(t.f32, (64, 64))), "result")
+
+        region = as_tensor(await handle.get_region((2, 3), (2, 2)))
+        assert region is not None and region.values() == [131, 132, 195, 196]
+        progress: list[tuple[int, int]] = []
+        loaded = as_tensor(
+            await handle.load(on_progress=lambda done, total: progress.append((done, total)))
+        )
+        assert loaded is not None and loaded.shape == (64, 64)
+        assert [float(value) for value in loaded.values()] == values
+        # Four chunks of 4 KiB, two in flight at most.
+        assert progress == [(4096, 16384), (8192, 16384), (12288, 16384), (16384, 16384)]
+        assert client.leases.outstanding_reads == 0
+
+        def read(lease_id: int, offset: tuple[int, ...], size: tuple[int, ...]) -> Any:
+            return client.send_request(
+                EpPacketRequest.GET_LEASE_REGION,
+                UInt32(lease_id),
+                *region_request_tail(offset, size),
+                resolve_resources=False,
+            )
+
+        # The owner's refusals, word for word.
+        with pytest.raises(AsyncException) as refused:
+            await asyncio.wait_for(read(1, (0, 0), (1, 65)), 5)
+        assert (refused.value.type, refused.value.code, refused.value.message) == (
+            ErrorType.EXCEPTION,
+            ExceptionCode.RUNTIME_EXCEPTION,
+            "Lease 1 is Tensor<Float32>[64,64] and has no region of size [1,65] at offset [0,0].",
+        )
+
+        # Released: the node ends its lease, and a read of it is LeaseNotFound.
+        handle.release()
+        for _ in range(100):
+            if await leaser.owned() == before:
+                break
+            await asyncio.sleep(0.02)
+        assert await leaser.owned() == before
+        with pytest.raises(AsyncException) as refused:
+            await asyncio.wait_for(read(1, (0, 0), (1, 1)), 5)
+        assert (refused.value.type, refused.value.code, refused.value.message) == (
+            ErrorType.MANAGEMENT,
+            ExceptionCode.LEASE_NOT_FOUND,
+            "Lease 1 is not held on this connection.",
+        )
+        error = await asyncio.wait_for(handle.load(), 5)
+        assert as_tensor(error) is not None  # the loaded copy stays readable
+
+        # A LeaseEnded naming ids the node does not know is ignored.
+        client.send(
+            EpPacket.compose_notification(
+                EpPacketNotification.LEASE_ENDED, compose_lease_ended([7, 8], None)
+            )
+        )
+        assert await leaser.lend(2, 2) >= 1  # lease 3
+        other = client.leases.create_handle(LeaseRef(3, TensorHead(t.f32, (2, 2))), "result")
+        assert as_tensor(await other.load()).values() == [0, 1, 2, 3]  # type: ignore[union-attr]
+        other.release()
+
+
 async def test_connecting_to_a_closed_port_fails() -> None:
     with pytest.raises(OSError):
         await EpConnection.connect("ws://127.0.0.1:1", connect_timeout=5)
+
+
+# ---- tensors above the limits as arguments and results (docs/tensor-arguments.md, layer 3) ------
+
+
+def counting(rows: int, columns: int) -> Tensor:
+    """A float tensor whose element ``i`` is ``i``, as ``sys/calls`` makes them."""
+    return Tensor(t.f32, (rows, columns), array("f", range(rows * columns)).tobytes())
+
+
+def total(value: Any) -> float:
+    tensor = as_tensor(value)
+    assert tensor is not None, f"{value!r} is no tensor"
+    return float(sum(array("f", bytes(tensor.to_bytes()))))
+
+
+def triangle(n: int) -> float:
+    return n * (n - 1) / 2
+
+
+async def settled(read: Callable[[], Any], expected: Any) -> None:
+    """Waits for an esiur-ts count to reach ``expected``: its releases arrive as notifications."""
+    for _ in range(200):
+        if await read() == expected:
+            return
+        await asyncio.sleep(0.02)
+    assert await read() == expected
+
+
+async def test_a_python_caller_sends_an_8_mib_argument_to_an_esiur_ts_node_as_a_lease(
+    ts_server: dict[str, Any],
+) -> None:
+    async with await EpConnection.connect(url(ts_server)) as client:
+        calls = await client.get("sys/calls")
+        big = counting(2048, 1024)  # 8 MiB, above the node's 4 MiB allocation limit
+        assert await asyncio.wait_for(calls.sum(big), 30) == triangle(2048 * 1024)
+        assert client.leases.owned_count == 0  # ended with the reply
+        # The map form, the lease at index 1 between two inline tensors.
+        small = counting(2, 2)
+        result = await asyncio.wait_for(calls.call_with("three", {0: small, 1: big, 2: small}), 30)
+        assert result == 6 + 1000 * triangle(2048 * 1024) + 6_000_000
+        assert client.leases.owned_count == 0
+        assert await calls.heldLeases() == 0
+
+
+async def test_a_python_caller_loads_a_16_mib_result_an_esiur_ts_node_leases(
+    ts_server: dict[str, Any],
+) -> None:
+    async with await EpConnection.connect(url(ts_server)) as client:
+        calls = await client.get("sys/calls")
+        made = await asyncio.wait_for(calls.make(4096, 1024), 30)  # 16 MiB
+        assert as_tensor(made).shape == (4096, 1024)  # type: ignore[union-attr]
+        assert total(made) == triangle(4096 * 1024)
+        await settled(calls.ownedLeases, 0)  # loaded, then released
+        # An 8 MiB argument comes back as a leased result.
+        big = counting(2048, 1024)
+        echoed = await asyncio.wait_for(calls.echo(big), 30)
+        assert bytes(as_tensor(echoed).to_bytes()) == bytes(big.to_bytes())  # type: ignore[union-attr]
+        await settled(calls.ownedLeases, 0)
+        assert client.leases.owned_count == 0
+
+
+async def test_handles_between_a_python_caller_and_an_esiur_ts_node(
+    ts_server: dict[str, Any],
+) -> None:
+    async with await EpConnection.connect(url(ts_server), inline_tensor_limit=1024) as client:
+        calls = await client.get("sys/calls")
+        # A TensorLease parameter at the node reads one region of the caller's tensor.
+        assert await calls.corner(counting(64, 64)) == 65 + 66
+        # The handle API: read in parts, then released.
+        handle = await calls.call_leased("make", 64, 64)
+        assert isinstance(handle, TensorLease)
+        assert str(handle.head) == "Tensor<Float32>[64,64]"
+        region = as_tensor(await handle.get_region((63, 60), (1, 4)))
+        assert region is not None and region.values() == [4092, 4093, 4094, 4095]
+        # Returned to its owner: the node uses its own tensor, nothing is read.
+        assert await calls.sum(handle) == triangle(64 * 64)
+        assert not handle.is_ended
+        handle.release()
+        await settled(calls.ownedLeases, 0)
+        # The node passes an argument lease back: the caller gets its own tensor.
+        argument = counting(64, 64)
+        assert await calls.passBack(argument) is argument
+        assert client.leases.owned_count == 0
+
+
+async def test_an_esiur_ts_node_refuses_heads_before_any_read(ts_server: dict[str, Any]) -> None:
+    async with await EpConnection.connect(url(ts_server), inline_tensor_limit=1024) as client:
+        calls = await client.get("sys/calls")
+        shaped = calls.typedef.find_function("shaped").index  # type: ignore[union-attr]
+        error = await asyncio.wait_for(
+            refusal(client.invoke(calls.instance_id, shaped, counting(64, 64))), 10
+        )
+        message = (
+            "Argument `arg0` of `shaped` is declared Tensor<Float32>[*,4] and cannot hold "
+            "Tensor<Float32>[64,64]."
+        )
+        assert (error.type, error.code, error.message) == (
+            ErrorType.EXCEPTION,
+            ExceptionCode.RUNTIME_EXCEPTION,
+            message,
+        )
+        bounded = calls.typedef.find_function("bounded").index  # type: ignore[union-attr]
+        error = await asyncio.wait_for(
+            refusal(client.invoke(calls.instance_id, bounded, counting(32, 32))), 10
+        )
+        assert (error.type, error.code) == (
+            ErrorType.MANAGEMENT,
+            ExceptionCode.PARSER_LIMIT_EXCEEDED,
+        )
+        assert client.leases.owned_count == 0
+
+
+async def refusal(call: Any) -> AsyncException:
+    with pytest.raises(AsyncException) as error:
+        await call
+    return error.value

@@ -50,8 +50,11 @@ class TruIdentifier(enum.IntEnum):
     RECORD = 0x15
     LIST = 0x16
     MAP = 0x17
-    #: Valid only as the element type of a tensor.
+    #: IEEE-754 binary16. Valid only as the element type of a tensor.
     FLOAT16 = 0x18
+    #: bfloat16, the upper half of an IEEE-754 binary32. Valid only as the element type of a
+    #: tensor.
+    BFLOAT16 = 0x19
 
     LOCAL_TYPE8 = 0x40
     REMOTE_TYPE8 = 0x41
@@ -149,8 +152,10 @@ class TruPrimitive(Tru):
     nullable: bool = False
 
     def compose(self) -> bytes:
-        if self.identifier == TruIdentifier.FLOAT16:
-            raise ValueError(_FLOAT16_OUTSIDE_TENSOR)
+        # A tensor writes its element byte itself, so this is only reached for an element-only
+        # type used as a type of its own, which no parser accepts.
+        if self.identifier in ELEMENT_ONLY_TYPES:
+            raise ValueError(_outside_tensor(self.identifier))
         return bytes([self._header])
 
     def match(self, other: Tru) -> bool:
@@ -174,7 +179,12 @@ TENSOR_ELEMENTS: dict[int, tuple[str, int]] = {
     TruIdentifier.INT64: ("Int64", 8),
     TruIdentifier.FLOAT64: ("Float64", 8),
     TruIdentifier.FLOAT16: ("Float16", 2),
+    TruIdentifier.BFLOAT16: ("BFloat16", 2),
 }
+
+#: Element types that exist only as the element of a tensor: no value of its own, no typed list,
+#: map or tuple of them.
+ELEMENT_ONLY_TYPES = frozenset({TruIdentifier.FLOAT16, TruIdentifier.BFLOAT16})
 
 #: Highest rank a tensor can have.
 MAXIMUM_TENSOR_RANK = 8
@@ -368,7 +378,9 @@ class TruTypeDef(Tru):
         )
 
 
-_FLOAT16_OUTSIDE_TENSOR = "Float16 is valid only as the element type of a tensor."
+def _outside_tensor(identifier: int) -> str:
+    """``Float16 is valid only as the element type of a tensor.``, for an element-only type."""
+    return f"{tensor_element_name(identifier)} is valid only as the element type of a tensor."
 
 
 def _parse_tensor(
@@ -399,6 +411,8 @@ def _parse_tensor(
 
 
 def _name(identifier: int) -> str:
+    if identifier in ELEMENT_ONLY_TYPES:
+        return TENSOR_ELEMENTS[identifier][0]
     try:
         return TruIdentifier(identifier).name.title().replace("_", "")
     except ValueError:
@@ -418,8 +432,8 @@ def _parse(
     identifier = header & 0x7F
 
     if not header & 0x40:
-        if identifier == TruIdentifier.FLOAT16:
-            raise ParserError(_FLOAT16_OUTSIDE_TENSOR)
+        if identifier in ELEMENT_ONLY_TYPES:
+            raise ParserError(_outside_tensor(identifier))
         return TruPrimitive(identifier, nullable), 1
 
     # A tensor has bytes after its sub-type, so it is read before the general composite rule.

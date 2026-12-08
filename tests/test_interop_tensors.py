@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import struct
 from collections.abc import Callable
 from typing import Any
 
@@ -17,11 +18,15 @@ from hosted_types import Greeter, Model
 from test_hosting_net import build_warehouse
 from test_interop_ts_client import read_phase
 
-from esiur.data import Tensor, TensorDeclarationError, as_tensor, t
+from esiur.data import Tensor, TensorDeclarationError, TruIdentifier, as_tensor, t
 from esiur.net import EpConnection, EpServer
 from esiur.security import AllowAll
 
 INITIAL = [0.5, 0.25, 1, 2, 3, 4]
+# BFloat16 bit patterns: 1, -2, a NaN with payload, the smallest subnormal, -0, the largest finite;
+# doubled: 2, -4, the same NaN, twice the subnormal, -0, and an overflow to infinity.
+BF16_INPUT = [0x3F80, 0xC000, 0x7FC5, 0x0001, 0x8000, 0x7F7F]
+BF16_TWICE = [0x4000, 0xC080, 0x7FC5, 0x0002, 0x8000, 0x7F80]
 
 
 def url(server: dict[str, Any]) -> str:
@@ -91,6 +96,19 @@ async def test_tensors_as_arguments_and_results_of_a_ts_server(ts_server: dict[s
             model.double(Tensor.from_values(t.f64, (1,), [1]))
 
 
+async def test_bfloat16_tensors_both_ways_with_a_ts_server(ts_server: dict[str, Any]) -> None:
+    async with await EpConnection.connect(url(ts_server)) as connection:
+        model = await connection.get("sys/model")
+        assert model.typedef.find_function("twice").return_type == t.tensor(t.bf16)
+        sent = Tensor(t.bf16, (2, 3), struct.pack("<6H", *BF16_INPUT))
+        doubled = as_tensor(await model.twice(sent))
+        assert doubled is not None and doubled.element == TruIdentifier.BFLOAT16
+        assert str(doubled) == "Tensor<BFloat16>[2,3]"
+        assert list(struct.unpack("<6H", doubled.data)) == BF16_TWICE
+        with pytest.raises(TensorDeclarationError, match="cannot hold Tensor<UInt16>"):
+            model.twice(Tensor(t.u16, (2, 3), struct.pack("<6H", *BF16_INPUT)))
+
+
 async def test_a_copy_that_missed_an_update_is_fetched_whole_from_a_ts_server(
     ts_server: dict[str, Any],
 ) -> None:
@@ -139,6 +157,9 @@ async def test_a_ts_client_uses_the_tensors_of_a_python_server(
                 attached["badShape"]
             )
             assert attached["levels"] == [1.5, 2.5]
+            assert attached["twice"] == {
+                "type": "Tensor<BFloat16>[2,3]", "element": 0x19, "bits": BF16_TWICE,
+            }
 
             # Regions and a whole value this server publishes on its own.
             model.fill_row(0, -2)

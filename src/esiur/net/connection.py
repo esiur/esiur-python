@@ -26,8 +26,8 @@ import logging
 import secrets
 import struct
 import time
-from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -36,6 +36,7 @@ from esiur.data import (
     ParsedTdu,
     ParserError,
     ParserLimitError,
+    RemoteParserLimitError,
     ResourceId,
     Tensor,
     TypeDefInfo,
@@ -47,6 +48,7 @@ from esiur.data import (
     UInt64,
     UndecodableValue,
     as_tensor,
+    chunk_bytes,
     compose,
     parse,
     parse_notification,
@@ -54,6 +56,21 @@ from esiur.data import (
     parse_with_length,
     t,
 )
+from esiur.data.lease_ref import LeaseRef
+from esiur.data.leases import (
+    CallValueError,
+    LeasedReplyRead,
+    LeaseErrors,
+    LeaseParity,
+    choose_leases,
+    compose_call_request,
+    is_leased_answerable,
+    lease_parity,
+    read_leased_reply,
+)
+from esiur.data.tensor import tensor_byte_length, tensor_value
+from esiur.data.tensor_head import TensorHead, describe_head_mismatch
+from esiur.data.tru import Tru
 from esiur.resource import Resource, ResourceCursor, TypeDef, Warehouse
 from esiur.security.authentication import (
     AuthenticationContext,
@@ -75,10 +92,22 @@ from esiur.security.encryption import (
 from esiur.security.encryption import available as encryption_available
 from esiur.security.modes import AuthenticationMode, EncryptionMode
 
+from .call_leases import (
+    LeaseSlot,
+    declared_at,
+    lease_positions,
+    place_of_head,
+    replace_lease_refs,
+)
 from .configuration import ParserConfiguration
 from .endpoint import normalize_endpoint, websocket_url
 from .ep_resource import EpResource
 from .hosting import HostedSession
+from .leases import (
+    _MAXIMUM_LOADED_BYTES,
+    ConnectionLeases,
+    TensorLease,
+)
 from .packets import (
     EpAuthPacket,
     EpAuthPacketCommand,
@@ -128,6 +157,25 @@ class _Pending:
     #: connection instead of through the future: after every notification that precedes the
     #: reply on the wire and before every later one.
     ordered: Callable[[Any, AsyncException | None], None] | None = None
+    #: A call this side sent, with its argument leases (docs/tensor-arguments.md, "Caller").
+    call: _CallState | None = None
+
+
+@dataclass(slots=True, eq=False)
+class _CallState:
+    """A call this side sent and has no ending reply to (docs/tensor-arguments.md, "Caller")."""
+
+    action: int
+    #: What the argument leases of the call belong to.
+    token: object
+    #: The handle API: a ``Leased`` result gives handles in place of the leased tensors.
+    leased: bool = False
+    #: The declared return type the heads of a ``Leased`` result are checked against.
+    return_type: Tru | None = None
+    #: The name of the function, for the message of that check.
+    function_name: str | None = None
+    #: Handles of this session the call returns to their owner; not released until it ends.
+    pinned: list[TensorLease] = field(default_factory=list)
 
 
 class EpConnection:
@@ -153,6 +201,16 @@ class EpConnection:
         tensor_chunk_size: int = 1024 * 1024,
         tensor_fetch_window: int = 4,
         inline_tensor_limit: int = 0,
+        maximum_argument_load: int = 256 * 1024 * 1024,
+        maximum_result_load: int = 256 * 1024 * 1024,
+        maximum_leased_bytes: int = 256 * 1024 * 1024,
+        maximum_leases: int = 1024,
+        lease_idle_timeout: float = 60.0,
+        maximum_pending_lease_reads: int = 64,
+        lease_copies: bool = False,
+        lease_read_window: int = 4,
+        lease_stall_timeout: float = 30.0,
+        send_bound: int = 16 * 1024 * 1024,
     ) -> None:
         #: Record and enum definitions used to encode and decode values.
         self.registry = registry
@@ -164,9 +222,46 @@ class EpConnection:
         self.tensor_chunk_size = tensor_chunk_size
         #: Chunk requests a loading tensor keeps outstanding.
         self.tensor_fetch_window = tensor_fetch_window
-        #: Node side: a tensor above this many bytes is sent as a head whatever the peer
-        #: allows; 0 for no such limit (see :class:`~esiur.net.EpServer`).
+        #: A tensor of more bytes than this is sent to the peer as a head, without its
+        #: elements, whatever the peer allows: a property value (docs/tensor-large.md), an
+        #: argument or a return value, which is leased (docs/tensor-arguments.md, "Sender: head
+        #: or inline"). 0, the default, leaves the decision to the limits the peer advertises. A
+        #: server gives its own value to the connections it accepts (see
+        #: :class:`~esiur.net.EpServer`); a client sets its own.
         self.inline_tensor_limit = inline_tensor_limit
+
+        # ---- tensors above the limits as arguments and return values ----
+        # (docs/tensor-arguments.md, "Limits and memory bounds"; each is local to this side, and
+        # 0 is no bound unless said otherwise)
+
+        #: Node: bytes of leased arguments loaded for the calls in progress on this connection.
+        self.maximum_argument_load = maximum_argument_load
+        #: Caller: bytes of the leased tensors of one result loaded by default.
+        self.maximum_result_load = maximum_result_load
+        #: Owner: bytes of the result leases held for this connection.
+        self.maximum_leased_bytes = maximum_leased_bytes
+        #: Owner: result leases held for this connection.
+        self.maximum_leases = maximum_leases
+        #: Owner: seconds after which a result lease with no read and no call naming it ends,
+        #: with ``LeaseEnded`` ``TIMEOUT``. 0: never.
+        self.lease_idle_timeout = lease_idle_timeout
+        #: Owner: lease reads of this connection waiting behind the sender guard.
+        self.maximum_pending_lease_reads = maximum_pending_lease_reads
+        #: Owner: copy a tensor when it is leased. Without it (the default) a leased tensor is
+        #: served by reference and must not change while it is leased.
+        self.lease_copies = lease_copies
+        #: Holder: lease reads outstanding on this connection, shared by every load and handle
+        #: read; at least 1. Taken when the first read of a session is sent.
+        self.lease_read_window = lease_read_window
+        #: Holder: seconds a lease read, or a call waiting for argument admission, may go
+        #: without progress before it fails with ``TIMEOUT``. 0: no limit.
+        self.lease_stall_timeout = lease_stall_timeout
+        #: The bound on the bytes queued on the socket and not written yet. The sockets of this
+        #: library queue without one; the sender guard of lease reads takes this one, the
+        #: default of esiur-dotnet's sockets, and queues a read reply only while the unsent
+        #: bytes and the reply stay within half of it (docs/tensor-arguments.md, "The sender
+        #: guard"). 0: no guard.
+        self.send_bound = send_bound
         #: The resources this node hosts for the peer (``None`` for a pure client).
         self.warehouse = warehouse
         #: Limits applied to what this connection receives (and advertised to the peer).
@@ -180,6 +275,15 @@ class EpConnection:
         self.on_notification: NotificationHandler | None = None
         #: Called with this connection when it closes (from either side).
         self.on_close: list[Callable[[EpConnection], None]] = []
+        #: Events of the resources this node hosts that were sent on this connection.
+        self.sent_events = 0
+        #: Events skipped for this connection because they could not be composed or sent (a
+        #: tensor argument above the peer's limits, for one): the other subscribers still
+        #: receive them (docs/tensor-arguments.md, "Events and stream items").
+        self.refused_events = 0
+        #: Called as ``(instance_id, event_index, error)`` for each event skipped for this
+        #: connection.
+        self.on_event_refused: Callable[[int, int, Exception], Any] | None = None
 
         self._socket: ISocket | None = None
         self._buffer = bytearray()
@@ -199,6 +303,9 @@ class EpConnection:
         self._typedefs: dict[int, TypeDef] = {}
         self._notifications: asyncio.Task[None] | None = None
         self._hosted = HostedSession(self, warehouse) if warehouse is not None else None
+        #: The leases this side owns and holds on this connection, for the session that is open
+        #: (docs/tensor-arguments.md, "Implementation notes").
+        self.leases = ConnectionLeases(self)
 
         # Handshake state. A connection assigned a socket without a handshake is authenticated,
         # like a directly assigned connection in esiur-ts.
@@ -268,17 +375,32 @@ class EpConnection:
     @property
     def chunk_bytes(self) -> int:
         """The size of a chunk on this connection: the configured target, and never more than
-        what either side accepts in one value or in half a packet."""
-        size = max(self.tensor_chunk_size, 1)
-        for limit, divisor in (
-            (self.parser.maximum_allocation_size, 1),
-            (self.parser.maximum_packet_size, 2),
-            (self.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE), 1),
-            (self.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE), 2),
-        ):
-            if limit > 0 and limit // divisor < size:
-                size = limit // divisor
-        return max(size, 1)
+        what either side accepts in one value or in half a packet, nor, once the session is
+        encrypted, in half an encrypted record (docs/tensor-arguments.md, "Holder: loading a
+        lease")."""
+        return chunk_bytes(
+            self.tensor_chunk_size,
+            local_allocation=self.parser.maximum_allocation_size,
+            local_packet=self.parser.maximum_packet_size,
+            remote_allocation=self.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE),
+            remote_packet=self.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE),
+            encrypted=self._encryption_active,
+            local_encrypted_record=self.parser.maximum_encrypted_record_size,
+            remote_encrypted_record=self.remote_limit(
+                EpAuthPacketHeader.MAXIMUM_ENCRYPTED_RECORD_SIZE
+            ),
+        )
+
+    @property
+    def lease_parity(self) -> LeaseParity:
+        """The low bit of the lease ids this side allocates (docs/tensor-arguments.md, "Lease
+        ids"): 0 when it opened the connection, 1 when it accepted it."""
+        return lease_parity(self._direction != "responder")
+
+    @property
+    def peer_lease_parity(self) -> LeaseParity:
+        """The low bit of the lease ids the peer allocates."""
+        return 1 if self.lease_parity == 0 else 0
 
     # ---- lifecycle ------------------------------------------------------------------------
 
@@ -303,6 +425,16 @@ class EpConnection:
         maximum_tensor_size: int = 0,
         tensor_chunk_size: int = 1024 * 1024,
         tensor_fetch_window: int = 4,
+        inline_tensor_limit: int = 0,
+        maximum_argument_load: int = 256 * 1024 * 1024,
+        maximum_result_load: int = 256 * 1024 * 1024,
+        maximum_leased_bytes: int = 256 * 1024 * 1024,
+        maximum_leases: int = 1024,
+        lease_idle_timeout: float = 60.0,
+        maximum_pending_lease_reads: int = 64,
+        lease_copies: bool = False,
+        lease_read_window: int = 4,
+        lease_stall_timeout: float = 30.0,
     ) -> EpConnection:
         """Open a client connection to ``url`` (``ws://``, ``wss://``, ``ep://``, ``eps://`` or
         ``tcp://``), run the handshake, and return once the session is established.
@@ -313,7 +445,9 @@ class EpConnection:
         everything after the handshake (``pip install esiur[crypto]``).
 
         ``maximum_tensor_size``, ``tensor_chunk_size`` and ``tensor_fetch_window`` decide how
-        tensors the node sends without their elements are loaded (see the attributes)."""
+        tensors the node sends without their elements are loaded, and ``inline_tensor_limit``
+        and the lease settings how tensors above the limits travel as arguments and return
+        values (see the attributes)."""
         endpoint = normalize_endpoint(url)
         socket_url = websocket_url(endpoint)
         scheme = urlsplit(socket_url).scheme
@@ -343,6 +477,16 @@ class EpConnection:
             maximum_tensor_size=maximum_tensor_size,
             tensor_chunk_size=tensor_chunk_size,
             tensor_fetch_window=tensor_fetch_window,
+            inline_tensor_limit=inline_tensor_limit,
+            maximum_argument_load=maximum_argument_load,
+            maximum_result_load=maximum_result_load,
+            maximum_leased_bytes=maximum_leased_bytes,
+            maximum_leases=maximum_leases,
+            lease_idle_timeout=lease_idle_timeout,
+            maximum_pending_lease_reads=maximum_pending_lease_reads,
+            lease_copies=lease_copies,
+            lease_read_window=lease_read_window,
+            lease_stall_timeout=lease_stall_timeout,
         )
         connection._host_name = urlsplit(socket_url).hostname
         connection.start_initiator_handshake(domain or urlsplit(socket_url).hostname or "")
@@ -428,6 +572,10 @@ class EpConnection:
         if sender is not self._socket:
             return
         self._cancel_deadline()
+        # Both lease tables end with the session, before the pending requests fail, so a load
+        # in flight fails with TRANSFER_FAILED and every handle of the session is dead from now
+        # on.
+        self.leases.close()
         closed = AsyncException(
             ErrorType.MANAGEMENT, ExceptionCode.HOST_NOT_REACHABLE, "Connection closed."
         )
@@ -605,6 +753,320 @@ class EpConnection:
         notifications of this connection, after every notification that precedes the reply on
         the wire and before every later one.
         """
+        return self._request(
+            action,
+            lambda: self._compose_args(args),
+            on_progress=on_progress,
+            on_warning=on_warning,
+            on_propagated=on_propagated,
+            on_chunk=on_chunk,
+            resolve_resources=resolve_resources,
+            ordered=ordered,
+        )
+
+    def send_call(
+        self,
+        action: EpPacketRequest | int,
+        target: Sequence[Any],
+        arguments: Sequence[Any] | Mapping[int, Any] | TypedMap = (),
+        *,
+        resolve_resources: bool = True,
+        leased: bool = False,
+        return_type: Tru | None = None,
+        function_name: str | None = None,
+    ) -> asyncio.Future[Any]:
+        """Send a call request (``InvokeFunction``, ``StaticCall``, ``ProcedureCall``) and
+        return a future for its answer, as :meth:`send_request` does (docs/tensor-arguments.md,
+        "Caller"). Its value is ``[target..., Arguments, Leases]``: ``arguments`` is a sequence,
+        sent as the positional list, or a mapping of argument index (0 to 255) to value, sent as
+        the indexed ``TypedMap<UInt8, Dynamic>``.
+
+        A tensor argument, or a field of a record or an element of a
+        :class:`~esiur.data.TypedTuple` that is an argument, is sent inline or leased by the
+        sender's rule: leased when it is above the peer's allocation limit or
+        ``inline_tensor_limit``, or when the tensors inline would pass half of the peer's packet
+        limit. Its lease is served until the call ends. A :class:`TensorLease` received on this
+        session is returned to its owner, and one of another connection is loaded first.
+
+        A ``Leased`` result is checked against ``return_type`` (``function_name`` names it in the
+        message) and loaded, within ``maximum_result_load``; with ``leased`` the future resolves at
+        once with handles in place of the leased tensors, and releasing them is the caller's
+        job. Cancelling the future gives the call up: its argument leases end with
+        ``LeaseEnded``, and a ``Leased`` reply that arrives later is released."""
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Any] = loop.create_future()
+        if not self.is_connected:
+            future.set_exception(
+                AsyncException(
+                    ErrorType.MANAGEMENT,
+                    ExceptionCode.HOST_NOT_REACHABLE,
+                    "Connection is not available.",
+                )
+            )
+            return future
+        try:
+            keys, values = _call_arguments(arguments)
+        except (TypeError, ValueError) as error:
+            future.set_exception(AsyncException.from_error(error))
+            return future
+
+        callback_id = self._next_callback_id()
+        state = _CallState(int(action), object(), leased, return_type, function_name)
+        pending = _Pending(future, resolve=resolve_resources, call=state)
+        self._requests[callback_id] = pending
+        # The future cancelled while the request is pending is the caller giving up.
+        future.add_done_callback(lambda done: self._give_up_if_cancelled(callback_id, pending))
+
+        # The handles of this session among the arguments are pinned now, not when the call is
+        # composed: a release while other handles load waits for the call's end, as it would
+        # without them (docs/tensor-arguments.md, "Caller", step 5).
+        positions = [lease_positions(value, self.registry) for value in values]
+        state.pinned = [
+            slot.value
+            for position in positions
+            for slot in position.slots
+            if isinstance(slot.value, TensorLease) and self.leases.is_session_handle(slot.value)
+        ]
+        self.leases.pin_handles(state.pinned)
+
+        # Handles of another connection are loaded first and then sent as any tensor (rule 4).
+        foreign: list[LeaseSlot] = []
+        for position in positions:
+            for slot in position.slots:
+                handle = slot.value
+                if not isinstance(handle, TensorLease) or self.leases.is_session_handle(handle):
+                    continue
+                if handle.is_dead:
+                    self._fail_call(callback_id, pending, _closed_handle(handle))
+                    return future
+                foreign.append(slot)
+        if not foreign:
+            self._compose_call(callback_id, pending, target, keys, values)
+        else:
+            self._spawn(
+                self._load_foreign_then_compose(
+                    callback_id, pending, target, keys, positions, foreign
+                )
+            )
+        return future
+
+    def invoke_with(
+        self,
+        instance_id: int,
+        index: int,
+        arguments: Sequence[Any] | Mapping[int, Any] | TypedMap = (),
+        *,
+        leased: bool = False,
+        return_type: Tru | None = None,
+        function_name: str | None = None,
+    ) -> asyncio.Future[Any]:
+        """Call function ``index`` of the peer's resource ``instance_id`` with the arguments in
+        either form (a sequence, or a mapping of argument index to value) and the options of
+        :meth:`send_call`."""
+        return self.send_call(
+            EpPacketRequest.INVOKE_FUNCTION,
+            (UInt32(instance_id), UInt16(index)),
+            arguments,
+            leased=leased,
+            return_type=return_type,
+            function_name=function_name,
+        )
+
+    def invoke_leased(self, instance_id: int, index: int, *args: Any) -> asyncio.Future[Any]:
+        """As :meth:`invoke`, with the handle API (docs/tensor-arguments.md, "Caller", step 5):
+        a leased result resolves at once with a :class:`TensorLease` in place of each leased
+        tensor, and nothing is read. The caller releases the handles (``release()``, or ``with``
+        the handle); the node's idle timeout ends one that is not."""
+        return self.invoke_with(instance_id, index, args, leased=True)
+
+    def static_call_leased(self, type_id: int, index: int, *args: Any) -> asyncio.Future[Any]:
+        """As :meth:`static_call`, with the handle API of :meth:`invoke_leased`."""
+        return self.send_call(
+            EpPacketRequest.STATIC_CALL, (UInt64(type_id), UInt16(index)), args, leased=True
+        )
+
+    async def _load_foreign_then_compose(
+        self,
+        callback_id: int,
+        pending: _Pending,
+        target: Sequence[Any],
+        keys: list[int] | None,
+        positions: list[Any],
+        foreign: list[LeaseSlot],
+    ) -> None:
+        """Load the handles of other connections among a call's arguments, then compose it; a
+        load that fails fails the call with ``TRANSFER_FAILED``, and nothing is sent."""
+        for slot in foreign:
+            handle: TensorLease = slot.value
+            try:
+                slot.replacement = await handle.load()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                if self._requests.get(callback_id) is pending:
+                    self._fail_call(
+                        callback_id,
+                        pending,
+                        _lease_transfer_failed(
+                            f"Lease {handle.lease_id} could not be loaded: {_message_of(error)}"
+                        ),
+                    )
+                return
+            if self._requests.get(callback_id) is not pending:
+                return  # given up, or closed, while loading
+        self._compose_call(
+            callback_id, pending, target, keys, [position.rebuild() for position in positions]
+        )
+
+    def _compose_call(
+        self,
+        callback_id: int,
+        pending: _Pending,
+        target: Sequence[Any],
+        keys: list[int] | None,
+        values: list[Any],
+    ) -> None:
+        """Decide the call's leases, register them, compose the call and send it. The call's
+        argument leases end, and its pins with them, on every path that fails it."""
+        state = pending.call
+        assert state is not None
+        try:
+            prepared, _, returned = self._prepare_leases(values, call=state.token)
+            # What is returned to its owner stays pinned until the call ends; the rest was
+            # pinned only while the call waited for its loads.
+            early, state.pinned = state.pinned, returned
+            self.leases.pin_handles(state.pinned)
+            self.leases.unpin_handles(early)
+            arguments: list[Any] | dict[int, Any] = (
+                dict(zip(keys, prepared, strict=True)) if keys is not None else prepared
+            )
+            composed = compose_call_request(
+                target,
+                arguments,
+                types=self.registry,
+                resources=self._compose_resource,
+                sender_parity=self.lease_parity,
+                maximum_allocation_size=self.remote_limit(
+                    EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE
+                ),
+                maximum_packet_size=self.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE),
+            )
+            self.send(EpPacket.compose_request(state.action, callback_id, composed.value))
+        except Exception as error:
+            self._fail_call(callback_id, pending, _composition_failure(error))
+
+    def _prepare_leases(
+        self, values: Sequence[Any], *, call: object | None
+    ) -> tuple[list[Any], list[int], list[TensorLease]]:
+        """Decide, for the values of a message in positions 5 to 8, which tensors are leased
+        (docs/tensor-arguments.md, "Sender: head or inline"): a handle of this session is
+        returned to its owner, and a tensor is leased by the rule of
+        :func:`~esiur.data.leases.choose_leases`. The leases are registered here, before the
+        message is queued: argument leases of ``call``, or result leases without it.
+
+        Returns the values with a :class:`~esiur.data.LeaseRef` where a head goes, the ids
+        registered and the handles returned. Raises ``TRANSFER_FAILED`` for a handle that cannot
+        be composed and :class:`~esiur.data.RemoteParserLimitError` when the leases would pass
+        this side's bounds."""
+        positions = [lease_positions(value, self.registry) for value in values]
+        # An array is not converted to choose: a tensor that goes inline is composed from what
+        # the code gave, and one that is leased is converted once, below.
+        tensors: list[tuple[LeaseSlot, Any, int]] = []
+        returned: list[TensorLease] = []
+        for position in positions:
+            for slot in position.slots:
+                value = slot.value
+                if not isinstance(value, TensorLease):
+                    tensors.append((slot, value, tensor_byte_length(value)))
+                    continue
+                if value.is_dead:
+                    raise _closed_handle(value)
+                if (
+                    self.leases.is_session_handle(value)
+                    and not value.is_released
+                    and not value.is_ended
+                ):
+                    # A return to owner: the owner's own id, and no element moves.
+                    slot.replacement = LeaseRef(value.lease_id, value.head)
+                    returned.append(value)
+                    continue
+                # A handle released or ended here, or one of another connection: its loaded copy.
+                loaded = value._record.loaded
+                if loaded is None:
+                    state = "released" if value.is_released else "ended"
+                    raise _lease_transfer_failed(
+                        f"Lease {value.lease_id} is {state} and was not loaded; it cannot be sent."
+                    )
+                tensors.append((slot, loaded, len(loaded.data)))
+
+        leased = choose_leases(
+            [length for _, _, length in tensors],
+            maximum_allocation_size=self.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE),
+            maximum_packet_size=self.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE),
+            inline_tensor_limit=self.inline_tensor_limit,
+        )
+        sources: list[Any] = []
+        converted: list[Tensor] = []
+        targets: list[LeaseSlot] = []
+        for (slot, source, _), lease in zip(tensors, leased, strict=True):
+            if lease:
+                tensor = as_tensor(source)
+                assert tensor is not None
+                sources.append(source)
+                converted.append(tensor)
+                targets.append(slot)
+            else:
+                slot.replacement = source
+        ids = (
+            self.leases.register_owned_leases(sources, call=call, tensors=converted)
+            if sources
+            else []
+        )
+        for slot, lease_id in zip(targets, ids, strict=True):
+            slot.replacement = self.leases.owned_lease_ref(lease_id)
+        return [position.rebuild() for position in positions], ids, returned
+
+    def _fail_call(self, callback_id: int, pending: _Pending, error: AsyncException) -> None:
+        """Fail a call that is still pending: it is forgotten, and its argument leases end."""
+        if self._requests.get(callback_id) is pending:
+            del self._requests[callback_id]
+        if pending.call is not None:
+            self._end_call_state(pending.call)
+        self._settle_error(pending, error)
+
+    def _give_up_if_cancelled(self, callback_id: int, pending: _Pending) -> None:
+        """The caller gives a call up (docs/tensor-arguments.md, "Caller", step 3): cancelling
+        its future while it is pending forgets it, so a late reply is one to an unknown id, and
+        ends its argument leases with ``LeaseEnded``, so a node still loading them stops and
+        never runs the function."""
+        if not pending.future.cancelled() or self._requests.get(callback_id) is not pending:
+            return
+        del self._requests[callback_id]
+        state = pending.call
+        if state is None:
+            return
+        self.leases.end_call_leases(state.token, give_up=True)
+        self.leases.unpin_handles(state.pinned)
+        state.pinned = []
+
+    def _end_call_state(self, state: _CallState) -> None:
+        """The call ended with a reply or a failure: its argument leases end, with no packet."""
+        self.leases.end_call_leases(state.token)
+        self.leases.unpin_handles(state.pinned)
+        state.pinned = []
+
+    def _request(
+        self,
+        action: EpPacketRequest | int,
+        compose_value: Callable[[], bytes | None],
+        *,
+        on_progress: Callable[[int, int], Any] | None = None,
+        on_warning: Callable[[int, str], Any] | None = None,
+        on_propagated: Callable[[Any], Any] | None = None,
+        on_chunk: Callable[[Any], Any] | None = None,
+        resolve_resources: bool = True,
+        ordered: Callable[[Any, AsyncException | None], None] | None = None,
+    ) -> asyncio.Future[Any]:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
 
@@ -630,10 +1092,10 @@ class EpConnection:
             future, on_progress, on_warning, on_propagated, on_chunk, resolve_resources, ordered
         )
         try:
-            self.send(EpPacket.compose_request(action, callback_id, self._compose_args(args)))
+            self.send(EpPacket.compose_request(action, callback_id, compose_value()))
         except Exception as error:
             self._requests.pop(callback_id, None)
-            return refuse(AsyncException.from_error(error))
+            return refuse(_composition_failure(error))
 
         def forget_if_cancelled(done: asyncio.Future[Any]) -> None:
             if done.cancelled():
@@ -647,6 +1109,89 @@ class EpConnection:
             self._callback_counter = self._callback_counter % _MAXIMUM_CALLBACK_ID + 1
             if self._callback_counter not in self._requests:
                 return self._callback_counter
+
+    # ---- what the lease tables use --------------------------------------------------------
+
+    def _send_composed_request(
+        self, action: EpPacketRequest | int, value: bytes | None
+    ) -> tuple[int, asyncio.Future[Any]]:
+        """Send a request whose value is composed already and keep it pending under its
+        callback id; its reply is delivered as it is parsed, with no resource attached. Raises
+        when the connection cannot send."""
+        if not self.is_connected:
+            raise AsyncException(
+                ErrorType.MANAGEMENT, ExceptionCode.HOST_NOT_REACHABLE, "Connection is not available."
+            )
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        callback_id = self._next_callback_id()
+        self._requests[callback_id] = _Pending(future, resolve=False)
+        try:
+            self.send(EpPacket.compose_request(action, callback_id, value))
+        except BaseException:
+            self._requests.pop(callback_id, None)
+            raise
+        return callback_id, future
+
+    def _forget_request(self, callback_id: int) -> None:
+        """Forget a pending request: a late reply to it is ignored, as one to an unknown id
+        is."""
+        pending = self._requests.pop(callback_id, None)
+        if pending is not None and not pending.future.done():
+            pending.future.cancel()
+
+    def _unsent_bytes(self) -> int:
+        """Bytes handed to the socket and not written yet; 0 when the socket cannot tell."""
+        counter = getattr(self._socket, "unsent_bytes", None)
+        if not callable(counter):
+            return 0
+        try:
+            unsent = counter()
+        except Exception:
+            return 0
+        return unsent if isinstance(unsent, int) and unsent > 0 else 0
+
+    #: How long the sender guard waits for a socket that reports no drain before it looks at
+    #: the unsent bytes again, in seconds.
+    GUARD_POLL_INTERVAL = 0.05
+
+    async def _wait_for_drain(self) -> None:
+        """Wait until the socket has written some of what it holds, or a poll interval has
+        passed. Only the sender guard's task waits here, never the packet reader."""
+        poll = self.GUARD_POLL_INTERVAL
+        before = self._unsent_bytes()
+        drain = getattr(self._socket, "drain", None)
+        if callable(drain):
+            try:
+                await asyncio.wait_for(drain(), poll)
+            except asyncio.TimeoutError:
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("EP socket drain failed", exc_info=True)
+            if self._unsent_bytes() < before:
+                return
+        # Drained below the socket's own mark but not below the guard's: look again later.
+        await asyncio.sleep(poll)
+
+    def _own_read_bound(self) -> int:
+        """The bytes of one lease read this side sends at most: the smaller of its allocation
+        limit, half its packet limit and, encrypted, half its record limit. 0 is no bound."""
+        bound = 0
+        limits = [
+            (self.parser.maximum_allocation_size, 1),
+            (self.parser.maximum_packet_size, 2),
+        ]
+        if self._encryption_active:
+            limits.append((self.parser.maximum_encrypted_record_size, 2))
+        for limit, divisor in limits:
+            if limit > 0 and (bound == 0 or limit // divisor < bound):
+                bound = limit // divisor
+        return bound
+
+    def _remote_allocation(self) -> int:
+        """The peer's ``MaximumAllocationSize``; 0 is no limit."""
+        return self.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE)
 
     def send_reply(self, action: EpPacketReply | int, callback_id: int, *args: Any) -> None:
         """Answer a peer's request."""
@@ -671,13 +1216,22 @@ class EpConnection:
         self.send_reply(EpPacketReply.PROGRESS, callback_id, value, maximum)
 
     def _compose_args(self, args: tuple[Any, ...]) -> bytes | None:
+        """The value of a packet: nothing, the one argument, or a list of them. A tensor the
+        peer would refuse to allocate, or a value above its packet limit, is refused here with
+        the Management error ``PARSER_LIMIT_EXCEEDED`` and nothing is sent."""
         if not args:
             return None
-        tdu = compose(
-            args[0] if len(args) == 1 else list(args),
-            types=self.registry,
-            resources=self._compose_resource,
-        )
+        try:
+            tdu = compose(
+                args[0] if len(args) == 1 else list(args),
+                types=self.registry,
+                resources=self._compose_resource,
+                maximum_allocation_size=self.remote_limit(
+                    EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE
+                ),
+            )
+        except RemoteParserLimitError as error:
+            raise _composition_failure(error) from error
         limit = self.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE)
         if limit:
             size = ParsedTdu.measure(tdu, 0, len(tdu), 0).payload_length
@@ -720,7 +1274,12 @@ class EpConnection:
         elif packet.method == EpPacketMethod.REQUEST:
             self._process_request(packet.action, packet.callback_id, packet.tdu)
         elif packet.method == EpPacketMethod.NOTIFICATION:
-            if packet.action in (
+            if packet.action == EpPacketNotification.LEASE_ENDED:
+                # Handled at the connection level, outside the queue that orders the
+                # notifications of resources (docs/tensor-arguments.md, "Notification:
+                # LeaseEnded").
+                self.leases.receive_lease_ended(packet.tdu)
+            elif packet.action in (
                 EpPacketNotification.PROPERTY_MODIFIED,
                 EpPacketNotification.PROPERTY_REGION_MODIFIED,
                 EpPacketNotification.EVENT_OCCURRED,
@@ -733,6 +1292,11 @@ class EpConnection:
     def _process_request(self, action: int, callback_id: int, tdu: ParsedTdu | None) -> None:
         if action == EpPacketRequest.KEEP_ALIVE:
             self._answer_keep_alive(callback_id, tdu)
+            return
+        if action == EpPacketRequest.GET_LEASE_REGION:
+            # A lease read is the connection's too, so a pure client serves the leases of its
+            # calls; no manager sees it (docs/tensor-arguments.md, "Request: GetLeaseRegion").
+            self.leases.serve_read(callback_id, tdu)
             return
         if self._hosted is not None:
             handler = self._hosted.handler_for(action)
@@ -870,17 +1434,29 @@ class EpConnection:
     def _dispatch_reply(self, action: int, callback_id: int, tdu: ParsedTdu | None) -> None:
         pending = self._requests.get(callback_id)
         if pending is None:
+            if action == EpPacketReply.LEASED:
+                # A call this side gave up: its leases are released, not left to the idle
+                # timeout (docs/tensor-arguments.md, "Caller", step 3).
+                self._release_leased_reply(tdu)
             return  # abandoned, or already answered
         try:
             if action == EpPacketReply.COMPLETED:
                 del self._requests[callback_id]
+                # A call ends at its ending reply, and its argument leases with it; Completed
+                # returns none of them.
+                if pending.call is not None:
+                    self._end_call_state(pending.call)
                 value = self.decode(tdu)
                 if pending.resolve and _has_remote_reference(value):
                     self._spawn(self._settle_resolved(pending, value))
                 else:
                     self._settle(pending, value)
+            elif action == EpPacketReply.LEASED:
+                self._reply_leased(callback_id, pending, tdu)
             elif action in (EpPacketReply.PERMISSION_ERROR, EpPacketReply.EXECUTION_ERROR):
                 del self._requests[callback_id]
+                if pending.call is not None:
+                    self._end_call_state(pending.call)
                 kind = (
                     ErrorType.MANAGEMENT
                     if action == EpPacketReply.PERMISSION_ERROR
@@ -903,6 +1479,8 @@ class EpConnection:
                 # A reply code of a later version. What it means is not known, so neither is
                 # whether the request has ended: it ends here and never stays pending.
                 del self._requests[callback_id]
+                if pending.call is not None:
+                    self._end_call_state(pending.call)
                 self._settle_error(
                     pending,
                     AsyncException(
@@ -913,7 +1491,164 @@ class EpConnection:
                 )
         except (ParserError, NotImplementedError) as error:
             self._requests.pop(callback_id, None)
-            self._settle_error(pending, _decode_failure(error))
+            if pending.call is not None:
+                self._end_call_state(pending.call)
+            self._settle_error(pending, _reply_decode_failure(error))
+
+    # ---- Leased replies ---------------------------------------------------------------------
+
+    def _read_leased(self, tdu: ParsedTdu | None) -> LeasedReplyRead:
+        if tdu is None:
+            raise CallValueError(LeaseErrors.call_items(0, 2))
+        return read_leased_reply(
+            tdu.tdu_bytes,
+            0,
+            sender_parity=self.peer_lease_parity,
+            types=self.registry,
+            **self.parser.parse_limits(),
+        )
+
+    def _release_leased_reply(self, tdu: ParsedTdu | None) -> None:
+        """Release the leases a ``Leased`` reply names, when nothing waits for its value."""
+        try:
+            read = self._read_leased(tdu)
+        except Exception:
+            return  # nothing this side can name; the node's idle timeout ends them
+        self.leases.release_ids([ref.lease_id for ref in read.leases])
+
+    def _reply_leased(self, callback_id: int, pending: _Pending, tdu: ParsedTdu | None) -> None:
+        """A ``Leased`` reply (docs/tensor-arguments.md, "Reply: Leased", "Caller", steps 3 to
+        5): it ends a call. One that answers any other request fails it with ``PARSE_ERROR``,
+        and its leases are released."""
+        del self._requests[callback_id]
+        state = pending.call
+        if state is None or not is_leased_answerable(state.action):
+            self._settle_error(
+                pending,
+                AsyncException(
+                    ErrorType.MANAGEMENT,
+                    ExceptionCode.PARSE_ERROR,
+                    "A Leased reply answers a call of a function that does not stream.",
+                ),
+            )
+            self._release_leased_reply(tdu)
+            return
+
+        try:
+            read = self._read_leased(tdu)
+        except Exception as error:
+            self._end_call_state(state)
+            self._settle_error(pending, _reply_decode_failure(error))
+            return
+
+        # Returns to owner first, while the call's argument leases are live: a reply may return
+        # an argument lease of the call it answers (docs/tensor-arguments.md, "Lease ids").
+        values: dict[LeaseRef, Any] = {}
+        held: list[tuple[LeaseRef, TensorLease]] = []
+        failure: AsyncException | None = None
+        for ref in read.leases:
+            try:
+                if ref.returned:
+                    source = self.leases.returned_value(ref.lease_id)
+                    if source is None:
+                        raise _lease_transfer_failed(LeaseErrors.lease_not_found(ref.lease_id))
+                    values[ref] = source
+                else:
+                    handle = self.leases.create_handle(ref, "result")
+                    held.append((ref, handle))
+                    values[ref] = handle
+            except Exception as error:
+                failure = AsyncException.from_error(error)
+                break
+        self._end_call_state(state)
+
+        handles = [handle for _, handle in held]
+        if failure is not None or pending.future.done():
+            # The ids of the peer that no handle was made for are released with the handles.
+            named = {handle.lease_id for handle in handles}
+            self.leases.release_handles(handles)
+            self.leases.release_ids(
+                [
+                    ref.lease_id
+                    for ref in read.leases
+                    if not ref.returned and ref.lease_id not in named
+                ]
+            )
+            if failure is not None:
+                self._settle_error(pending, failure)
+            return
+
+        if state.leased:
+            self._settle_value(pending, replace_lease_refs(read.value, values.__getitem__))
+            return
+
+        # Before any read: the declared return type, and what a tensor here holds.
+        for ref, _ in held:
+            refused = self._refuse_result_head(state, ref.position.member, ref.head)
+            if refused is not None:
+                self.leases.release_handles(handles)
+                self._settle_error(pending, refused)
+                return
+
+        # A caller that gives up while the result loads releases what is left of it.
+        def given_up(done: asyncio.Future[Any]) -> None:
+            if done.cancelled():
+                self.leases.release_handles(handles)
+
+        pending.future.add_done_callback(given_up)
+        asyncio.get_running_loop().create_task(
+            self._load_leased_result(pending, read, values, held)
+        )
+
+    async def _load_leased_result(
+        self,
+        pending: _Pending,
+        read: LeasedReplyRead,
+        values: dict[LeaseRef, Any],
+        held: list[tuple[LeaseRef, TensorLease]],
+    ) -> None:
+        """Load the leased tensors of a result within ``maximum_result_load``, releasing each
+        lease as its load completes, and resolve the call with the loaded value
+        (docs/tensor-arguments.md, "Caller", step 4)."""
+        try:
+            tensors = await self.leases.load_result([handle for _, handle in held])
+        except asyncio.CancelledError:
+            self._settle_error(pending, _lease_transfer_failed("Connection closed."))
+            raise
+        except Exception as error:
+            self._settle_error(pending, AsyncException.from_error(error))
+            return
+        for (ref, _), tensor in zip(held, tensors, strict=True):
+            values[ref] = tensor_value(tensor)
+        self._settle_value(pending, replace_lease_refs(read.value, values.__getitem__))
+
+    def _settle_value(self, pending: _Pending, value: Any) -> None:
+        if pending.resolve and _has_remote_reference(value):
+            self._spawn(self._settle_resolved(pending, value))
+        else:
+            self._settle(pending, value)
+
+    def _refuse_result_head(
+        self, state: _CallState, member: int | None, head: TensorHead
+    ) -> AsyncException | None:
+        """Why a head of a result cannot be loaded here (docs/tensor-arguments.md, "Caller", step
+        4): the declared return type refuses it, or it is more than a tensor holds here; ``None``
+        when it can be."""
+        name = state.function_name or "the function"
+        place = place_of_head(f"Return value of `{name}`", state.return_type, member, self.registry)
+        declared = declared_at(state.return_type, member, self.registry)
+        mismatch = describe_head_mismatch(declared, head)
+        if mismatch is not None:
+            return AsyncException(
+                ErrorType.EXCEPTION, ExceptionCode.RUNTIME_EXCEPTION, f"{place} {mismatch}."
+            )
+        if head.byte_length > _MAXIMUM_LOADED_BYTES:
+            return AsyncException(
+                ErrorType.MANAGEMENT,
+                ExceptionCode.PARSER_LIMIT_EXCEEDED,
+                f"{place}: {head} has more elements than a tensor holds here.",
+            )
+        return None
 
     async def _settle_resolved(self, pending: _Pending, value: Any) -> None:
         try:
@@ -1196,15 +1931,13 @@ class EpConnection:
 
     def invoke(self, instance_id: int, index: int, *args: Any) -> asyncio.Future[Any]:
         """Call function ``index`` of the peer's resource ``instance_id``."""
-        return self.send_request(
-            EpPacketRequest.INVOKE_FUNCTION, instance_id, UInt16(index), list(args)
+        return self.send_call(
+            EpPacketRequest.INVOKE_FUNCTION, (UInt32(instance_id), UInt16(index)), args
         )
 
     def static_call(self, type_id: int, index: int, *args: Any) -> asyncio.Future[Any]:
         """Call static function ``index`` of the peer's type ``type_id``; no resource is involved."""
-        return self.send_request(
-            EpPacketRequest.STATIC_CALL, UInt64(type_id), UInt16(index), list(args)
-        )
+        return self.send_call(EpPacketRequest.STATIC_CALL, (UInt64(type_id), UInt16(index)), args)
 
     def set_property(self, instance_id: int, index: int, value: Any) -> asyncio.Future[Any]:
         """Write property ``index`` of the peer's resource ``instance_id``."""
@@ -2046,6 +2779,14 @@ def _notify(callback: Callable[..., Any] | None, *args: Any) -> None:
         logger.exception("EP reply callback failed")
 
 
+def _composition_failure(error: BaseException) -> AsyncException:
+    """The error a request fails with when its value cannot be composed: the Management error
+    ``PARSER_LIMIT_EXCEEDED`` for a value the peer's limits refuse, nothing sent."""
+    if isinstance(error, RemoteParserLimitError):
+        return AsyncException(ErrorType.MANAGEMENT, ExceptionCode.PARSER_LIMIT_EXCEEDED, str(error))
+    return AsyncException.from_error(error)
+
+
 def _decode_failure(error: Exception) -> AsyncException:
     if isinstance(error, ParserLimitError):
         code = ExceptionCode.PARSER_LIMIT_EXCEEDED
@@ -2054,3 +2795,55 @@ def _decode_failure(error: Exception) -> AsyncException:
     else:
         code = ExceptionCode.PARSE_ERROR
     return AsyncException(ErrorType.MANAGEMENT, code, str(error))
+
+
+def _reply_decode_failure(error: Exception) -> AsyncException:
+    """How a reply that cannot be read fails its request (docs/tensor-arguments.md, "Where a head
+    is valid"): a parser-limit error is ``PARSER_LIMIT_EXCEEDED``, anything else
+    ``PARSE_ERROR``."""
+    if isinstance(error, AsyncException):
+        return error
+    code = (
+        ExceptionCode.PARSER_LIMIT_EXCEEDED
+        if isinstance(error, ParserLimitError)
+        else ExceptionCode.PARSE_ERROR
+    )
+    return AsyncException(ErrorType.MANAGEMENT, code, str(error))
+
+
+def _lease_transfer_failed(message: str) -> AsyncException:
+    return AsyncException(ErrorType.MANAGEMENT, ExceptionCode.TRANSFER_FAILED, message)
+
+
+def _closed_handle(handle: TensorLease) -> AsyncException:
+    """A handle whose session has closed cannot be composed (docs/tensor-arguments.md, "Sender:
+    head or inline", rule 4)."""
+    return _lease_transfer_failed(f"Lease {handle.lease_id} belongs to a session that has closed.")
+
+
+def _message_of(error: BaseException) -> str:
+    return error.message if isinstance(error, AsyncException) else str(error)
+
+
+def _call_arguments(arguments: Any) -> tuple[list[int] | None, list[Any]]:
+    """The arguments of a call as the composer takes them (docs/tensor-arguments.md, "Call
+    requests"): a sequence, positional, or a mapping (a ``TypedMap`` too) of argument index to
+    value. Returns the indexes of the indexed form (``None`` for the positional one) and the
+    values."""
+    if isinstance(arguments, TypedMap):
+        entries: list[tuple[Any, Any]] = list(arguments.entries)
+    elif isinstance(arguments, Mapping):
+        entries = list(arguments.items())
+    elif isinstance(arguments, str | bytes) or not isinstance(arguments, Sequence):
+        raise TypeError(
+            "The arguments of a call are a sequence, or a mapping of argument index to value."
+        )
+    else:
+        return None, list(arguments)
+    keys: list[int] = []
+    for key, _ in entries:
+        number = getattr(key, "value", key)
+        if isinstance(number, bool) or not isinstance(number, int) or not 0 <= number <= 0xFF:
+            raise ValueError(f"An argument index is 0 to 255; {key!r} is not one.")
+        keys.append(int(number))
+    return keys, [value for _, value in entries]

@@ -76,6 +76,24 @@ class TcpSocket:
             return
         self._writer.write(data)
 
+    def unsent_bytes(self) -> int:
+        """Bytes queued on the transport and not written to the network yet."""
+        if self._writer is None:
+            return 0
+        try:
+            return int(self._writer.transport.get_write_buffer_size())
+        except Exception:  # a transport that cannot tell has nothing to report
+            return 0
+
+    async def drain(self) -> None:
+        """Wait until the transport's buffer is below its low mark, or the socket closed."""
+        if self._writer is None or self.state != SocketState.ESTABLISHED:
+            return
+        try:
+            await self._writer.drain()
+        except (ConnectionError, OSError, RuntimeError):
+            pass  # closing: the close path reports it
+
     def close(self) -> None:
         if self.state == SocketState.CLOSED:
             return

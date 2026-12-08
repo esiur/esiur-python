@@ -38,6 +38,9 @@ class _Types:
     i128 = TruPrimitive(TruIdentifier.INT128)
     #: Valid only as the element type of a tensor: ``t.tensor(t.f16)``.
     f16 = TruPrimitive(TruIdentifier.FLOAT16)
+    #: bfloat16, the upper half of a binary32. Valid only as the element type of a tensor:
+    #: ``t.tensor(t.bf16)``.
+    bf16 = TruPrimitive(TruIdentifier.BFLOAT16)
     f32 = TruPrimitive(TruIdentifier.FLOAT32)
     f64 = TruPrimitive(TruIdentifier.FLOAT64)
     decimal = TruPrimitive(TruIdentifier.DECIMAL)

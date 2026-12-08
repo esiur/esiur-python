@@ -19,6 +19,7 @@ import shutil
 import socket
 import subprocess
 import threading
+from array import array
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -33,9 +34,10 @@ from esiur.net import (
     EpServer,
     ParserConfiguration,
     PropertyModification,
+    TensorLease,
     TensorState,
 )
-from esiur.resource import MemoryStore, Property, Resource, Warehouse
+from esiur.resource import MemoryStore, Property, Resource, Warehouse, function
 from esiur.security import AllowAll
 
 ROWS = 64
@@ -90,6 +92,32 @@ def rows(values: list[Any], first: int, count: int = 1) -> list[Any]:
 def checksum(values: list[Any]) -> float:
     """``Checksum`` of LargeTensorProbe: the sum of row ``r`` times ``r + 1``."""
     return float(sum(value * (i // COLUMNS + 1) for i, value in enumerate(values)))
+
+
+async def run_dotnet_client(port: int, mode: str) -> tuple[str, str]:
+    """Runs the esiur-dotnet client in ``mode`` against the node on ``port``; gives its output
+    and a report for failed assertions, once it has exited with 0."""
+    process = await asyncio.create_subprocess_exec(
+        *program(),
+        env={
+            **os.environ,
+            "ESIUR_INTEROP_CLIENT_ENDPOINT": f"ws://127.0.0.1:{port}",
+            "ESIUR_INTEROP_CLIENT_MODE": mode,
+        },
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(process.communicate(), 90)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    stdout = out.decode(errors="replace")
+    report = f"exit code {process.returncode}\n{stdout}\n{err.decode(errors='replace')}"
+    assert process.returncode == 0, report
+    return stdout, report
 
 
 # ---- a Python client and the esiur-dotnet node -------------------------------------------------
@@ -404,26 +432,7 @@ async def test_the_dotnet_client_uses_the_large_tensor_of_a_python_node(
     python_node: tuple[EpServer, Large],
 ) -> None:
     server, large = python_node
-    process = await asyncio.create_subprocess_exec(
-        *program(),
-        env={
-            **os.environ,
-            "ESIUR_INTEROP_CLIENT_ENDPOINT": f"ws://127.0.0.1:{server.port}",
-            "ESIUR_INTEROP_CLIENT_MODE": "large",
-        },
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        out, err = await asyncio.wait_for(process.communicate(), 90)
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
-    stdout = out.decode(errors="replace")
-    report = f"exit code {process.returncode}\n{stdout}\n{err.decode(errors='replace')}"
-    assert process.returncode == 0, report
+    stdout, report = await run_dotnet_client(server.port, "large")
     lines = [line.strip() for line in stdout.splitlines()]
 
     def line(prefix: str) -> str:
@@ -459,3 +468,122 @@ async def test_the_dotnet_client_uses_the_large_tensor_of_a_python_node(
     assert large.instance is not None
     assert large.instance.age_of(0) == 2 and large.instance.age_of(1) == 0
     assert values_of(large.plain) == [0] * 6
+
+
+# ---- leased arguments and results with esiur-dotnet (docs/tensor-arguments.md) ----------------
+
+
+def counting(rows: int, columns: int) -> Tensor:
+    """A float tensor whose element ``i`` is ``i``, as ``Ramp`` of LeaseProbe makes them."""
+    return Tensor(t.f32, (rows, columns), array("f", range(rows * columns)).tobytes())
+
+
+def triangle(n: int) -> float:
+    return n * (n - 1) / 2
+
+
+def float_total(value: Any) -> float:
+    tensor = as_tensor(value)
+    assert tensor is not None, f"{value!r} is no tensor"
+    return float(sum(array("f", bytes(tensor.to_bytes()))))
+
+
+async def test_a_python_caller_leases_an_8_mib_argument_to_a_dotnet_node(dotnet_node: str) -> None:
+    # sys/lease is interop/LeaseProbe.cs at the default limits, which allocate below 8 MiB.
+    async with await EpConnection.connect(dotnet_node) as client:
+        probe = await client.get("sys/lease")
+        calls = await probe.Calls()
+        big = counting(2048, 1024)
+        assert await asyncio.wait_for(probe.Total(big), 30) == triangle(2048 * 1024)
+        assert client.leases.owned_count == 0  # ended with the reply
+        # Runs of one type, the second leased between two inline tensors.
+        small = counting(2, 2)
+        result = await asyncio.wait_for(probe.Three(small, big, small), 30)
+        assert result == 6 + 1000 * triangle(2048 * 1024) + 6_000_000
+        assert client.leases.owned_count == 0
+        assert await probe.Calls() == calls + 2
+
+
+async def test_a_python_caller_loads_a_16_mib_result_a_dotnet_node_leases(dotnet_node: str) -> None:
+    async with await EpConnection.connect(dotnet_node) as client:
+        probe = await client.get("sys/lease")
+        made = as_tensor(await asyncio.wait_for(probe.Ramp(4096, 1024), 30))
+        assert made is not None and made.shape == (4096, 1024)
+        assert float_total(made) == triangle(4096 * 1024)
+        assert client.leases.held_count == 0  # loaded, then released
+
+
+async def test_handles_between_a_python_caller_and_a_dotnet_node(dotnet_node: str) -> None:
+    parser = ParserConfiguration(maximum_allocation_size=8 * 1024)
+    async with await EpConnection.connect(
+        dotnet_node, inline_tensor_limit=1024, parser=parser
+    ) as client:
+        probe = await client.get("sys/lease")
+        # A TensorLease parameter of the node reads one region of the caller's tensor.
+        assert await probe.Corner(counting(64, 64)) == 65 + 66
+        await eventually(lambda: client.leases.owned_count == 0)
+        # The handle API: a region read, then the handle returned to the node, which reads
+        # nothing of it.
+        handle = await probe.call_leased("Ramp", 64, 64)
+        assert isinstance(handle, TensorLease)
+        assert str(handle.head) == "Tensor<Float32>[64,64]"
+        region = as_tensor(await handle.get_region((1, 1), (1, 2)))
+        assert region is not None and region.values() == [65, 66]
+        assert await probe.Total(handle) == triangle(64 * 64)
+        assert not handle.is_ended
+        handle.release()
+
+
+async def test_a_dotnet_node_refuses_an_argument_above_its_declared_maximum(
+    dotnet_node: str,
+) -> None:
+    async with await EpConnection.connect(dotnet_node, inline_tensor_limit=1024) as client:
+        probe = await client.get("sys/lease")
+        calls = await probe.Calls()
+        with pytest.raises(AsyncException) as refused:
+            await asyncio.wait_for(probe.Bounded(counting(32, 32)), 10)
+        assert refused.value.type == ErrorType.MANAGEMENT
+        assert refused.value.code == ExceptionCode.PARSER_LIMIT_EXCEEDED
+        assert (
+            "is declared at most 1024 bytes and cannot hold Tensor<Float32>[32,32] (4096 bytes)."
+            in str(refused.value)
+        )
+        assert await probe.Calls() == calls
+        await eventually(lambda: client.leases.owned_count == 0)
+
+
+class LeaseNode(Resource):
+    """What interop/LeaseClient.cs expects at ``sys/lease``."""
+
+    @function(t.f64, [t.tensor(t.f32)])
+    def total(self, x: Tensor) -> float:
+        return float_total(x)
+
+    @function(t.tensor(t.f32), [t.i32, t.i32])
+    def ramp(self, rows: int, columns: int) -> Tensor:
+        return counting(rows, columns)
+
+
+async def test_the_dotnet_client_leases_arguments_and_results_with_a_python_node() -> None:
+    warehouse = Warehouse()
+    warehouse.register_permissions(AllowAll())
+    await warehouse.put("sys", MemoryStore())
+    await warehouse.put("sys/lease", LeaseNode())
+    await warehouse.open()
+    # The node leases results above 1024 bytes; the client leases arguments above 1024 bytes.
+    server = await EpServer.listen(warehouse, port=0, inline_tensor_limit=1024)
+    try:
+        stdout, report = await run_dotnet_client(server.port, "lease")
+        printed = [
+            line.strip().split()[0]
+            for line in stdout.splitlines()
+            if line.startswith("ESIUR-DOTNET-LEASE-")
+        ]
+        assert printed == [
+            "ESIUR-DOTNET-LEASE-ARGUMENT-OK",
+            "ESIUR-DOTNET-LEASE-RESULT-OK",
+            "ESIUR-DOTNET-LEASE-OK",
+        ], report
+    finally:
+        await server.close()
+        await warehouse.close()

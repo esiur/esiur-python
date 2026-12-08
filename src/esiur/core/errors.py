@@ -67,6 +67,11 @@ class ExceptionCode(enum.IntEnum):
     CURSOR_EXPIRED = 46
     #: A conditional region write named a revision the property is no longer at.
     REVISION_CONFLICT = 47
+    #: A lease read named an id that is not live on the connection (docs/tensor-arguments.md).
+    LEASE_NOT_FOUND = 48
+    #: A leased value could not be read: a read failed, the lease ended, a wrong age, an
+    #: unknown return-to-owner id.
+    TRANSFER_FAILED = 49
 
 
 class AsyncException(Exception):

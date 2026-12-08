@@ -21,10 +21,12 @@ members to peers; values are written as they are, the way esiur-ts writes them.
 
 from __future__ import annotations
 
+import ast
 import inspect
 import logging
 import types
-from collections.abc import Callable
+import typing
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast, overload
 
 from esiur.data import TensorDeclarationError, Tru, t
@@ -206,6 +208,7 @@ class Function:
         idempotent: bool,
         description: str | None,
         name: str | None,
+        maximum_bytes: Mapping[str, int] | None = None,
     ) -> None:
         self.implementation = implementation
         self.returns = returns if returns is not None else t.dynamic
@@ -234,6 +237,20 @@ class Function:
             )
         else:
             self.argument_types = list(args)
+        #: Per parameter, whether it takes a leased tensor as its ``TensorLease`` handle instead
+        #: of the loaded tensor (docs/tensor-arguments.md, "Node", step 6): a parameter annotated
+        #: ``TensorLease``. Its declared type (``t.tensor(...)``) is what the head is checked
+        #: against. Local to the node: the type definition still says ``Tensor``.
+        self.lease_parameters: tuple[bool, ...] = _lease_parameters(implementation, parameters)
+        #: Per parameter name, the most bytes a leased tensor of it may hold; a larger head is
+        #: refused before any read (docs/tensor-arguments.md, "Node", step 3). Local to the node.
+        self.maximum_bytes: dict[str, int] = dict(maximum_bytes or {})
+        names = {parameter.name for parameter in parameters}
+        for key, bound in self.maximum_bytes.items():
+            if key not in names:
+                raise TypeError(f"'{self.name}' has no parameter '{key}' to bound.")
+            if isinstance(bound, bool) or not isinstance(bound, int) or bound < 0:
+                raise TypeError(f"'{self.name}': the bound of '{key}' is a number of bytes.")
 
     def __set_name__(self, owner: type, name: str) -> None:
         self.attribute = name
@@ -265,6 +282,7 @@ def function(
     idempotent: bool = False,
     description: str | None = None,
     name: str | None = None,
+    maximum_bytes: Mapping[str, int] | None = None,
 ) -> Callable[[Callable[..., Any]], Function]: ...
 def function(
     returns: Any = None,
@@ -275,10 +293,16 @@ def function(
     idempotent: bool = False,
     description: str | None = None,
     name: str | None = None,
+    maximum_bytes: Mapping[str, int] | None = None,
 ) -> Any:
     """Export a method (sync or ``async``). Used bare, or with the return type and the argument
     types: ``@function(t.string, [t.string])``. ``static=True`` exports a function that belongs to
-    the type, not to a resource (it takes no ``self``)."""
+    the type, not to a resource (it takes no ``self``).
+
+    A tensor argument above the limits arrives leased (docs/tensor-arguments.md). A parameter
+    annotated :class:`~esiur.net.TensorLease` receives the handle, and reads what it wants of it
+    while the call runs; every other parameter receives the loaded tensor. ``maximum_bytes``
+    bounds, by parameter name, the bytes a leased tensor of that parameter may hold."""
     if callable(returns) and not isinstance(returns, Tru):
         return Function(
             returns, None, None, static=False, read_only=False, idempotent=False,
@@ -289,6 +313,79 @@ def function(
         return Function(
             implementation, returns, args, static=static, read_only=read_only,
             idempotent=idempotent, description=description, name=name,
+            maximum_bytes=maximum_bytes,
         )
 
     return decorate
+
+
+def _lease_parameters(
+    implementation: Callable[..., Any], parameters: list[inspect.Parameter]
+) -> tuple[bool, ...]:
+    """Per parameter, whether it is annotated ``TensorLease``. Postponed annotations are
+    resolved when they can be; one that names something the module does not define at run time
+    (``TensorLease`` imported under ``TYPE_CHECKING``) is read as text."""
+    try:
+        hints = typing.get_type_hints(implementation, include_extras=True)
+    except (NameError, AttributeError, TypeError, SyntaxError):  # read as text instead
+        hints = {}
+    return tuple(
+        _is_lease_annotation(hints.get(parameter.name, parameter.annotation))
+        for parameter in parameters
+    )
+
+
+def _is_lease_annotation(annotation: Any) -> bool:
+    """Whether a parameter is annotated ``TensorLease``: the class itself, or a union that holds
+    it (``TensorLease | None``, ``Optional[TensorLease]``, ``Union[TensorLease, None]``), or
+    either inside ``Annotated[..., ...]``; as objects or, with postponed annotations, as text
+    (``typing.Optional[...]`` and the like included)."""
+    if annotation is inspect.Parameter.empty or annotation is None:
+        return False
+    if isinstance(annotation, str):
+        return _is_lease_text(annotation)
+    if isinstance(annotation, typing.ForwardRef):
+        return _is_lease_text(annotation.__forward_arg__)
+    if isinstance(annotation, type):
+        return annotation.__name__ == "TensorLease" and annotation.__module__.startswith("esiur.")
+    origin = typing.get_origin(annotation)
+    arguments = typing.get_args(annotation)
+    if origin is typing.Annotated:
+        return bool(arguments) and _is_lease_annotation(arguments[0])
+    if origin is typing.Union or origin is types.UnionType:
+        return any(_is_lease_annotation(argument) for argument in arguments)
+    return False
+
+
+def _is_lease_text(text: str) -> bool:
+    try:
+        expression = ast.parse(text.strip(), mode="eval").body
+    except SyntaxError:
+        return False
+    return _is_lease_expression(expression)
+
+
+def _is_lease_expression(node: ast.expr) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id == "TensorLease"
+    if isinstance(node, ast.Attribute):
+        return node.attr == "TensorLease"
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return _is_lease_text(node.value)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _is_lease_expression(node.left) or _is_lease_expression(node.right)
+    if isinstance(node, ast.Subscript):
+        wrapper = node.value
+        name = (
+            wrapper.id
+            if isinstance(wrapper, ast.Name)
+            else wrapper.attr
+            if isinstance(wrapper, ast.Attribute)
+            else None
+        )
+        arguments = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        if name == "Annotated":
+            return bool(arguments) and _is_lease_expression(arguments[0])
+        if name in ("Optional", "Union"):
+            return any(_is_lease_expression(argument) for argument in arguments)
+    return False

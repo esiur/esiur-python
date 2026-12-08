@@ -4,9 +4,13 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import struct
+from array import array
 from typing import Any
 
-from esiur.data import Tensor, TensorRegion, as_tensor, t
+from esiur.data import Tensor, TensorRegion, as_tensor, bfloat16_bits, bfloat16_value, t
+from esiur.net import TensorLease
 from esiur.resource import Event, Property, Resource, function
 
 
@@ -63,6 +67,19 @@ def initial_weights() -> Tensor:
     return Tensor.from_values(t.f32, (2, 3), [0.5, 0.25, 1, 2, 3, 4])
 
 
+def twice(input: Any) -> Tensor:
+    """A ``BFloat16`` tensor with each element doubled through float; a NaN is passed back as the
+    bits it came with (as ``TensorProbe.Twice`` of the esiur-ts interop suite)."""
+    tensor = as_tensor(input)
+    assert tensor is not None and tensor.element == t.bf16.identifier
+    count = len(tensor.data) // 2
+    doubled = [
+        bits if math.isnan(bfloat16_value(bits)) else bfloat16_bits(2 * bfloat16_value(bits))
+        for bits in struct.unpack(f"<{count}H", tensor.data)
+    ]
+    return Tensor(t.bf16, tensor.shape, struct.pack(f"<{count}H", *doubled))
+
+
 class Model(Resource):
     """A resource with tensor members: one replaced whole and changed in part, one with a free
     size, a float list, and tensors as argument, result and event."""
@@ -93,6 +110,10 @@ class Model(Resource):
         assert values is not None
         return Tensor.from_values(t.f32, values.shape, [v * 2 for v in values.values()])
 
+    @function(t.tensor(t.bf16), [t.tensor(t.bf16)])
+    def twice(self, input: Any) -> Any:
+        return twice(input)
+
     @function(t.tensor(t.f32, (None, 4)))
     def broken(self) -> Any:
         return Tensor.from_values(t.f32, (2, 3), [0] * 6)
@@ -100,3 +121,63 @@ class Model(Resource):
     @function(t.void, [t.i32])
     def emit_sample(self, count: int) -> None:
         self.sample.emit(Tensor.from_values(t.i16, (count,), range(count)))
+
+
+def total(value: Any) -> float:
+    """The sum of the elements of a Float32 tensor."""
+    tensor = as_tensor(value)
+    assert tensor is not None
+    return float(sum(array("f", bytes(tensor.to_bytes()))))
+
+
+class Calls(Resource):
+    """Tensors above the limits as arguments and results (esiur-dotnet
+    ``docs/tensor-arguments.md``): the same surface as ``sys/calls`` of the esiur-ts test server.
+    Element ``i`` of a made tensor is ``i``; ``corner`` and ``pass_back`` take the handle of a
+    leased argument; ``bounded`` declares its argument at most 1024 bytes."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @function(t.f64, [t.tensor(t.f32)])
+    def sum(self, x: Tensor) -> float:
+        self.calls += 1
+        return total(x)
+
+    @function(t.tensor(t.f32), [t.i32, t.i32])
+    def make(self, rows: int, columns: int) -> Tensor:
+        self.calls += 1
+        return Tensor(t.f32, (rows, columns), array("f", range(rows * columns)).tobytes())
+
+    @function(t.tensor(t.f32), [t.tensor(t.f32)])
+    def echo(self, x: Tensor) -> Tensor:
+        self.calls += 1
+        return x
+
+    @function(t.f64, [t.tensor(t.f32), t.tensor(t.f32), t.tensor(t.f32)])
+    def three(self, a: Tensor, b: Tensor, c: Tensor) -> float:
+        self.calls += 1
+        return total(a) + 1000 * total(b) + 1_000_000 * total(c)
+
+    @function(t.f64, [t.tensor(t.f32)])
+    async def corner(self, x: TensorLease) -> float:
+        self.calls += 1
+        region = as_tensor(await x.get_region((1, 1), (1, 2)))
+        assert region is not None
+        first, second = array("f", bytes(region.to_bytes()))
+        return float(first + second)
+
+    @function(t.tensor(t.f32), [t.tensor(t.f32)])
+    def pass_back(self, x: TensorLease) -> TensorLease:
+        self.calls += 1
+        return x
+
+    @function(t.f64, [t.tensor(t.f32, (None, 4))])
+    def shaped(self, x: Tensor) -> float:
+        self.calls += 1
+        return total(x)
+
+    @function(t.f64, [t.tensor(t.f32)], maximum_bytes={"x": 1024})
+    def bounded(self, x: Tensor) -> float:
+        self.calls += 1
+        return total(x)

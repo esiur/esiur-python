@@ -47,3 +47,13 @@ class ISocket(Protocol):
 
     def close(self) -> None:
         """Close the socket. Idempotent; ``receiver.network_close`` follows."""
+
+
+# A socket may also report what it has not written yet, which the sender guard of lease reads
+# uses (esiur-dotnet docs/tensor-arguments.md, "The sender guard"):
+#
+#   def unsent_bytes(self) -> int: bytes handed to ``send`` and not written to the network yet.
+#   async def drain(self) -> None: returns once some of them have been written (or the socket
+#       closed); it may return at once while the count is below the socket's own mark.
+#
+# A socket without them counts as one with nothing unsent.

@@ -17,6 +17,20 @@ class ParserLimitError(ParserError):
     """A declared size exceeded a configured parser budget."""
 
 
+class RemoteParserLimitError(ParserLimitError):
+    """A value being composed would pass a budget the peer advertised; nothing is sent."""
+
+
+def ensure_remote_allocation(size: int, maximum_allocation_size: int, kind: str) -> None:
+    """Refuse to compose a value the peer would refuse to allocate. A non-positive maximum is
+    no limit."""
+    if maximum_allocation_size > 0 and size > maximum_allocation_size:
+        raise RemoteParserLimitError(
+            f"Composed {kind} would allocate {size} bytes at the peer, exceeding its "
+            f"advertised {maximum_allocation_size}-byte limit."
+        )
+
+
 def ensure_packet_size(declared_length: int, maximum_payload_length: int) -> None:
     """Reject an oversized length declaration before anything is allocated or awaited.
 

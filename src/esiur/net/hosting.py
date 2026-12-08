@@ -19,6 +19,7 @@ write of a property or of a part of it with the Exception ``SET_PROPERTY_DENIED`
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import inspect
 import logging
@@ -29,6 +30,7 @@ from esiur.core import AsyncException, ErrorType, ExceptionCode
 from esiur.data import (
     ParsedTdu,
     ParserError,
+    ParserLimitError,
     ResourceId,
     TensorDeclarationError,
     TensorHead,
@@ -42,8 +44,17 @@ from esiur.data import (
     compose,
     t,
 )
-from esiur.data.tensor import describe_tensor_mismatch, region_fits
-from esiur.data.tensor_head import tensor_byte_length
+from esiur.data.guard import RemoteParserLimitError
+from esiur.data.lease_ref import LeaseRef
+from esiur.data.leases import (
+    CallRequestRead,
+    LeaseErrors,
+    call_target_count,
+    compose_leased_reply,
+    read_call_request,
+)
+from esiur.data.tensor import describe_tensor_mismatch, region_fits, tensor_value
+from esiur.data.tensor_head import describe_head_mismatch, tensor_byte_length
 from esiur.resource import (
     EventOccurred,
     Function,
@@ -54,7 +65,15 @@ from esiur.resource import (
 )
 from esiur.security.permissions import ActionType
 
-from .packets import EpAuthPacketHeader, EpPacketNotification, EpPacketReply, EpPacketRequest
+from .call_leases import declared_at, lease_positions, place_of_head, replace_lease_refs
+from .leases import _MAXIMUM_LOADED_BYTES, LeaseAdmission, TensorLease
+from .packets import (
+    EpAuthPacketHeader,
+    EpPacket,
+    EpPacketNotification,
+    EpPacketReply,
+    EpPacketRequest,
+)
 
 if TYPE_CHECKING:
     from .connection import EpConnection
@@ -78,6 +97,33 @@ class _Refusal(Exception):
 
 def _refuse(code: ExceptionCode, message: str = "") -> _Refusal:
     return _Refusal(ErrorType.MANAGEMENT, code, message)
+
+
+class _ServedCall:
+    """A call this node serves (docs/tensor-arguments.md, "Node"): the lease session it arrived
+    on, and what ends with it."""
+
+    __slots__ = ("_admission", "_ended", "_handles", "_leases", "_release_named", "session")
+
+    def __init__(self, session: object, leases: Any, release_named: Callable[[], None]) -> None:
+        #: The lease session the call arrived on: a call whose session ended is not answered,
+        #: and its result is not leased.
+        self.session = session
+        self._leases = leases
+        self._release_named = release_named
+        self._handles: list[TensorLease] = []
+        self._admission: LeaseAdmission | None = None
+        self._ended = False
+
+    def end(self) -> None:
+        """Ends the argument handles and the admission of the call, after its ending reply."""
+        if self._ended:
+            return
+        self._ended = True
+        self._leases.end_handles(self._handles)
+        if self._admission is not None:
+            self._admission.release()
+        self._release_named()
 
 
 class HostedSession:
@@ -123,6 +169,13 @@ class HostedSession:
             # A tensor the member's declaration does not accept: the message names the member.
             self.connection.send_error(
                 ErrorType.EXCEPTION, callback_id, ExceptionCode.RUNTIME_EXCEPTION, str(error)
+            )
+        except ParserLimitError as error:
+            # A value above this side's limits (an inline argument above the allocation limit,
+            # for one), not one that cannot be decoded (docs/tensor-arguments.md, "Exception
+            # codes").
+            self.connection.send_error(
+                ErrorType.MANAGEMENT, callback_id, ExceptionCode.PARSER_LIMIT_EXCEEDED, str(error)
             )
         except (ParserError, NotImplementedError) as error:
             self.connection.send_error(
@@ -370,13 +423,35 @@ class HostedSession:
         index: int,
         *values: Any,
     ) -> None:
+        connection = self.connection
+        event = action == EpPacketNotification.EVENT_OCCURRED
         try:
-            self.connection.send_notification(
+            connection.send_notification(
                 action, *notification_values(instance_id, cursor, recorded_at, index, *values)
             )
-        except Exception:
-            # A value this peer cannot be sent must not stop the others from being told.
-            logger.exception("EP could not send a notification of resource %d", instance_id)
+        except Exception as error:
+            # A value this peer cannot be sent must not stop the others from being told, nor
+            # reach the code that raised it (docs/tensor-arguments.md, "Events and stream
+            # items"): an event is skipped for this connection, logged and counted.
+            if not event:
+                logger.exception("EP could not send a notification of resource %d", instance_id)
+                return
+            connection.refused_events += 1
+            logger.warning(
+                "EP did not send event %d of resource %d on a connection: %s",
+                index,
+                instance_id,
+                _message_of(error),
+            )
+            listener = connection.on_event_refused
+            if listener is not None:
+                try:
+                    listener(instance_id, index, error)
+                except Exception:
+                    logger.exception("EP on_event_refused handler failed")
+            return
+        if event:
+            connection.sent_events += 1
 
     async def _detach(self, callback_id: int, tdu: ParsedTdu | None) -> None:
         resource = self._resource(self._values(tdu, 1)[0])
@@ -423,27 +498,48 @@ class HostedSession:
     # ---- calls and writes -----------------------------------------------------------------
 
     async def _invoke(self, callback_id: int, tdu: ParsedTdu | None) -> None:
-        values = self._values(tdu, 2)
-        resource = self._resource(values[0])
+        # The session the call arrived on: its ids mean nothing in the next one.
+        session = self.connection.leases.session_token
+        call = self._call_value(tdu, EpPacketRequest.INVOKE_FUNCTION)
+        resource = self._resource(call.target[0])
         assert resource.instance is not None
-        function = self._function(resource.instance.type.functions, values[1])
+        function = self._function(resource.instance.type.functions, call.target[1])
         self._permit(resource, ActionType.EXECUTE, function, ExceptionCode.INVOKE_DENIED)
-        arguments = await self._arguments(values[2] if len(values) > 2 else None)
-        await self._call(callback_id, function, resource, arguments)
+        await self._serve_call(callback_id, function, resource, call, session)
 
     async def _static_call(self, callback_id: int, tdu: ParsedTdu | None) -> None:
-        values = self._values(tdu, 2)
-        type_id = self._integer(values[0], "type id")
+        session = self.connection.leases.session_token
+        call = self._call_value(tdu, EpPacketRequest.STATIC_CALL)
+        type_id = self._integer(call.target[0], "type id")
         try:
             hosted = self.warehouse.type_by_id(type_id)
         except KeyError:
             raise _refuse(ExceptionCode.TYPEDEF_NOT_FOUND) from None
-        function = self._function(hosted.functions, values[1])
+        function = self._function(hosted.functions, call.target[1])
         if not function.static:
             raise _refuse(ExceptionCode.METHOD_NOT_FOUND)
         self._permit(None, ActionType.EXECUTE, function, ExceptionCode.INVOKE_DENIED)
-        arguments = await self._arguments(values[2] if len(values) > 2 else None)
-        await self._call(callback_id, function, None, arguments)
+        await self._serve_call(callback_id, function, None, call, session)
+
+    async def _serve_call(
+        self,
+        callback_id: int,
+        function: Function,
+        resource: Resource | None,
+        call: CallRequestRead,
+        session: object,
+    ) -> None:
+        """Bind a call's arguments, loading its leased ones, run it and answer it
+        (docs/tensor-arguments.md, "Node", steps 2 to 7). Its argument handles and admission end
+        after its reply, or when it fails."""
+        bound = await self._bind_call(callback_id, function, call, session)
+        if bound is None:
+            return
+        arguments, served = bound
+        try:
+            await self._call(callback_id, function, resource, arguments, served)
+        finally:
+            served.end()
 
     def _function(self, functions: tuple[Function, ...], index: Any) -> Function:
         position = self._integer(index, "function index")
@@ -451,12 +547,189 @@ class HostedSession:
             raise _refuse(ExceptionCode.METHOD_NOT_FOUND)
         return functions[position]
 
-    async def _arguments(self, raw: Any) -> list[Any]:
-        if raw is None:
-            return []
-        if not isinstance(raw, list):
-            raise _refuse(ExceptionCode.PARSE_ERROR, "The arguments must be a list.")
-        return [await self._materialize(item) for item in raw]
+    def _call_value(self, tdu: ParsedTdu | None, action: EpPacketRequest) -> CallRequestRead:
+        """The value of a call request, ``[target..., Arguments, Leases]``
+        (docs/tensor-arguments.md, "Call requests"). One that breaks a rule, or cannot be
+        decoded, is a parse error; an inline value above this side's limits a parser-limit
+        error."""
+        if tdu is None:
+            raise _refuse(ExceptionCode.PARSE_ERROR, "The request carries no value.")
+        connection = self.connection
+        return read_call_request(
+            tdu.tdu_bytes,
+            0,
+            call_target_count(action),
+            sender_parity=connection.peer_lease_parity,
+            types=connection.registry,
+            **connection.parser.parse_limits(),
+        )
+
+    async def _bind_call(
+        self,
+        callback_id: int,
+        function: Function,
+        call: CallRequestRead,
+        session: object,
+    ) -> tuple[list[Any], _ServedCall] | None:
+        """Bind the arguments of a call this node serves, once its managers passed
+        (docs/tensor-arguments.md, "Node", steps 2 to 6): returns to owner are resolved; every
+        head is checked against its declaration, the parameter's declared maximum and what a
+        tensor here holds, before any read; the heads to load are admitted against
+        ``maximum_argument_load`` and loaded. A parameter annotated ``TensorLease`` gets the
+        handle, every other one the loaded tensor. A failure is answered here, and the function
+        is not called: ``None``.
+
+        Nothing is resolved, held or answered once ``session``, the one the call arrived on, has
+        ended: its ids may name other leases in the next session (docs/tensor-arguments.md,
+        "Failure, timeout and connection loss").
+
+        The indexed form leaves an optional argument out, which takes the parameter's default,
+        or ``None`` without one."""
+        connection = self.connection
+        leases = connection.leases
+
+        def answer(kind: ErrorType, code: int, message: str) -> None:
+            # A call whose connection closed while it loaded is not answered.
+            if leases.is_session(session):
+                try:
+                    connection.send_error(kind, callback_id, code, message)
+                except Exception:
+                    logger.debug("EP could not answer a call", exc_info=True)
+
+        # A call whose session ended before it was read is dropped, unanswered.
+        if not leases.is_session(session):
+            return None
+
+        # Returns to owner: this side's own leases, used as they are; they are not idle while
+        # the call runs.
+        bound: dict[LeaseRef, Any] = {}
+        returned: list[int] = []
+        for ref in call.leases:
+            if not ref.returned:
+                continue
+            source = leases.returned_value(ref.lease_id)
+            if source is None:
+                answer(
+                    ErrorType.MANAGEMENT,
+                    ExceptionCode.TRANSFER_FAILED,
+                    LeaseErrors.lease_not_found(ref.lease_id),
+                )
+                return None
+            bound[ref] = source
+            returned.append(ref.lease_id)
+        served = _ServedCall(session, leases, leases.name_in_call(returned))
+
+        def as_handle(ref: LeaseRef) -> bool:
+            argument = ref.position.argument
+            return (
+                ref.position.member is None
+                and argument is not None
+                and argument < len(function.lease_parameters)
+                and function.lease_parameters[argument]
+            )
+
+        # Every head, before any read.
+        for ref in call.leases:
+            if ref.returned:
+                continue
+            refused = self._check_argument_head(function, ref, as_handle(ref))
+            if refused is not None:
+                served.end()
+                answer(*refused)
+                return None
+
+        held: list[tuple[LeaseRef, TensorLease]] = []
+        try:
+            for ref in call.leases:
+                if not ref.returned:
+                    held.append((ref, leases.create_handle(ref, "argument")))
+        except Exception as error:
+            served._handles = [handle for _, handle in held]
+            served.end()
+            answer(ErrorType.MANAGEMENT, ExceptionCode.TRANSFER_FAILED, _message_of(error))
+            return None
+        served._handles = [handle for _, handle in held]
+        for ref, handle in held:
+            bound[ref] = handle
+
+        # Admission and loads; a handle parameter allocates only what it reads.
+        loads = [(ref, handle) for ref, handle in held if not as_handle(ref)]
+        if loads:
+            try:
+                tensors, admission = await leases.load_arguments([handle for _, handle in loads])
+            except asyncio.CancelledError:
+                served.end()
+                raise
+            except Exception as error:
+                served.end()
+                failure = AsyncException.from_error(error)
+                answer(failure.type, failure.code, failure.message)
+                return None
+            served._admission = admission
+            for (ref, _), tensor in zip(loads, tensors, strict=True):
+                bound[ref] = tensor_value(tensor)
+        if not leases.is_session(session):
+            served.end()
+            return None
+
+        try:
+            leased_arguments = {ref.position.argument for ref in call.leases}
+
+            def bind(argument: int, value: Any) -> Any:
+                if argument not in leased_arguments:
+                    return value
+                return replace_lease_refs(value, bound.__getitem__)
+
+            raw = call.arguments
+            if isinstance(raw, dict):
+                size = max(raw, default=-1) + 1
+                arguments = [
+                    bind(index, raw[index]) if index in raw else _default_of(function, index)
+                    for index in range(size)
+                ]
+            else:
+                arguments = [bind(index, value) for index, value in enumerate(raw)]
+            return [await self._materialize(item) for item in arguments], served
+        except BaseException:
+            served.end()
+            raise
+
+    def _check_argument_head(
+        self, function: Function, ref: LeaseRef, as_handle: bool
+    ) -> tuple[ErrorType, int, str] | None:
+        """The checks of a leased argument before any read (docs/tensor-arguments.md, "Node",
+        step 3): the declared type (Execution ``RUNTIME_EXCEPTION``), and, as sizes, the
+        parameter's declared maximum and what a tensor of this library holds (Management
+        ``PARSER_LIMIT_EXCEEDED``)."""
+        argument = ref.position.argument
+        member = ref.position.member
+        known = argument is not None and argument < len(function.parameters)
+        declared = function.argument_types[argument] if known and argument is not None else None
+        if known and argument is not None:
+            start = f"Argument `{function.parameters[argument].name}` of `{function.name}`"
+        else:
+            start = f"Argument {'?' if argument is None else argument} of `{function.name}`"
+        registry = self.connection.registry
+        place = place_of_head(start, declared, member, registry)
+        mismatch = describe_head_mismatch(declared_at(declared, member, registry), ref.head)
+        if mismatch is not None:
+            return ErrorType.EXCEPTION, ExceptionCode.RUNTIME_EXCEPTION, f"{place} {mismatch}."
+        maximum = 0
+        if member is None and known and argument is not None:
+            maximum = function.maximum_bytes.get(function.parameters[argument].name, 0)
+        if maximum > 0 and ref.head.byte_length > maximum:
+            message = (
+                f"{place} is declared at most {maximum} bytes and cannot hold {ref.head} "
+                f"({ref.head.byte_length} bytes)."
+            )
+            return ErrorType.MANAGEMENT, ExceptionCode.PARSER_LIMIT_EXCEEDED, message
+        if not as_handle and ref.head.byte_length > _MAXIMUM_LOADED_BYTES:
+            return (
+                ErrorType.MANAGEMENT,
+                ExceptionCode.PARSER_LIMIT_EXCEEDED,
+                f"{place}: {ref.head} has more elements than a tensor holds here.",
+            )
+        return None
 
     async def _call(
         self,
@@ -464,6 +737,7 @@ class HostedSession:
         function: Function,
         resource: Resource | None,
         arguments: list[Any],
+        served: _ServedCall,
     ) -> None:
         for parameter, declared, argument in zip(
             function.parameters, function.argument_types, arguments, strict=False
@@ -484,19 +758,144 @@ class HostedSession:
             if mismatch is not None:
                 raise TensorDeclarationError(f"Return value of `{function.name}` {mismatch}")
         except TensorDeclarationError as error:
-            self.connection.send_error(
-                ErrorType.EXCEPTION, callback_id, ExceptionCode.RUNTIME_EXCEPTION, str(error)
+            self._answer_call(
+                served, ErrorType.EXCEPTION, callback_id, ExceptionCode.RUNTIME_EXCEPTION,
+                str(error),
             )
             return
         except Exception as error:
-            self.connection.send_error(
+            self._answer_call(
+                served,
                 ErrorType.EXCEPTION,
                 callback_id,
                 ExceptionCode.RUNTIME_EXCEPTION,
                 f"{type(error).__name__}: {error}",
             )
             return
-        self.connection.send_reply(EpPacketReply.COMPLETED, callback_id, result)
+        await self._send_call_result(callback_id, result, served)
+
+    def _answers(self, served: _ServedCall) -> bool:
+        """Whether a call can still be answered: its connection is open and in the session the
+        call arrived on. A reply in another session would carry an old callback id, and its
+        result leases would outlive their holder."""
+        return bool(self.connection.leases.is_session(served.session))
+
+    def _answer_call(
+        self, served: _ServedCall, kind: ErrorType, callback_id: int, code: int, message: str
+    ) -> None:
+        if not self._answers(served):
+            return
+        try:
+            self.connection.send_error(kind, callback_id, code, message)
+        except Exception:
+            logger.debug("EP could not answer a call", exc_info=True)
+
+    async def _send_call_result(self, callback_id: int, result: Any, served: _ServedCall) -> None:
+        """Answer a call with its result (docs/tensor-arguments.md, "Node", step 7): the head
+        rule decides which tensors in positions 7 and 8 are leased; with a lease the reply is
+        ``Leased``, the leases registered before it is queued, and ``Completed`` otherwise. A
+        result lease past this side's bounds is not created, and the answer is Execution
+        ``PARSER_LIMIT_EXCEEDED``. A call whose session ended is not answered, and nothing of
+        its result is leased."""
+        connection = self.connection
+        if not self._answers(served):
+            return
+        # A handle of another connection is loaded and sent as any tensor (rule 4).
+        positions = lease_positions(result, connection.registry)
+        foreign = [
+            slot
+            for slot in positions.slots
+            if isinstance(slot.value, TensorLease)
+            and not connection.leases.is_session_handle(slot.value)
+        ]
+        for slot in foreign:
+            handle: TensorLease = slot.value
+            if handle.is_dead:
+                self._answer_call(
+                    served, ErrorType.MANAGEMENT, callback_id, ExceptionCode.TRANSFER_FAILED,
+                    f"Lease {handle.lease_id} belongs to a session that has closed.",
+                )
+                return
+            try:
+                slot.replacement = await handle.load()
+            except Exception as error:
+                self._answer_call(
+                    served, ErrorType.MANAGEMENT, callback_id, ExceptionCode.TRANSFER_FAILED,
+                    f"Lease {handle.lease_id} could not be loaded: {_message_of(error)}",
+                )
+                return
+        value = positions.rebuild() if foreign else result
+        if not self._answers(served):
+            return
+
+        try:
+            prepared, registered, returned = connection._prepare_leases([value], call=None)
+        except AsyncException as error:
+            self._answer_call(served, error.type, callback_id, error.code, error.message)
+            return
+        except RemoteParserLimitError as error:
+            self._answer_call(
+                served, ErrorType.EXCEPTION, callback_id, ExceptionCode.PARSER_LIMIT_EXCEEDED,
+                str(error),
+            )
+            return
+        except Exception as error:
+            self._answer_call(
+                served, ErrorType.EXCEPTION, callback_id, ExceptionCode.RUNTIME_EXCEPTION,
+                f"{type(error).__name__}: {error}",
+            )
+            return
+
+        if not registered and not returned:
+            try:
+                connection.send_reply(EpPacketReply.COMPLETED, callback_id, prepared[0])
+            except AsyncException as error:
+                # A value the caller's limits refuse, in a position that cannot lease
+                # (docs/tensor-arguments.md, "Sender: head or inline", rule 5).
+                kind = (
+                    ErrorType.EXCEPTION
+                    if error.code == ExceptionCode.PARSER_LIMIT_EXCEEDED
+                    else error.type
+                )
+                self._answer_call(served, kind, callback_id, error.code, error.message)
+            except Exception as error:
+                self._answer_call(
+                    served, ErrorType.EXCEPTION, callback_id, ExceptionCode.RUNTIME_EXCEPTION,
+                    f"{type(error).__name__}: {error}",
+                )
+            return
+
+        try:
+            composed = compose_leased_reply(
+                prepared[0],
+                types=connection.registry,
+                resources=connection._compose_resource,
+                sender_parity=connection.lease_parity,
+                maximum_allocation_size=connection.remote_limit(
+                    EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE
+                ),
+                maximum_packet_size=connection.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE),
+            )
+            packet = EpPacket.compose_reply(EpPacketReply.LEASED, callback_id, composed.value)
+        except Exception as error:
+            connection.leases.end_owned_leases(registered)
+            code = (
+                ExceptionCode.PARSER_LIMIT_EXCEEDED
+                if isinstance(error, RemoteParserLimitError)
+                else ExceptionCode.RUNTIME_EXCEPTION
+            )
+            self._answer_call(served, ErrorType.EXCEPTION, callback_id, code, _message_of(error))
+            return
+        try:
+            connection.send(packet)
+        except Exception:
+            connection.leases.end_owned_leases(registered)
+            logger.debug("EP could not send a Leased reply", exc_info=True)
+            return
+        # A socket that closed does not always say so: a reply it dropped leaves nobody to
+        # release the leases.
+        if not self._answers(served):
+            connection.leases.end_owned_leases(registered)
 
     async def _set_property(self, callback_id: int, tdu: ParsedTdu | None) -> None:
         values = self._values(tdu, 3)
@@ -699,6 +1098,15 @@ def _region_extent(value: Any) -> tuple[int, ...]:
     return tuple(extent)
 
 
+def _default_of(function: Function, index: int) -> Any:
+    """What an argument the caller left out takes: the parameter's default, else ``None``."""
+    if index < len(function.parameters):
+        default = function.parameters[index].default
+        if default is not inspect.Parameter.empty:
+            return default
+    return None
+
+
 def _has_reference(value: Any) -> bool:
     if isinstance(value, ResourceId):
         return True
@@ -707,3 +1115,7 @@ def _has_reference(value: Any) -> bool:
     if isinstance(value, dict):
         return any(_has_reference(item) for item in value.values())
     return False
+
+
+def _message_of(error: BaseException) -> str:
+    return error.message if isinstance(error, AsyncException) else str(error)

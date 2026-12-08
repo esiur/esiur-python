@@ -9,11 +9,17 @@ On the wire a tensor is one descriptor and one contiguous block of little-endian
 With NumPy installed (``pip install esiur[numpy]``) a ``numpy.ndarray`` is composed as a tensor
 and a received tensor is decoded as a read-only ``ndarray`` over the packet, without a copy.
 :func:`set_numpy_mapping` turns that off (or on) explicitly.
+
+NumPy has no bfloat16. A ``BFloat16`` tensor becomes an ``ndarray`` of ``ml_dtypes.bfloat16`` when
+``ml_dtypes`` is installed (``pip install esiur[ml]``) and stays a :class:`Tensor` otherwise; it
+is never handed over as ``uint16``. :func:`bfloat16_bits` and :func:`bfloat16_value` convert
+between a Python float and the bits of an element.
 """
 
 from __future__ import annotations
 
 import importlib
+import math
 import struct
 import sys
 from collections.abc import Iterable, Iterator, Sequence
@@ -44,6 +50,8 @@ _FORMATS: dict[int, tuple[str, str, str]] = {
     TruIdentifier.INT64: ("q", "<i8", "int64"),
     TruIdentifier.FLOAT64: ("d", "<f8", "float64"),
     TruIdentifier.FLOAT16: ("e", "<f2", "float16"),
+    # Bit patterns; NumPy knows the dtype only once ml_dtypes is imported.
+    TruIdentifier.BFLOAT16: ("H", "bfloat16", "bfloat16"),
 }
 
 #: NumPy ``(kind, itemsize)`` -> element type.
@@ -68,12 +76,15 @@ _NOT_A_STORED_TENSOR = "The bytes are not a stored tensor."
 _numpy_mapping: bool | None = None
 _numpy_module: Any = None
 _numpy_missing = False
+_ml_dtypes_module: Any = None
+_ml_dtypes_missing = False
 
 
 def set_numpy_mapping(enabled: bool | None) -> None:
     """Choose what a received tensor is decoded as: ``True`` a ``numpy.ndarray`` (NumPy must be
     installed), ``False`` a :class:`Tensor`, ``None`` (the default) an ``ndarray`` when NumPy is
-    installed and a :class:`Tensor` otherwise."""
+    installed and a :class:`Tensor` otherwise. A ``BFloat16`` tensor is an ``ndarray`` only when
+    ``ml_dtypes`` is installed as well, and a :class:`Tensor` otherwise."""
     global _numpy_mapping
     if enabled and _numpy() is None:
         raise ImportError("NumPy is not installed (pip install esiur[numpy]).")
@@ -89,6 +100,95 @@ def _numpy() -> Any:
         except ImportError:
             _numpy_missing = True
     return _numpy_module
+
+
+def _ml_dtypes() -> Any:
+    """The ``ml_dtypes`` module, which gives NumPy its ``bfloat16``, or ``None`` when it is not
+    installed."""
+    global _ml_dtypes_module, _ml_dtypes_missing
+    if _ml_dtypes_module is None and not _ml_dtypes_missing:
+        try:
+            _ml_dtypes_module = importlib.import_module("ml_dtypes")
+        except ImportError:
+            _ml_dtypes_missing = True
+    return _ml_dtypes_module
+
+
+def _is_bfloat16_dtype(dtype: Any) -> bool:
+    """Whether a NumPy dtype is ``bfloat16`` (from ml_dtypes, which registers it under that
+    name with kind ``V``)."""
+    return bool(dtype.kind == "V" and dtype.itemsize == 2 and dtype.name == "bfloat16")
+
+
+# ---- bfloat16 ----------------------------------------------------------------------------
+
+#: Halfway between the largest finite bfloat16, (2 - 2^-7) * 2^127, and 2^128: 2^128 - 2^119.
+_BFLOAT16_OVERFLOW = math.ldexp(1.0, 128) - math.ldexp(1.0, 119)
+#: The smallest normal bfloat16 (and binary32), 2^-126.
+_BFLOAT16_SMALLEST_NORMAL = math.ldexp(1.0, -126)
+
+
+def bfloat16_bits(value: float) -> int:
+    """The bfloat16 bit pattern nearest to ``value``, a tie going to the even significand.
+
+    The number is rounded once, from binary64, not through binary32. A magnitude of
+    ``2**128 - 2**119`` or more is an infinity of its sign; below ``2**-126`` the result is
+    subnormal, and half the smallest subnormal or less is a zero that keeps its sign. A NaN keeps
+    its sign and the top seven bits of its fraction, the lowest set when those are all zero. A
+    number that is not a float (an ``int`` above ``2**53``, a ``Fraction``) is converted to
+    binary64 first, as a JSON number is (docs/tensor-bfloat16.md)."""
+    if isinstance(value, str | bytes | bytearray):
+        raise TypeError(f"a bfloat16 element is a number, not {type(value).__name__}")
+    try:
+        number = float(value)
+    except OverflowError:
+        # An int beyond binary64 is beyond bfloat16 as well.
+        return 0xFF80 if value < 0 else 0x7F80
+    if math.isnan(number):
+        double: int = struct.unpack("<Q", struct.pack("<d", number))[0]
+        payload = (double >> 45) & 0x7F
+        return ((double >> 48) & 0x8000) | 0x7F80 | (payload or 1)
+    sign = 0x8000 if math.copysign(1.0, number) < 0 else 0
+    magnitude = abs(number)
+    if magnitude == 0:
+        return sign
+    if magnitude >= _BFLOAT16_OVERFLOW:
+        return sign | 0x7F80
+    if magnitude < _BFLOAT16_SMALLEST_NORMAL:
+        # A count of 2^-133 units. One that rounds up to 128 is the smallest normal number,
+        # which is the same bits. Scaling by a power of two is exact; round() ties to even.
+        return sign | round(math.ldexp(magnitude, 133))
+    # A normal number: frexp gives magnitude = m * 2^e with m in [0.5, 1).
+    exponent = math.frexp(magnitude)[1] - 1
+    significand = round(math.ldexp(magnitude, 7 - exponent))  # in [128, 256]
+    if significand == 256:
+        significand = 128
+        exponent += 1
+    return sign | ((exponent + 127) << 7) | (significand - 128)
+
+
+def bfloat16_value(bits: int) -> float:
+    """The value of a bfloat16 bit pattern. Exact: every bfloat16 is a binary32 (a NaN stays a
+    NaN of its sign, though a Python float may not keep its payload)."""
+    if not 0 <= bits <= 0xFFFF:
+        raise ValueError(f"{bits} is not a bfloat16 bit pattern (0 to 0xFFFF).")
+    value: float = struct.unpack("<f", (bits << 16).to_bytes(4, "little"))[0]
+    return value
+
+
+def bfloat16_from_float32_bits(bits: int) -> int:
+    """The bfloat16 bits of binary32 ``bits``: round to nearest, ties to even, on the low 16
+    bits. A NaN keeps its sign and the top seven bits of its payload; when those are zero the
+    lowest is set, so that it stays a NaN."""
+    if not 0 <= bits <= 0xFFFF_FFFF:
+        raise ValueError(f"{bits} is not a binary32 bit pattern (0 to 0xFFFFFFFF).")
+    upper = bits >> 16
+    if bits & 0x7F80_0000 == 0x7F80_0000 and bits & 0x7F_FFFF:
+        return upper if upper & 0x7F else upper | 1
+    rest = bits & 0xFFFF
+    if rest > 0x8000 or (rest == 0x8000 and upper & 1):
+        upper += 1
+    return upper
 
 
 def _element_identifier(element: int | Tru) -> int:
@@ -208,12 +308,16 @@ class Tensor:
 
     @classmethod
     def from_values(cls, element: int | Tru, shape: Iterable[int], values: Iterable[Any]) -> Tensor:
-        """A tensor from its elements as Python numbers, in row-major order."""
+        """A tensor from its elements as Python numbers, in row-major order. For ``BFloat16``
+        each number is rounded to the nearest bfloat16 by :func:`bfloat16_bits`."""
         identifier = _element_identifier(element)
         items = list(values)
         try:
+            if identifier == TruIdentifier.BFLOAT16:
+                # Each number rounds once to the nearest bfloat16 (see bfloat16_bits).
+                items = [bfloat16_bits(item) for item in items]
             packed = struct.pack(f"<{len(items)}{_FORMATS[identifier][0]}", *items)
-        except struct.error as error:
+        except (struct.error, TypeError, ValueError) as error:
             raise ValueError(
                 f"The values are not all {tensor_element_name(identifier)} elements: {error}."
             ) from None
@@ -222,10 +326,15 @@ class Tensor:
     @classmethod
     def from_numpy(cls, array: Any) -> Tensor:
         """A tensor over the elements of an ``ndarray``. A C-contiguous little-endian array is
-        not copied, so the tensor and the array share their elements."""
+        not copied, so the tensor and the array share their elements. An array of
+        ``ml_dtypes.bfloat16`` is a ``BFloat16`` tensor."""
         numpy = _numpy()
         if numpy is None or not isinstance(array, numpy.ndarray):
             raise TypeError("Tensor.from_numpy takes a numpy.ndarray.")
+        if _is_bfloat16_dtype(array.dtype):
+            bits = numpy.ascontiguousarray(array).reshape(-1).view(numpy.uint16)
+            bits = bits.astype("<u2", copy=False)
+            return cls(TruIdentifier.BFLOAT16, array.shape, memoryview(bits.view(numpy.uint8)))
         element = _NUMPY_KINDS.get((array.dtype.kind, array.dtype.itemsize))
         if element is None:
             raise TypeError(f"NumPy dtype {array.dtype} is not a tensor element type.")
@@ -284,9 +393,13 @@ class Tensor:
         return self._data
 
     def values(self) -> list[Any]:
-        """The elements as Python numbers, in row-major order."""
+        """The elements as Python numbers, in row-major order. ``BFloat16`` elements are
+        widened exactly to floats (:func:`bfloat16_value`)."""
         count = len(self._data) // self.element_size
-        return list(struct.unpack_from(f"<{count}{_FORMATS[self.element][0]}", self._data))
+        items = list(struct.unpack_from(f"<{count}{_FORMATS[self.element][0]}", self._data))
+        if self.element == TruIdentifier.BFLOAT16:
+            return [bfloat16_value(bits) for bits in items]
+        return items
 
     def tolist(self) -> Any:
         """The elements as nested lists, one level per dimension; a number for rank 0."""
@@ -307,10 +420,22 @@ class Tensor:
 
     def to_numpy(self) -> Any:
         """An ``ndarray`` over the same elements; nothing is copied. It is read-only when
-        :attr:`data` is, as for a tensor that was received."""
+        :attr:`data` is, as for a tensor that was received. A ``BFloat16`` tensor needs
+        ``ml_dtypes`` and gives an array of ``ml_dtypes.bfloat16``."""
         numpy = _numpy()
         if numpy is None:
             raise ImportError("NumPy is not installed (pip install esiur[numpy]).")
+        if self.element == TruIdentifier.BFLOAT16:
+            ml_dtypes = _ml_dtypes()
+            if ml_dtypes is None:
+                # Never as uint16: it would read back as integers and be sent as UInt16.
+                raise ImportError(
+                    "A BFloat16 tensor needs ml_dtypes to be an ndarray (pip install esiur[ml])."
+                )
+            bits = numpy.frombuffer(self._data, dtype="<u2")
+            if sys.byteorder != "little":
+                bits = bits.astype("=u2")
+            return bits.view(ml_dtypes.bfloat16).reshape(self.shape)
         return numpy.frombuffer(self._data, dtype=_FORMATS[self.element][1]).reshape(self.shape)
 
     def copy(self) -> Tensor:
@@ -448,6 +573,43 @@ def as_tensor(value: Any) -> Tensor | None:
     return None
 
 
+def _array_element(array: Any) -> int:
+    """The element type of an ``ndarray``, as :meth:`Tensor.from_numpy` takes it."""
+    dtype = array.dtype
+    if _is_bfloat16_dtype(dtype):
+        return int(TruIdentifier.BFLOAT16)
+    element = _NUMPY_KINDS.get((dtype.kind, dtype.itemsize))
+    if element is None:
+        raise TypeError(f"NumPy dtype {dtype} is not a tensor element type.")
+    return element
+
+
+def tensor_descriptor(value: Any) -> TruTensor | None:
+    """The descriptor of a tensor (a :class:`Tensor` or a ``numpy.ndarray``) without converting
+    an array: nothing is copied, even for an array that is not contiguous. ``None`` for anything
+    else; ``TypeError`` for an array whose dtype is not a tensor element type."""
+    if isinstance(value, Tensor):
+        return value.descriptor
+    numpy = sys.modules.get("numpy")
+    if numpy is None or not isinstance(value, numpy.ndarray):
+        return None
+    return TruTensor(_array_element(value), tuple(int(size) for size in value.shape))
+
+
+def tensor_byte_length(value: Any) -> int:
+    """Bytes of the elements of a tensor (a :class:`Tensor` or a ``numpy.ndarray``), as they
+    travel, without converting an array: nothing is copied, even for an array that is not
+    contiguous. Raises ``TypeError`` for anything else, and for an array whose dtype is not a
+    tensor element type."""
+    if isinstance(value, Tensor):
+        return len(value.data)
+    numpy = sys.modules.get("numpy")
+    if numpy is None or not isinstance(value, numpy.ndarray):
+        raise TypeError("A tensor is a Tensor or a numpy.ndarray.")
+    _array_element(value)
+    return int(value.size) * int(value.dtype.itemsize)
+
+
 def is_tensor(value: Any) -> bool:
     """Whether ``value`` is a :class:`Tensor` or a ``numpy.ndarray``."""
     if isinstance(value, Tensor):
@@ -458,10 +620,13 @@ def is_tensor(value: Any) -> bool:
 
 def tensor_value(tensor: Tensor) -> Any:
     """What a decoded tensor is handed to the application as: an ``ndarray`` under the NumPy
-    mapping (see :func:`set_numpy_mapping`), the :class:`Tensor` otherwise."""
+    mapping (see :func:`set_numpy_mapping`), the :class:`Tensor` otherwise. A ``BFloat16``
+    tensor stays a :class:`Tensor` when ``ml_dtypes`` is not installed."""
     if _numpy_mapping is False:
         return tensor
     if _numpy() is None:
+        return tensor
+    if tensor.element == TruIdentifier.BFLOAT16 and _ml_dtypes() is None:
         return tensor
     return tensor.to_numpy()
 
@@ -472,13 +637,14 @@ def describe_tensor_mismatch(declared: Tru | None, value: Any) -> str | None:
     ``None`` when the tensor is accepted, and when the declaration or the value is not a tensor."""
     if not isinstance(declared, TruTensor):
         return None
-    tensor = as_tensor(value)
-    if tensor is None or declared.accepts(tensor.descriptor):
+    # The descriptor alone: an array that is not contiguous is not copied to check it.
+    descriptor = tensor_descriptor(value)
+    if descriptor is None or declared.accepts(descriptor):
         return None
     text = str(declared)
     if declared.nullable:
         text = text[:-1]
-    return f"is declared {text} and cannot hold {tensor}."
+    return f"is declared {text} and cannot hold {descriptor}."
 
 
 class TensorDeclarationError(TypeError):
@@ -498,11 +664,16 @@ __all__ = [
     "TensorDeclarationError",
     "TensorRegion",
     "as_tensor",
+    "bfloat16_bits",
+    "bfloat16_from_float32_bits",
+    "bfloat16_value",
     "describe_missing_region",
     "describe_tensor_mismatch",
     "dtype_name",
     "is_tensor",
     "region_fits",
     "set_numpy_mapping",
+    "tensor_byte_length",
+    "tensor_descriptor",
     "tensor_value",
 ]

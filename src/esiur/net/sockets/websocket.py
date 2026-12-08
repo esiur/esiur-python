@@ -28,6 +28,9 @@ class WebSocketSocket:
         self._outbound: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._tasks: list[asyncio.Task[None]] = []
         self._close_notified = False
+        #: Bytes queued and not yet handed to the WebSocket.
+        self._queued_bytes = 0
+        self._drain_waiters: list[asyncio.Future[None]] = []
 
     @classmethod
     def from_connection(
@@ -107,6 +110,8 @@ class WebSocketSocket:
         try:
             while (data := await self._outbound.get()) is not None:
                 await self._ws.send(data)
+                self._queued_bytes = max(0, self._queued_bytes - len(data))
+                self._wake_drain_waiters()
             await self._ws.close()  # an orderly close, after everything queued was sent
         except Exception:
             logger.debug("EP WebSocket write ended", exc_info=True)
@@ -116,7 +121,38 @@ class WebSocketSocket:
     def send(self, data: bytes) -> None:
         if self.state != SocketState.ESTABLISHED:
             return
+        self._queued_bytes += len(data)
         self._outbound.put_nowait(data)
+
+    def unsent_bytes(self) -> int:
+        """Bytes queued and not written yet: those waiting for the WebSocket, and those its
+        transport holds."""
+        held = 0
+        transport = getattr(self._ws, "transport", None)
+        if transport is not None:
+            try:
+                held = int(transport.get_write_buffer_size())
+            except Exception:  # a transport that cannot tell has nothing to report
+                held = 0
+        return self._queued_bytes + held
+
+    async def drain(self) -> None:
+        """Wait until the next queued message has been written, or the socket closed."""
+        if self.state != SocketState.ESTABLISHED or self._queued_bytes == 0:
+            return
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._drain_waiters.append(waiter)
+        try:
+            await waiter
+        finally:
+            if waiter in self._drain_waiters:
+                self._drain_waiters.remove(waiter)
+
+    def _wake_drain_waiters(self) -> None:
+        waiters, self._drain_waiters = self._drain_waiters, []
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_result(None)
 
     def close(self) -> None:
         if self.state == SocketState.CLOSED:
@@ -129,6 +165,7 @@ class WebSocketSocket:
 
     def _closed(self) -> None:
         self.state = SocketState.CLOSED
+        self._wake_drain_waiters()
         if self._close_notified:
             return
         self._close_notified = True

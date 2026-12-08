@@ -30,7 +30,7 @@ import datetime as dt
 import enum
 import logging
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -43,6 +43,9 @@ from esiur.data import (
     TensorHead,
     TensorRegion,
     TruTensor,
+    UInt16,
+    UInt32,
+    UInt64,
     UndecodableValue,
     as_tensor,
     is_tensor,
@@ -59,6 +62,9 @@ from esiur.data.tensor_chunks import Chunk
 from esiur.data.tensor_head import describe_head_mismatch
 from esiur.data.tru import tensor_element_name
 from esiur.resource import ResourceCursor, TypeDef
+
+from .leases import TensorLease
+from .packets import EpPacketRequest
 
 if TYPE_CHECKING:
     from .connection import EpConnection
@@ -199,11 +205,34 @@ class EpResource:
         return self._dates.get(self._property(name).index)
 
     def call(self, name: str, *args: Any) -> asyncio.Future[Any]:
-        """Call an exported function; the same as ``resource.<name>(*args)``."""
+        """Call an exported function; the same as ``resource.<name>(*args)``. A tensor argument
+        above the node's limits is leased, and a leased result is loaded
+        (docs/tensor-arguments.md)."""
         function = self.typedef.find_function(name)
         if function is None:
             raise AttributeError(f"{self.typedef.name} has no function '{name}'.")
         return self._invoke(function.index, args)
+
+    def call_leased(self, name: str, *args: Any) -> asyncio.Future[Any]:
+        """Call an exported function with the handle API (docs/tensor-arguments.md, "Caller",
+        step 5): a leased result gives a :class:`~esiur.net.TensorLease` in place of each leased
+        tensor, read in parts or loaded with it, and released by the caller."""
+        function = self.typedef.find_function(name)
+        if function is None:
+            raise AttributeError(f"{self.typedef.name} has no function '{name}'.")
+        return self._invoke(function.index, args, leased=True)
+
+    def call_with(
+        self, name: str, arguments: Mapping[int, Any] | Sequence[Any], *, leased: bool = False
+    ) -> asyncio.Future[Any]:
+        """Call an exported function with its arguments as a sequence or as a mapping of
+        argument index to value (the indexed form: optional arguments left out)."""
+        function = self.typedef.find_function(name)
+        if function is None:
+            raise AttributeError(f"{self.typedef.name} has no function '{name}'.")
+        if isinstance(arguments, Mapping):
+            return self._invoke(function.index, (), leased=leased, indexed=arguments)
+        return self._invoke(function.index, tuple(arguments), leased=leased)
 
     async def set(self, name: str, value: Any) -> None:
         """Write a property on the peer; the cached value follows once it accepts."""
@@ -232,21 +261,50 @@ class EpResource:
             raise AttributeError(f"{self.typedef.name} has no property '{name}'.")
         return property_
 
-    def _invoke(self, index: int, args: tuple[Any, ...]) -> asyncio.Future[Any]:
+    def _invoke(
+        self,
+        index: int,
+        args: tuple[Any, ...],
+        *,
+        leased: bool = False,
+        indexed: Mapping[int, Any] | None = None,
+    ) -> asyncio.Future[Any]:
         function = self.typedef.function_by_index(index)
         assert function is not None
         if function.stream_mode != StreamMode.NONE:
             raise NotImplementedError("Streaming functions are not supported yet.")
-        # A tensor the declaration does not accept is refused before anything is sent.
-        for argument, value in zip(function.arguments or (), args, strict=False):
-            mismatch = describe_tensor_mismatch(argument.value_type, value)
+        # A tensor the declaration does not accept is refused before anything is sent; a
+        # handle by its head.
+        declared = list(function.arguments or ())
+        given = list(indexed.items()) if indexed is not None else list(enumerate(args))
+        for position, value in given:
+            if not 0 <= position < len(declared):
+                continue
+            argument = declared[position]
+            if isinstance(value, TensorLease):
+                head_mismatch = describe_head_mismatch(argument.value_type, value.head)
+                mismatch = None if head_mismatch is None else f"{head_mismatch}."
+            else:
+                mismatch = describe_tensor_mismatch(argument.value_type, value)
             if mismatch is not None:
                 raise TensorDeclarationError(
                     f"Argument `{argument.name}` of `{function.name}` {mismatch}"
                 )
+        arguments: Sequence[Any] | Mapping[int, Any] = indexed if indexed is not None else args
         if self.typedef.is_static(function):
-            return self.connection.static_call(self.type_id or self.typedef.id, index, *args)
-        return self.connection.invoke(self.instance_id, index, *args)
+            target: tuple[Any, ...] = (UInt64(self.type_id or self.typedef.id), UInt16(index))
+            action = EpPacketRequest.STATIC_CALL
+        else:
+            target = (UInt32(self.instance_id), UInt16(index))
+            action = EpPacketRequest.INVOKE_FUNCTION
+        return self.connection.send_call(
+            action,
+            target,
+            arguments,
+            leased=leased,
+            return_type=function.return_type,
+            function_name=function.name,
+        )
 
     # ---- listeners ------------------------------------------------------------------------
 

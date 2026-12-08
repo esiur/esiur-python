@@ -1,7 +1,9 @@
 // Starts a real esiur-ts EpServer (WebSocket) for the interop tests: it bundles the esiur-ts SOURCE
 // with esbuild, serves two resources (sys/greeter, sys/other) that refer to each other and one with a
 // tensor property (sys/model) and one with tensors above the node's inlineTensorLimit (sys/large), prints {"port": ..., "greeterId": ..., "otherId": ...} on one
-// line, and runs until stdin closes.
+// line, and runs until stdin closes. sys/leaser makes this node the owner of a lease on its
+// connections (docs/tensor-arguments.md), for a Python holder to read. sys/calls takes tensors above
+// the limits as arguments and returns them as results, served by leases.
 // Usage: node tools/ts-test-server.mjs [path-to-esiur-ts]
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,11 +20,12 @@ import { MemoryStore } from "${root}/src/stores/MemoryStore.ts";
 import { Resource } from "${root}/src/resource/Resource.ts";
 import { Export, AutoDelivered, RegionWritable, event, type EventSource } from "${root}/src/resource/decorators.ts";
 import { t } from "${root}/src/data/descriptors.ts";
-import { Tensor } from "${root}/src/data/Tensor.ts";
+import { Tensor, toBFloat16Bits, fromBFloat16Bits } from "${root}/src/data/Tensor.ts";
 import { Ruling } from "${root}/src/security/permissions/Ruling.ts";
 import { PasswordAuthenticationProvider, IdentityPassword, PasswordHash } from "${root}/src/security/providers/index.ts";
 import { AesEncryptionProvider } from "${root}/src/security/cryptography/AesEncryptionProvider.ts";
 import { stringToBytes } from "${root}/src/data/DC.ts";
+import { TensorLease } from "${root}/src/protocol/index.ts";
 
 // Writing a property is denied unless a permissions manager allows it; this one allows everything.
 class AllowAll {
@@ -93,6 +96,13 @@ class Model extends Resource {
   @Export(t.tensor(t.i16, [null]), [t.i32]) count(length: number): Tensor {
     return new Tensor(t.i16, [length], Int16Array.from({ length }, (_, i) => i));
   }
+  // BFloat16 elements (bit patterns) doubled through float; a NaN is passed back as its bits.
+  @Export(t.tensor(t.bf16), [t.tensor(t.bf16)]) twice(input: Tensor): Tensor {
+    const isNaN = (bits: number) => (bits & 0x7f80) === 0x7f80 && (bits & 0x7f) !== 0;
+    const doubled = Uint16Array.from(input.data as Uint16Array, (bits) =>
+      isNaN(bits) ? bits : toBFloat16Bits(2 * fromBFloat16Bits(bits)));
+    return new Tensor(t.bf16, input.shape, doubled);
+  }
 }
 
 // Tensors of 65536 bytes, above the inlineTensorLimit of this node: they reach a client as heads.
@@ -120,6 +130,79 @@ class Large extends Resource {
   }
 }
 
+// lend(rows, columns) registers a result lease of a Float32[rows, columns] tensor whose element i is
+// i on every open connection of this node (a fresh connection's first is lease 1, the next 3) and
+// returns how many connections it was registered on. owned() is the leases this node owns.
+class Leaser extends Resource {
+  @Export(t.i32, [t.i32, t.i32]) lend(rows: number, columns: number): number {
+    const tensor = new Tensor(t.f32, [rows, columns], Float32Array.from({ length: rows * columns }, (_, i) => i));
+    let count = 0;
+    for (const connection of server.connections) {
+      try {
+        connection.leases.registerOwnedLease(tensor, { idle: true });
+        count++;
+      } catch {
+        /* a connection that is closing */
+      }
+    }
+    return count;
+  }
+  @Export(t.i32) owned(): number {
+    let count = 0;
+    for (const connection of server.connections) count += connection.leases.ownedCount;
+    return count;
+  }
+}
+
+// Tensors above the limits as arguments and results (docs/tensor-arguments.md, layer 3). Element i of
+// a made tensor is i. corner and passBack take the handle of a leased argument; bounded declares
+// its argument at most 1024 bytes; ownedLeases() and heldLeases() count this node's leases.
+const counting = (rows: number, columns: number): Tensor =>
+  new Tensor(t.f32, [rows, columns], Float32Array.from({ length: rows * columns }, (_, i) => i));
+const total = (tensor: Tensor): number => {
+  let sum = 0;
+  for (const value of tensor.data as Float32Array) sum += value;
+  return sum;
+};
+class Calls extends Resource {
+  @Export(t.f64, [t.tensor(t.f32)]) sum(x: Tensor): number {
+    return total(x);
+  }
+  @Export(t.tensor(t.f32), [t.i32, t.i32]) make(rows: number, columns: number): Tensor {
+    return counting(rows, columns);
+  }
+  @Export(t.tensor(t.f32), [t.tensor(t.f32)]) echo(x: Tensor): Tensor {
+    return x;
+  }
+  @Export(t.f64, [t.tensor(t.f32), t.tensor(t.f32), t.tensor(t.f32)]) three(a: Tensor, b: Tensor, c: Tensor): number {
+    return total(a) + 1000 * total(b) + 1_000_000 * total(c);
+  }
+  @Export(t.f64, [t.tensor(t.f32)], { arguments: [{ lease: true }] }) async corner(x: TensorLease): Promise<number> {
+    const region = await x.getRegion([1, 1], [1, 2]);
+    const values = region.data as Float32Array;
+    return values[0] + values[1];
+  }
+  @Export(t.tensor(t.f32), [t.tensor(t.f32)], { arguments: [{ lease: true }] }) passBack(x: TensorLease): TensorLease {
+    return x;
+  }
+  @Export(t.f64, [t.tensor(t.f32, [null, 4])]) shaped(x: Tensor): number {
+    return total(x);
+  }
+  @Export(t.f64, [t.tensor(t.f32)], { arguments: [{ maximumBytes: 1024 }] }) bounded(x: Tensor): number {
+    return total(x);
+  }
+  @Export(t.i32) ownedLeases(): number {
+    let count = 0;
+    for (const connection of server.connections) count += connection.leases.ownedCount;
+    return count;
+  }
+  @Export(t.i32) heldLeases(): number {
+    let count = 0;
+    for (const connection of server.connections) count += connection.leases.heldCount;
+    return count;
+  }
+}
+
 const warehouse = new Warehouse();
 warehouse.registerManager(new AllowAll() as never, true);
 warehouse.registerAuthenticationProvider(new Accounts());
@@ -129,6 +212,8 @@ const greeter = await warehouse.put("sys/greeter", new Greeter());
 const other = await warehouse.put("sys/other", new Greeter());
 await warehouse.put("sys/model", new Model());
 await warehouse.put("sys/large", new Large());
+await warehouse.put("sys/leaser", new Leaser());
+await warehouse.put("sys/calls", new Calls());
 await warehouse.open();
 // Two resources that refer to each other.
 greeter.partner = other;

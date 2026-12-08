@@ -31,7 +31,7 @@ It is a port of [esiur-ts](https://github.com/esiur/esiur-ts) and must stay wire
 | Transports: WebSocket (`pip install esiur[websockets]`) and TCP | Done, client and server. HTTP long-poll not started |
 | Server: `EpServer` (WebSocket and TCP listeners) | Done. No connection-admission limits yet. `EpHttpHandler` (ASGI) not started |
 | Authentication: `password-sha3-v1` in all three modes (initiator, responder, dual identity), providers, sessions seen by permissions managers | Done, both directions against esiur-ts. Only the password protocol exists; others plug in as `AuthenticationProvider`s |
-| Tensors: `Tensor`, `TruTensor`, `t.tensor`, Float16 elements, packed `TypedList` of Float32/Float64, declared shapes checked on properties, arguments, events and return values | Done, checked against the shared `tensor-v1.json` vectors and a live esiur-ts peer. Not yet: casting a `list` to a declared tensor, NumPy scalars |
+| Tensors: `Tensor`, `TruTensor`, `t.tensor`, Float16 and BFloat16 elements, packed `TypedList` of Float32/Float64, declared shapes checked on properties, arguments, events and return values, arguments and return values above the limits leased (`TensorLease`) | Done, checked against the shared `tensor-v1.json` vectors and a live esiur-ts peer. Not yet: casting a `list` to a declared tensor, NumPy scalars |
 | Region updates: `Instance.modified_region`, `Store.modify_region`, `PropertyRegionModified` on both sides | Done, both directions against esiur-ts. A proxy that misses an update detaches and attaches again (no reattach yet). No journal, so regions are not recorded |
 | Protocol version 2 and 16-bit member indexes | Done. A peer that sends another version, or none, is refused in the handshake |
 | Encryption: `aes-gcm` (AES-256-GCM records, HKDF-SHA256 keys), negotiated in the handshake (`pip install esiur[crypto]`) | Done, both directions against esiur-ts. Not yet: address-bound mode (`EncryptWithSessionKeyAndAddress`; esiur-ts cannot run it either) |
@@ -53,7 +53,7 @@ it before the next is added.
 | `Int8`, `UInt32`, `Float32`, `Int128`, ... | pin a specific width |
 | `TypedList(t.i32, [...])`, `TypedMap(t.string, t.f64, {...})`, `TypedTuple([t.i32, t.string], (...))` | Typed list / map / tuple; decode back to `list` / `dict` / `tuple` |
 | `TypedList(t.f32, [...])`, `TypedList(t.f64, [...])` | Packed: the raw little-endian floats, no per-element header |
-| `Tensor`, `numpy.ndarray` | Tensor (`t.tensor(t.f32, (None, 768))` declares one; `None` is a free dimension). Decodes to a read-only `numpy.ndarray` over the packet when NumPy is installed (`pip install esiur[numpy]`), otherwise to a `Tensor`; `set_numpy_mapping(False)` always gives a `Tensor` |
+| `Tensor`, `numpy.ndarray` | Tensor (`t.tensor(t.f32, (None, 768))` declares one; `None` is a free dimension). Decodes to a read-only `numpy.ndarray` over the packet when NumPy is installed (`pip install esiur[numpy]`), otherwise to a `Tensor`; `set_numpy_mapping(False)` always gives a `Tensor`. A `BFloat16` tensor decodes to an `ndarray` of `ml_dtypes.bfloat16` only when `ml_dtypes` is installed too (`pip install esiur[ml]`), and stays a `Tensor` otherwise |
 | `t.list(t.i32)`, `t.nullable(t.string)`, ... (a `Tru`) | TRU value |
 | `TypeDefInfo`, `PropertyDefInfo`, ... or any `IndexedStructure` dataclass | TypeDef (0x81) / sparse `TypedMap<UInt8, dynamic>`; decode back to the dataclass (`TypeDefInfo`) or a `dict` |
 | dataclass registered with `TypeRegistry.register_record`, `Enum` registered with `register_enum` | Typed value with a `TruTypeDef`; pass `types=registry` to `compose` and `parse` |
@@ -178,6 +178,35 @@ returned (``Property `weights` is declared Tensor<Float32>[2,3] and cannot hold
 Tensor<Float32>[2,4].``). With NumPy installed a property may hold an `ndarray` directly, and what
 a peer receives is a read-only `ndarray`; a proxy that missed an update notices on the next region
 update, detaches and attaches again, and then holds the current tensor.
+
+### Leased arguments and results
+
+A tensor argument or return value above the peer's limits (4 MiB by default) travels as a head and
+is read by the receiver in chunks (`docs/tensor-arguments.md` of esiur-dotnet). By default nothing
+changes in your code: a function receives its arguments loaded, and a caller receives the result
+loaded. To read only part of a large tensor, take the handle:
+
+```python
+from esiur.net import TensorLease
+
+class Encoder(Resource):
+    @function(t.tensor(t.f32, (1, 768)), [t.tensor(t.f32, (None, 768))],
+              maximum_bytes={"batch": 256 << 20})
+    async def first_row(self, batch: TensorLease):       # the handle, not the loaded tensor
+        return await batch.get_region((0, 0), (1, 768))  # reads one row from the caller
+
+result = await model.call_leased("encode", images)       # a TensorLease where the result was leased
+if isinstance(result, TensorLease):
+    with result:                                         # releases the lease on the node
+        top = await result.get_region((0, 0), (16, 768))
+```
+
+`load(on_progress=...)` reads a whole handle. A node loads at most `maximum_argument_load`
+(256 MiB) of leased arguments per connection and a caller `maximum_result_load` (256 MiB) per
+result; `maximum_bytes` bounds one parameter, refused before any read. A handle belongs to the
+session it came from, and a result handle that is never released ends after `lease_idle_timeout`
+(60 s) on the node. Events are not leased: an event whose argument a subscriber's limits refuse is
+skipped for that subscriber (`on_event_refused`).
 
 ## Authentication and encryption
 

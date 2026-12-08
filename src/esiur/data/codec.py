@@ -34,6 +34,7 @@ Resources and resource references that need a connection are not decoded here.
 from __future__ import annotations
 
 import array
+import contextlib
 import contextvars
 import datetime as _dt
 import decimal
@@ -41,7 +42,7 @@ import math
 import struct
 import sys
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -55,6 +56,7 @@ from .guard import (
     ParserLimitError,
     ensure_allocation,
     ensure_collection_count,
+    ensure_remote_allocation,
 )
 from .gvwie import (
     GROUP_INT16,
@@ -65,6 +67,7 @@ from .gvwie import (
     GROUP_UINT64,
     GroupCodec,
 )
+from .lease_ref import LeaseRef
 from .registry import TypeDefinition, TypeRegistry
 from .structure import IndexedStructure, to_indexed_map
 from .tdu import ParsedTdu, TduClass, compose_tdu, framed_header
@@ -223,20 +226,43 @@ _RESOURCES: contextvars.ContextVar[ResourceComposer | None] = contextvars.Contex
 )
 
 
+#: The peer's ``MaximumAllocationSize`` while a value is composed for it; 0 is no limit.
+_REMOTE_ALLOCATION: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "esiur_compose_remote_allocation", default=0
+)
+
+
 def compose(
     value: Any,
     *,
     types: TypeRegistry | None = None,
     resources: ResourceComposer | None = None,
+    maximum_allocation_size: int = 0,
 ) -> bytes:
     """Encode ``value`` as one self-describing TDU. Registered records and enums need the
     ``types`` registry that registered them; ``resources`` recognises resource objects (a
-    :class:`ResourceId` is always written as the reference it is)."""
+    :class:`ResourceId` is always written as the reference it is). With the peer's
+    ``maximum_allocation_size`` a tensor it would refuse raises
+    :class:`~esiur.data.guard.RemoteParserLimitError` before anything is sent."""
+    with _composing(types, resources, maximum_allocation_size):
+        return _compose_tdu(value, 0).composed
+
+
+@contextlib.contextmanager
+def _composing(
+    types: TypeRegistry | None,
+    resources: ResourceComposer | None,
+    maximum_allocation_size: int = 0,
+) -> Iterator[None]:
+    """The context a value is composed in: the type registry, the resource composer and the
+    peer's allocation limit. The lease composers compose several values in one."""
     types_token = _TYPES.set(types)
     resources_token = _RESOURCES.set(resources)
+    allocation_token = _REMOTE_ALLOCATION.set(maximum_allocation_size)
     try:
-        return _compose_tdu(value, 0).composed
+        yield
     finally:
+        _REMOTE_ALLOCATION.reset(allocation_token)
         _RESOURCES.reset(resources_token)
         _TYPES.reset(types_token)
 
@@ -285,6 +311,10 @@ class _Tdu:
     identifier: int
     metadata: Tru | None = None
     content_offset: int = 0
+    #: A tensor head (docs/tensor-large.md, "Head"). A container writes a head in its complete
+    #: typed form, never as ``TypeOfTarget`` or ``TypeContinuation``, and the item after it in
+    #: its own form too (docs/tensor-arguments.md, "Where a head is valid").
+    head: bool = False
 
     def match_type(self, other: _Tdu) -> bool:
         """Port of ``Tdu.matchType``: whether ``other`` allows this one to be written as a
@@ -319,6 +349,99 @@ def _wrap(composed: bytes) -> _Tdu:
 
 
 def _compose_tdu(value: Any, depth: int) -> _Tdu:
+    """Compose one value. A :class:`LeaseRef` composes only inside :func:`_leased_scope`, as
+    its head, where a leased value may be."""
+    scope = _LEASES.get()
+    if scope is not None:
+        return _compose_in_lease_scope(scope, value, depth)
+    if isinstance(value, LeaseRef):
+        raise TypeError(
+            "A leased tensor is composed only as an argument of a call or as the value of a "
+            "Leased reply."
+        )
+    return _compose_value(value, depth)
+
+
+# ---- leased values (docs/tensor-arguments.md) ------------------------------------------------
+
+
+@dataclass(slots=True)
+class _LeaseScope:
+    #: The lease ids of the heads written so far, in byte order.
+    ids: list[int]
+    #: For every value being composed, outermost first: the heads written directly inside it.
+    frames: list[int]
+
+
+_LEASES: contextvars.ContextVar[_LeaseScope | None] = contextvars.ContextVar(
+    "esiur_compose_leases", default=None
+)
+
+_MISPLACED_LEASE = (
+    "A leased tensor is an argument, the value of a Leased reply, or a field or element of a "
+    "record or tuple that is one; it cannot be inside anything else."
+)
+
+
+@contextlib.contextmanager
+def _leased_scope() -> Iterator[list[int]]:
+    """Compose, inside the block, the values where a leased value may be
+    (docs/tensor-arguments.md, "Where a head is valid"): each value composed with
+    :func:`_compose_tdu` may be a :class:`LeaseRef`, or a record or tuple with ``LeaseRef``
+    fields or elements, and nothing deeper. A ``LeaseRef`` is written as its head, always in the
+    complete typed form; a :class:`TensorHead` that is no lease is refused. The list yielded
+    receives the ids in the order of the heads in the bytes."""
+    scope = _LeaseScope([], [])
+    token = _LEASES.set(scope)
+    try:
+        yield scope.ids
+    finally:
+        _LEASES.reset(token)
+
+
+def _compose_in_lease_scope(scope: _LeaseScope, value: Any, depth: int) -> _Tdu:
+    level = len(scope.frames)
+    if isinstance(value, LeaseRef):
+        if level > 1:
+            raise ValueError(_MISPLACED_LEASE)
+        # One level down: the value around it has to be a record or a tuple, checked when it
+        # ends.
+        if level == 1:
+            scope.frames[0] += 1
+        scope.ids.append(value.lease_id)
+        return _compose_head(value.head)
+    if isinstance(value, TensorHead):
+        raise TypeError(
+            "A tensor head that no lease serves is neither an argument nor a returned value."
+        )
+    scope.frames.append(0)
+    try:
+        tdu = _compose_value(value, depth)
+    finally:
+        heads = scope.frames.pop()
+    if heads > 0 and not (level == 0 and _holds_members(tdu)):
+        raise ValueError(_MISPLACED_LEASE)
+    return tdu
+
+
+def _holds_members(tdu: _Tdu) -> bool:
+    """A record or a tuple: what may hold a head one level down."""
+    if tdu.identifier != Id.TYPED:
+        return False
+    tru = tdu.metadata
+    return isinstance(tru, TruTypeDef) or (
+        isinstance(tru, TruComposite) and tru.identifier in TUPLE_IDENTIFIERS.values()
+    )
+
+
+def _compose_head(head: TensorHead) -> _Tdu:
+    """The descriptor of the tensor and no elements."""
+    tdu = _make(Id.TYPED, b"", head.descriptor)
+    tdu.head = True
+    return tdu
+
+
+def _compose_value(value: Any, depth: int) -> _Tdu:
     if depth > DEFAULT_MAXIMUM_VALUE_DEPTH:
         raise ParserLimitError("Value nesting is too deep.")
     if isinstance(value, TypedList):
@@ -332,11 +455,13 @@ def _compose_tdu(value: Any, depth: int) -> _Tdu:
         return _make(Id.TRU, value.compose())
     tensor = as_tensor(value)
     if tensor is not None:
-        # Its own descriptor, every size fixed, then the elements as one block.
+        # Its own descriptor, every size fixed, then the elements as one block, which the peer
+        # has to be willing to allocate.
+        ensure_remote_allocation(tensor.data.nbytes, _REMOTE_ALLOCATION.get(), "tensor")
         return _make(Id.TYPED, tensor.to_bytes(), tensor.descriptor)
     if isinstance(value, TensorHead):
         # The descriptor and no elements. A receiver reads it only as the state of a property.
-        return _make(Id.TYPED, b"", value.descriptor)
+        return _compose_head(value)
     if isinstance(value, TypeDefInfo):
         # The TypeDef slot wraps the structure's complete Typed TDU.
         return _make(Id.TYPEDEF, _compose_tdu(to_indexed_map(value), depth + 1).composed)
@@ -368,8 +493,10 @@ def _compose_defined(value: Any, definition: TypeDefinition, depth: int) -> _Tdu
     parts: list[bytes] = []
     for prop in definition.properties:
         tdu = _compose_tdu(getattr(value, prop.name), depth + 1)
+        # A head is written in full, even where the declared field fixes every size.
         if (
-            tdu.identifier == Id.TYPED
+            not tdu.head
+            and tdu.identifier == Id.TYPED
             and prop.value_type is not None
             and tdu.metadata is not None
             and can_use_type_of_target(prop.value_type, tdu.metadata)
@@ -383,16 +510,35 @@ def _compose_defined(value: Any, definition: TypeDefinition, depth: int) -> _Tdu
 def _compose_array(items: Iterable[Any], identifier: int, depth: int) -> _Tdu:
     """A self-describing array. Consecutive Typed elements of one shape collapse their
     metadata into a ``TypeContinuation``, as esiur-ts and esiur-dotnet do."""
+    return _make(identifier, _join([_compose_tdu(item, depth + 1) for item in items], None))
+
+
+def _join(items: Sequence[_Tdu], declared: Tru | None) -> bytes:
+    """The content of a container whose items are ``items``, composed: an item whose type is
+    the one the container declares (``declared``, ``None`` for a dynamic container) is written
+    as ``TypeOfTarget``, one whose type is that of the item before it as ``TypeContinuation``,
+    and any other in full. A tensor head is always written in full, and the item after it is not
+    a continuation of it (docs/tensor-arguments.md, "Where a head is valid")."""
     parts: list[bytes] = []
     previous: _Tdu | None = None
-    for item in items:
-        tdu = _compose_tdu(item, depth + 1)
-        if previous is not None and tdu.match_type(previous):
+    for tdu in items:
+        if (
+            declared is not None
+            and not tdu.head
+            and tdu.identifier == Id.TYPED
+            and tdu.metadata is not None
+            and can_use_type_of_target(declared, tdu.metadata)
+        ):
+            # The element has exactly the declared type: its metadata is implied. A tensor
+            # qualifies only when the declaration fixes every size (docs/tensor-type.md,
+            # "Inside other values"); ``match_type`` compares tensor descriptors shape included.
+            parts.append(compose_tdu(Id.TYPE_OF_TARGET, tdu.composed[tdu.content_offset :]))
+        elif previous is not None and not tdu.head and tdu.match_type(previous):
             parts.append(compose_tdu(Id.TYPE_CONTINUATION, tdu.composed[tdu.content_offset :]))
         else:
             parts.append(tdu.composed)
-        previous = tdu
-    return _make(identifier, b"".join(parts))
+        previous = None if tdu.head else tdu
+    return b"".join(parts)
 
 
 _GVWIE: dict[int, tuple[GroupCodec, int]] = {
@@ -494,23 +640,7 @@ def _compose_typed_array(values: Sequence[Any], element: Tru, depth: int) -> byt
     if _is_packed_float(element):
         return _pack_floats(values, element)
 
-    parts: list[bytes] = []
-    previous: _Tdu | None = None
-    for value in values:
-        tdu = _compose_typed_element(value, element, depth)
-        if (
-            tdu.identifier == Id.TYPED
-            and tdu.metadata is not None
-            and can_use_type_of_target(element, tdu.metadata)
-        ):
-            # The element has exactly the declared type: its metadata is implied.
-            parts.append(compose_tdu(Id.TYPE_OF_TARGET, tdu.composed[tdu.content_offset :]))
-        elif previous is not None and tdu.match_type(previous):
-            parts.append(compose_tdu(Id.TYPE_CONTINUATION, tdu.composed[tdu.content_offset :]))
-        else:
-            parts.append(tdu.composed)
-        previous = tdu
-    return b"".join(parts)
+    return _join([_compose_typed_element(value, element, depth) for value in values], element)
 
 
 def _compose_typed_map(value: TypedMap, depth: int) -> _Tdu:
@@ -525,8 +655,10 @@ def _compose_typed_tuple(value: TypedTuple, depth: int) -> _Tdu:
     parts: list[bytes] = []
     for target, item in zip(value.elements, value.values, strict=True):
         tdu = _compose_tdu(item, depth + 1)
+        # A head is written in full, even where the declared element fixes every size.
         if (
-            tdu.identifier == Id.TYPED
+            not tdu.head
+            and tdu.identifier == Id.TYPED
             and tdu.metadata is not None
             and can_use_type_of_target(target, tdu.metadata)
         ):
@@ -783,16 +915,25 @@ def _parse_typed_map(
 
 
 def _parse_typed_tuple(
-    tdu: ParsedTdu, sub_types: Sequence[Tru], depth: int, lim: _Limits
+    tdu: ParsedTdu,
+    sub_types: Sequence[Tru],
+    depth: int,
+    lim: _Limits,
+    on_head: HeadReader | None = None,
 ) -> tuple[Any, ...]:
     results: list[Any] = []
     offset = tdu.payload_offset
     ends = offset + tdu.payload_length
-    for sub_type in sub_types:
+    for at, sub_type in enumerate(sub_types):
         current = _parse_child(tdu.data, offset, ends, lim)
-        if current.identifier == Id.TYPE_OF_TARGET:
-            _implied_typed(current, sub_type)
-        results.append(_parse_tdu(current, depth + 1, lim))
+        # As for the fields of a record: a head in its complete typed form only.
+        head = try_read_head(current) if on_head is not None else None
+        if on_head is not None and head is not None:
+            results.append(on_head(head, at))
+        else:
+            if current.identifier == Id.TYPE_OF_TARGET:
+                _implied_typed(current, sub_type)
+            results.append(_parse_tdu(current, depth + 1, lim))
         offset += current.total_length
     return tuple(results)
 
@@ -808,6 +949,11 @@ def _parse_tensor(tdu: ParsedTdu, tru: TruTensor, lim: _Limits) -> Any:
             f"received {tru}."
         )
     length = tru.content_length
+    # A head (docs/tensor-large.md, "Head") outside the positions that read one is a value that
+    # cannot be decoded: a parse error, whatever its size (docs/tensor-arguments.md, "Where a
+    # head is valid"), and never a reason to refuse it as too large.
+    if tdu.payload_length == 0 and length > 0:
+        raise ParserError(f"{tru} requires {length} content bytes; none follow the descriptor.")
     ensure_allocation(length, lim.allocation, "tensor")
     if tdu.payload_length != length:
         raise ParserError(
@@ -852,23 +998,36 @@ def _parse_defined(tdu: ParsedTdu, tru: TruTypeDef, depth: int, lim: _Limits) ->
     return _parse_record(tdu, definition, depth, lim)
 
 
-def _parse_record(tdu: ParsedTdu, definition: TypeDefinition, depth: int, lim: _Limits) -> Any:
+def _parse_record(
+    tdu: ParsedTdu,
+    definition: TypeDefinition,
+    depth: int,
+    lim: _Limits,
+    on_head: HeadReader | None = None,
+) -> Any:
     ensure_collection_count(len(definition.properties), lim.items)
     offset = tdu.payload_offset
     ends = offset + tdu.payload_length
     values: list[Any] = []
     previous: ParsedTdu | None = None
-    for prop in definition.properties:
+    for at, prop in enumerate(definition.properties):
         current = _parse_child(tdu.data, offset, ends, lim)
-        if current.identifier == Id.TYPE_CONTINUATION and previous is not None:
-            _inherit(current, previous)
-        elif current.identifier == Id.TYPE_OF_TARGET:
-            if prop.value_type is None:
-                raise ParserError(
-                    f"Property '{prop.name}' has no declared type for an implied value."
-                )
-            _implied_typed(current, prop.value_type)
-        values.append(_parse_tdu(current, depth + 1, lim))
+        # A field of a record in a position that leases (docs/tensor-arguments.md) may be a
+        # head, in its complete typed form only: it is read before a short form takes another's
+        # type.
+        head = try_read_head(current) if on_head is not None else None
+        if on_head is not None and head is not None:
+            values.append(on_head(head, at))
+        else:
+            if current.identifier == Id.TYPE_CONTINUATION and previous is not None:
+                _inherit(current, previous)
+            elif current.identifier == Id.TYPE_OF_TARGET:
+                if prop.value_type is None:
+                    raise ParserError(
+                        f"Property '{prop.name}' has no declared type for an implied value."
+                    )
+                _implied_typed(current, prop.value_type)
+            values.append(_parse_tdu(current, depth + 1, lim))
         offset += current.total_length
         previous = current
     if offset != ends:
@@ -998,6 +1157,41 @@ def parse_state_with_length(
     if head is not None:
         return head, tdu.total_length
     return _parse_tdu(tdu, 0, lim), tdu.total_length
+
+
+#: What a reader does with a head it finds where a head may be: ``member`` is the field of the
+#: record or the element of the tuple that holds it, or ``None`` when the head is the item
+#: itself. What it returns stands in the decoded value where the head was.
+HeadReader = Callable[[TensorHead, int | None], Any]
+
+
+def _parse_leased_item(
+    current: ParsedTdu,
+    previous: ParsedTdu | None,
+    depth: int,
+    lim: _Limits,
+    on_head: HeadReader,
+) -> Any:
+    """Decode one item where a leased value may be (docs/tensor-arguments.md, "Where a head is
+    valid"): an argument of a call, or the value of a ``Leased`` reply. The item may be a head;
+    a record or a tuple may hold heads as fields or elements, one level down and no deeper.
+    Anything else, and everything inside, is decoded as :func:`_parse_tdu` decodes it, which
+    never reads a head. A head is recognized only in its complete typed form, so ``current`` is
+    looked at before a ``TypeContinuation`` takes the type of ``previous``."""
+    head = try_read_head(current)
+    if head is not None:
+        return on_head(head, None)
+    if current.identifier == Id.TYPE_CONTINUATION and previous is not None:
+        _inherit(current, previous)
+    if current.tdu_class == TduClass.TYPED and current.identifier == Id.TYPED:
+        tru = current.metadata
+        if isinstance(tru, TruTypeDef) and not tru.remote and lim.types is not None:
+            definition = lim.types.by_id(tru.type_id)
+            if definition.kind == TypeDefKind.RECORD:
+                return _parse_record(current, definition, depth, lim, on_head)
+        elif isinstance(tru, TruComposite) and tru.identifier in TUPLE_IDENTIFIERS.values():
+            return _parse_typed_tuple(current, tru.sub_types, depth, lim, on_head)
+    return _parse_tdu(current, depth, lim)
 
 
 class UndecodableValue:

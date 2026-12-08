@@ -31,6 +31,8 @@ class EpPacketRequest(enum.IntEnum):
     SET_PROPERTY_REGION = 0x5
     #: Read a part of a tensor property: resource, index, offset, size.
     GET_PROPERTY_REGION = 0x6
+    #: Read a part of a leased tensor: lease id, offset, size (docs/tensor-arguments.md).
+    GET_LEASE_REGION = 0x7
     # Inquire
     TYPEDEF_IDS_BY_NAMES = 0x8  # request: list of names, reply: list of ids
     TYPEDEF_BY_ID = 0x9
@@ -65,6 +67,9 @@ class EpPacketReply(enum.IntEnum):
     COMPLETED = 0x0
     PROPAGATED = 0x1
     STREAM = 0x2
+    #: Ends a call whose result holds a leased tensor: ``[Value, Leases]``
+    #: (docs/tensor-arguments.md).
+    LEASED = 0x3
     # Error
     PERMISSION_ERROR = 0x4
     EXECUTION_ERROR = 0x5
@@ -87,6 +92,8 @@ class EpPacketNotification(enum.IntEnum):
     RESOURCE_REASSIGNED = 0x9
     RESOURCE_MOVED = 0xA
     SYSTEM_FAILURE = 0xB
+    #: Leases that end, and why: ``[Leases, Code]`` (docs/tensor-arguments.md).
+    LEASE_ENDED = 0xC
 
 
 class EpAuthPacketCommand(enum.IntEnum):

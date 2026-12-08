@@ -25,12 +25,16 @@ from esiur.data import (
     TypedTuple,
     TypeRegistry,
     as_tensor,
+    bfloat16_bits,
+    bfloat16_from_float32_bits,
+    bfloat16_value,
     compose,
     is_tensor,
     parse,
     set_numpy_mapping,
     t,
 )
+from esiur.data import tensor as tensor_module
 from esiur.data.tensor import describe_tensor_mismatch, dtype_name
 
 
@@ -97,6 +101,41 @@ def test_float16_is_an_element_type_only() -> None:
     assert Tru.parse(bytes.fromhex("4918ff"))[0] == t.tensor(t.f16)
 
 
+@pytest.mark.parametrize(
+    "wire",
+    [
+        "19",  # a value of its own
+        "99",  # nullable
+        "4819",  # the element of a typed list
+        "511219",  # the value of a typed map
+        "501909",  # inside a tuple
+    ],
+)
+def test_bfloat16_is_rejected_outside_a_tensor(wire: str) -> None:
+    with pytest.raises(ParserError) as refused:
+        Tru.parse(bytes.fromhex(wire))
+    assert str(refused.value) == "BFloat16 is valid only as the element type of a tensor."
+
+
+def test_bfloat16_is_an_element_type_only() -> None:
+    message = "BFloat16 is valid only as the element type of a tensor."
+    for build in (
+        lambda: compose(t.bf16),
+        lambda: compose(TypedList(t.bf16, [])),
+        lambda: compose(TypedMap(t.i32, t.bf16, [])),
+        lambda: compose(TypedTuple([t.bf16, t.i32], (1.0, 1))),
+    ):
+        with pytest.raises(ValueError) as refused:
+            build()
+        assert str(refused.value) == message
+    assert str(t.bf16) == "BFloat16" and TruIdentifier.BFLOAT16 == 0x19
+    assert Tru.parse(bytes.fromhex("4919ff"))[0] == t.tensor(t.bf16)
+    # The check is shared with Float16, which keeps its own name.
+    with pytest.raises(ValueError) as refused:
+        compose(t.f16)
+    assert str(refused.value) == "Float16 is valid only as the element type of a tensor."
+
+
 def test_a_tensor_counts_two_levels_of_type_metadata() -> None:
     wire = bytes.fromhex("490a00")
     assert Tru.parse(wire, maximum_depth=2)[0] == t.tensor(t.f32, ())
@@ -154,6 +193,7 @@ def test_every_element_type_round_trips() -> None:
         (t.u64, [0, 2**64 - 1]),
         (t.i64, [-(2**63), 2**63 - 1]),
         (t.f16, [0.5, -2.0, math.inf]),
+        (t.bf16, [0.5, -2.0, math.inf]),
         (t.f32, [0.5, -2.0, math.inf]),
         (t.f64, [0.1, -2.0, -math.inf]),
     ]
@@ -293,6 +333,159 @@ def test_the_sentence_for_a_tensor_a_declaration_does_not_accept() -> None:
     assert describe_tensor_mismatch(t.string, wrong) is None
 
 
+# ---- bfloat16 --------------------------------------------------------------------------------
+
+
+def _float32(bits: int) -> float:
+    value: float = struct.unpack("<f", struct.pack("<I", bits))[0]
+    return value
+
+
+def _is_nan_bits(bits: int) -> bool:
+    return bits & 0x7F80 == 0x7F80 and bits & 0x7F != 0
+
+
+def test_every_bfloat16_bit_pattern_round_trips_through_its_value() -> None:
+    for bits in range(0x10000):
+        value = bfloat16_value(bits)
+        # Widening is exact: the bits shifted left by 16.
+        assert struct.pack("<f", value) == struct.pack("<I", bits << 16) or math.isnan(value)
+        assert bfloat16_from_float32_bits(bits << 16) == bits
+        if _is_nan_bits(bits):
+            assert math.isnan(value)
+            # The payload survives; widening to a Python float may quiet a signalling NaN.
+            assert bfloat16_bits(value) in (bits, bits | 0x40), hex(bits)
+        else:
+            assert bfloat16_bits(value) == bits, hex(bits)
+
+
+def test_bfloat16_midpoints_round_to_even_and_round_once() -> None:
+    for low in range(0x7F7F):
+        for sign in (0, 0x8000):
+            below, above = bfloat16_value(sign | low), bfloat16_value(sign | (low + 1))
+            midpoint = (below + above) / 2  # exact in binary64
+            even = low if low % 2 == 0 else low + 1
+            assert bfloat16_bits(midpoint) == sign | even, hex(sign | low)
+            # Off the midpoint by less than binary32 can tell: rounding through Float32 would
+            # land on the midpoint.
+            outward = math.nextafter(midpoint, math.copysign(math.inf, midpoint))
+            inward = math.nextafter(midpoint, 0.0)
+            assert bfloat16_bits(outward) == sign | (low + 1)
+            assert bfloat16_bits(inward) == sign | low
+
+
+@pytest.mark.parametrize(
+    ("value", "bits"),
+    [
+        (1.0, 0x3F80),
+        (-2.0, 0xC000),
+        (-0.0, 0x8000),
+        (0.0, 0x0000),
+        (math.inf, 0x7F80),
+        (-math.inf, 0xFF80),
+        (math.nan, 0x7FC0),
+        (-math.nan, 0xFFC0),
+        # A NaN keeps its sign and the top 7 bits of its fraction, the lowest set if those are 0.
+        (struct.unpack("<d", struct.pack("<Q", 0xFFFA000000000000))[0], 0xFFD0),
+        (struct.unpack("<d", struct.pack("<Q", 0x7FF4000000000000))[0], 0x7FA0),
+        (struct.unpack("<d", struct.pack("<Q", 0x7FF0000000000001))[0], 0x7F81),
+        # 2^128 - 2^119, halfway between the largest finite value and 2^128, and just below.
+        (math.ldexp(1, 128) - math.ldexp(1, 119), 0x7F80),
+        (-(math.ldexp(1, 128) - math.ldexp(1, 119)), 0xFF80),
+        (math.nextafter(math.ldexp(1, 128) - math.ldexp(1, 119), 0), 0x7F7F),
+        (_float32(0x7F7FFFFF), 0x7F80),  # the largest Float32 is beyond the largest bfloat16
+        (1e39, 0x7F80),
+        (10**400, 0x7F80),  # an int beyond binary64
+        (-(10**400), 0xFF80),
+        # Subnormals, in units of 2^-133.
+        (math.ldexp(1, -133), 0x0001),
+        (math.ldexp(1, -134), 0x0000),  # a tie, to the even zero
+        (math.nextafter(math.ldexp(1, -134), 1), 0x0001),
+        (math.ldexp(3, -134), 0x0002),  # a tie, to the even 2
+        (-1e-45, 0x8000),
+        (math.nextafter(math.ldexp(1, -126), 0), 0x0080),  # rounds up to the smallest normal
+        (5e-324, 0x0000),
+        (1, 0x3F80),
+        (True, 0x3F80),
+    ],
+)
+def test_bfloat16_bits_of_special_values(value: float, bits: int) -> None:
+    assert bfloat16_bits(value) == bits
+
+
+@pytest.mark.parametrize(
+    ("single", "bits"),
+    [
+        (0x3F808000, 0x3F80),  # a tie, to even
+        (0x3F818000, 0x3F82),  # a tie, to even
+        (0x3F808001, 0x3F81),
+        (0x3F807FFF, 0x3F80),
+        (0x7F7FFFFF, 0x7F80),  # rounds up to infinity
+        (0xFF7F8000, 0xFF80),
+        (0x7F800000, 0x7F80),
+        (0x80000000, 0x8000),
+        (0x00008000, 0x0000),
+        (0x00018000, 0x0002),
+        # A NaN keeps its sign and the top seven bits of its payload, and stays a NaN.
+        (0x7FC12345, 0x7FC1),
+        (0xFFA00001, 0xFFA0),
+        (0x7F800001, 0x7F81),
+        (0xFF80FFFF, 0xFF81),
+    ],
+)
+def test_bfloat16_from_float32_bits(single: int, bits: int) -> None:
+    assert bfloat16_from_float32_bits(single) == bits
+
+
+def test_bfloat16_conversions_refuse_what_is_not_a_number_or_a_pattern() -> None:
+    with pytest.raises(TypeError):
+        bfloat16_bits("1.0")  # type: ignore[arg-type]
+    for bits in (-1, 0x10000):
+        with pytest.raises(ValueError, match="not a bfloat16 bit pattern"):
+            bfloat16_value(bits)
+    with pytest.raises(ValueError, match="not a binary32 bit pattern"):
+        bfloat16_from_float32_bits(1 << 32)
+    with pytest.raises(ValueError, match="The values are not all BFloat16 elements"):
+        Tensor.from_values(t.bf16, (1,), ["1.0"])
+
+
+def test_a_bfloat16_tensor_round_trips_with_its_bits() -> None:
+    values = [1.0, -2.0, 0.5, math.inf, -0.0, math.ldexp(1, -133)]
+    tensor = Tensor.from_values(t.bf16, (2, 3), values)
+    wire = compose(tensor)
+    # The descriptor of docs/tensor-bfloat16.md; 1.0 is 80 3F.
+    assert wire[2:13] == bytes.fromhex("4919020200000003000000")
+    assert wire[13:15] == bytes.fromhex("803f")
+    back = parse(wire)
+    assert isinstance(back, Tensor) and back == tensor
+    assert back.element == TruIdentifier.BFLOAT16 and back.element_size == 2
+    assert str(back) == "Tensor<BFloat16>[2,3]" and dtype_name(back.element) == "bfloat16"
+    assert back.values() == values
+    assert math.copysign(1, back.values()[4]) == -1
+    assert back.tolist() == [values[:3], values[3:]]
+    assert Tensor.parse(tensor.compose()) == tensor
+
+    # Bit patterns travel unchanged: a NaN payload, both infinities, -0 and a subnormal.
+    specials = bytes.fromhex("c57f807f80ff00800100")
+    received = parse(compose(Tensor(t.bf16, (5,), specials)))
+    assert bytes(received.data) == specials and received.element == TruIdentifier.BFLOAT16
+
+
+def test_a_bfloat16_tensor_never_becomes_another_element_type() -> None:
+    whole = Tensor.from_values(t.bf16, (2, 2), [1, 2, 3, 4])
+    region = whole.copy_region((1, 0), (1, 2))
+    assert region.element == TruIdentifier.BFLOAT16 and region.values() == [3, 4]
+    whole.assign_region(TensorRegion((0, 0), Tensor.from_values(t.bf16, (1, 2), [5, 6])))
+    assert whole.values() == [5, 6, 3, 4]
+    same_bits = Tensor(t.u16, (1, 2), bytes(whole.copy_region((0, 0), (1, 2)).data))
+    with pytest.raises(TypeError, match="cannot take a region of UInt16"):
+        whole.assign_region(TensorRegion((0, 0), same_bits))
+    assert describe_tensor_mismatch(t.tensor(t.bf16), same_bits) == (
+        "is declared Tensor<BFloat16> and cannot hold Tensor<UInt16>[1,2]."
+    )
+    assert describe_tensor_mismatch(t.tensor(t.u16), whole) is not None
+
+
 # ---- NumPy -----------------------------------------------------------------------------------
 
 
@@ -338,6 +531,58 @@ def test_numpy_arrays_that_are_not_contiguous_or_little_endian() -> None:
     strided = numpy.arange(24, dtype=numpy.int32).reshape(3, 8)[:, ::2]
     assert compose(column_major) == compose(base) == compose(big_endian)
     assert parse(compose(strided)).tolist() == strided.tolist()
+
+
+def test_a_bfloat16_tensor_without_ml_dtypes_stays_a_tensor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    numpy = pytest.importorskip("numpy")
+    monkeypatch.setattr(tensor_module, "_ml_dtypes", lambda: None)
+    tensor = Tensor.from_values(t.bf16, (2,), [1.5, -2])
+    for mapping in (None, True):
+        set_numpy_mapping(mapping)
+        back = parse(compose(tensor))
+        # Never a uint16 array, which would read back as integers and be sent as UInt16.
+        assert isinstance(back, Tensor) and back.element == TruIdentifier.BFLOAT16
+        assert back.values() == [1.5, -2]
+        # Other element types still map to NumPy.
+        assert isinstance(parse(compose(sample())), numpy.ndarray)
+    with pytest.raises(ImportError, match="ml_dtypes"):
+        tensor.to_numpy()
+
+
+def test_bfloat16_ndarrays_with_ml_dtypes() -> None:
+    numpy = pytest.importorskip("numpy")
+    ml_dtypes = pytest.importorskip("ml_dtypes")
+    set_numpy_mapping(None)
+    bits = [0x3F80, 0xC000, 0x7FC5, 0x0001, 0x8000, 0x7F7F]
+    array = numpy.array(bits, dtype=numpy.uint16).view(ml_dtypes.bfloat16).reshape(2, 3)
+    tensor = Tensor(t.bf16, (2, 3), struct.pack("<6H", *bits))
+
+    assert is_tensor(array) and compose(array) == compose(tensor)
+    shared = as_tensor(array)
+    assert shared is not None and shared.element == TruIdentifier.BFLOAT16
+    assert dtype_name(shared.element) == "bfloat16"
+
+    back = parse(compose(tensor))
+    assert isinstance(back, numpy.ndarray) and back.dtype == ml_dtypes.bfloat16
+    assert back.shape == (2, 3) and not back.flags.writeable
+    assert back.view(numpy.uint16).reshape(-1).tolist() == bits  # the NaN payload too
+    assert back[0, 0] == 1 and back[0, 1] == -2
+
+    # Not contiguous, and rank 0.
+    strided = array[:, ::2]
+    assert parse(compose(strided)).view(numpy.uint16).tolist() == [[0x3F80, 0x7FC5]] + [
+        [0x0001, 0x7F7F]
+    ]
+    scalar = numpy.array(0.5, dtype=ml_dtypes.bfloat16)
+    assert parse(compose(scalar)).shape == () and compose(scalar)[-2:] == bytes.fromhex("003f")
+
+    # Narrowing in NumPy agrees with this library, for numbers that are not NaN.
+    singles = numpy.random.default_rng(7).integers(0, 2**32, 50_000, dtype=numpy.uint32)
+    singles = singles[~numpy.isnan(singles.view(numpy.float32))]
+    narrowed = singles.view(numpy.float32).astype(ml_dtypes.bfloat16).view(numpy.uint16)
+    assert narrowed.tolist() == [bfloat16_from_float32_bits(int(s)) for s in singles]
 
 
 def test_a_numpy_float_array_packs_into_a_float_list() -> None:

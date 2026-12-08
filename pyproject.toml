@@ -35,7 +35,9 @@ Issues = "https://github.com/esiur/esiur-python/issues"
 websockets = ["websockets>=13"]
 crypto = ["cryptography>=42"]
 numpy = ["numpy>=1.24"]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5", "mypy>=1.10", "websockets>=13", "cryptography>=42", "numpy>=1.24"]
+# bfloat16 for NumPy: a BFloat16 tensor becomes an ndarray of ml_dtypes.bfloat16.
+ml = ["ml_dtypes>=0.4"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5", "mypy>=1.10", "websockets>=13", "cryptography>=42", "numpy>=1.24", "ml_dtypes>=0.4"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/esiur"]

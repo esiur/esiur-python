@@ -1312,14 +1312,15 @@ async def test_the_node_answers_the_request_bytes_of_esiur_dotnet_with_its_reply
 async def test_an_unknown_request_code_is_answered_with_not_supported() -> None:
     cluster = await Cluster.start()
     try:
-        # 0x07 is no request of the protocol; a node and a pure client both say so.
+        # 0x16 is no request of the protocol (0x07 is GetLeaseRegion); a node and a pure client
+        # both say so.
         for asking in (cluster.client, cluster.server):
             assert asking is not None
             with pytest.raises(AsyncException) as unknown:
-                await asyncio.wait_for(asking.send_request(0x07, 1), 5)
+                await asyncio.wait_for(asking.send_request(0x16, 1), 5)
             assert unknown.value.type == ErrorType.MANAGEMENT
             assert unknown.value.code == ExceptionCode.NOT_SUPPORTED
-            assert unknown.value.message == "Request 0x07 is not supported."
+            assert unknown.value.message == "Request 0x16 is not supported."
 
         # Python has no reattach: the request is known, and answered as not implemented.
         with pytest.raises(AsyncException) as reattach:

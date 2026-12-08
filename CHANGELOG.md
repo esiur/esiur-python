@@ -1,5 +1,54 @@
 # Release notes
 
+## Unreleased
+
+- **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md` of esiur-dotnet). A new element type,
+  TRU `0x19`, two bytes: the upper half of a `Float32` bit pattern, carried unchanged. `t.bf16` is
+  the descriptor; `bfloat16_bits`, `bfloat16_value` and `bfloat16_from_float32_bits` convert
+  (round to nearest even, once), and `Tensor.from_values` / `values()` take and give floats. Under
+  the NumPy mapping a received tensor is an `ndarray` of `ml_dtypes.bfloat16` when `ml_dtypes` is
+  installed (the new extra `pip install esiur[ml]`) and stays a `Tensor` otherwise, never a
+  `uint16` array. Like `Float16` it is valid only as a tensor element; its `dtype` name is
+  `bfloat16`. Part of the protocol version 2 baseline: a peer from an earlier preview, such as
+  0.2.0b1, rejects it.
+- **Tensors above the limits as arguments and return values** (`docs/tensor-arguments.md` of
+  esiur-dotnet). A tensor argument or return value that the peer's limits refuse, or that passes
+  `inline_tensor_limit`, travels as a head and is served by a *lease*: the receiver reads it in
+  chunks with the new request `GetLeaseRegion` (0x7), and either side ends it with the new
+  notification `LeaseEnded` (0xC). A result that holds a head is answered with the new ending
+  reply `Leased` (0x3). New exception codes `LEASE_NOT_FOUND` (48) and `TRANSFER_FAILED` (49). A
+  head may be an argument, the result, or a field or element of a record or tuple that is one;
+  anywhere else it is answered `PARSE_ERROR` and never closes the connection.
+- **Call requests.** `InvokeFunction` and `StaticCall` end in a new item, `Leases`: the lease ids
+  of the heads in the arguments, or `Null`. The arguments are a positional list or a
+  `TypedMap<UInt8, Dynamic>` by argument index, which a node now reads too (`call_with` and
+  `invoke_with` send it from a mapping); a bare value or a dynamic `Map` is answered
+  `PARSE_ERROR`. A caller checks the peer's allocation limit as well as its packet limit, and an
+  inline argument above the allocation limit is answered `PARSER_LIMIT_EXCEEDED` instead of
+  `PARSE_ERROR`.
+- **Loading and handles.** A node loads leased arguments before the function runs, and a caller
+  loads a leased result, both in chunks within `lease_read_window`. The handle API takes the lease
+  instead: a parameter annotated `TensorLease`, `connection.invoke_leased`,
+  `static_call_leased`, `EpResource.call_leased`, or `leased=True`. `esiur.net.TensorLease` has
+  `lease_id`, `head`, `get_region(offset, size)`, `load(on_progress=None)` and `release()`, and is
+  a context manager (`with` or `async with`); a handle sent back to its owner moves no elements.
+  `@function(maximum_bytes={"name": n})` refuses a larger leased argument before any read. A pure
+  client with no warehouse serves the leases of its arguments.
+- **Settings**, keyword arguments and attributes of the connection: `maximum_argument_load`,
+  `maximum_result_load` and `maximum_leased_bytes` (256 MiB each), `maximum_leases` (1024),
+  `lease_idle_timeout` (60 s), `maximum_pending_lease_reads` (64), `lease_copies` (False),
+  `lease_read_window` (4) and `lease_stall_timeout` (30 s); `Warehouse.maximum_leased_bytes` (0)
+  bounds the process. 0 is no bound, or never for a timeout. `inline_tensor_limit` is a setting of
+  every connection; a server's value is the default of its connections, and a client sets its own.
+- **Events above the limits are refused on the sender.** An event argument the peer's limits
+  refuse skips that connection, is reported to `on_event_refused` and counted in
+  `refused_events`; the other subscribers receive it and the receiver no longer closes the
+  connection.
+- **Breaking for previews.** Calls do not cross between this release and an earlier preview such
+  as 0.2.0b1: a node of this release answers a call request without `Leases` with `PARSE_ERROR`,
+  and an earlier preview answers a leased argument with `PARSE_ERROR`, fails a `Leased` reply and
+  answers `GetLeaseRegion` with `NotSupported`.
+
 ## 0.2.0b1
 
 Tensor values and region updates, as designed in `docs/tensor-type.md` of esiur-dotnet. This

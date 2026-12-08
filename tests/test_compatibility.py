@@ -241,7 +241,7 @@ async def test_an_unknown_request_is_answered_with_or_without_a_value() -> None:
     client, _ = await handshake()
     for arguments in ((), (1,), (1, "two")):
         with pytest.raises(AsyncException) as unknown:
-            await asyncio.wait_for(client.send_request(0x07, *arguments), 2)
+            await asyncio.wait_for(client.send_request(0x16, *arguments), 2)
         assert unknown.value.type == ErrorType.MANAGEMENT
         assert unknown.value.code == ExceptionCode.NOT_SUPPORTED
 
