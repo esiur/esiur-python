@@ -18,6 +18,7 @@ from esiur.data import ParserError, TypeDefKind, TypedTuple, TypeRegistry
 from esiur.data.lease_ref import LeaseRef
 from esiur.data.tensor import is_tensor
 from esiur.data.tru import TUPLE_IDENTIFIERS, Tru, TruComposite, TruTypeDef
+from esiur.data.wellknown import well_known_by_id, well_known_definition_of
 
 from .leases import TensorLease
 
@@ -79,7 +80,11 @@ def lease_positions(value: Any, registry: TypeRegistry | None) -> LeasePositions
 
         return LeasePositions(present, rebuild_tuple, value)
 
-    definition = registry.definition_of(value) if registry is not None else None
+    # A well-known record (docs/tensor-quantized.md) has its definition built in, with or
+    # without a registry.
+    definition = well_known_definition_of(value)
+    if definition is None and registry is not None:
+        definition = registry.definition_of(value)
     if definition is not None and definition.kind == TypeDefKind.RECORD:
         fields = [
             (prop.name, LeaseSlot(field_value) if is_leasable(field_value) else None)
@@ -174,6 +179,9 @@ def place_of_head(start: str, declared: Tru | None, member: int | None, registry
 
 
 def _record_definition(declared: TruTypeDef, registry: Any) -> Any:
+    well_known = well_known_by_id(declared.type_id)
+    if well_known is not None:
+        return well_known
     if registry is None or declared.remote:
         return None
     try:

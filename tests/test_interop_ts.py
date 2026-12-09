@@ -14,11 +14,22 @@ from datetime import datetime, timezone
 from typing import Any
 
 import pytest
+from hosted_types import (
+    BROKEN,
+    E4M3_VALUES,
+    E5M2_VALUES,
+    broken,
+    fp8_record,
+    per_channel,
+    unchecked,
+)
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
 from esiur.data import (
     LeaseErrors,
     LeaseRef,
+    QuantizedTensor,
+    QuantizedTensorError,
     Tensor,
     TensorHead,
     TypedList,
@@ -31,6 +42,7 @@ from esiur.data import (
 )
 from esiur.data import TduIdentifier as Id
 from esiur.data.leases import compose_lease_ended, region_request_tail
+from esiur.data.tru import is_well_known_id
 from esiur.net import EpConnection, TensorLease
 from esiur.net.packets import (
     EpAuthPacketHeader,
@@ -391,3 +403,134 @@ async def refusal(call: Any) -> AsyncException:
     with pytest.raises(AsyncException) as error:
         await call
     return error.value
+
+
+# ---- FP8 tensors and Esiur.QuantizedTensor (docs/tensor-quantized.md, "Live exchange") ---------
+
+
+def _bytes_of(value: Any) -> list[int]:
+    tensor = as_tensor(value)
+    assert tensor is not None, f"{value!r} is no tensor"
+    return list(tensor.to_bytes())
+
+
+def _floats_of(value: Any) -> list[float]:
+    tensor = as_tensor(value)
+    assert tensor is not None, f"{value!r} is no tensor"
+    return [float(item) for item in tensor.values()]
+
+
+async def test_a_python_client_with_no_registry_reads_fp8_and_quantized_properties_of_ts(
+    ts_server: dict[str, Any],
+) -> None:
+    # The interop milestone: a record defined by the other side, decoded by a client with no
+    # registry of its own; the well-known definition needs no fetch.
+    async with await EpConnection.connect(url(ts_server)) as client:
+        assert client.registry is None and client.warehouse is None
+        quantizer = await client.get("sys/quantizer")
+        activations = as_tensor(quantizer.activations)
+        assert activations is not None
+        assert (activations.element, activations.shape) == (t.f8e4m3.identifier, (2, 2))
+        assert _bytes_of(activations) == [0x38, 0xC0, 0x30, 0x7E]
+        gradients = as_tensor(quantizer.gradients)
+        assert gradients is not None and gradients.element == t.f8e5m2.identifier
+        assert _bytes_of(gradients) == [0x3C, 0x7C, 0x7E]
+        weights = quantizer.weights
+        assert isinstance(weights, QuantizedTensor)
+        assert weights.Axis is None and weights.ZeroPoint is None
+        assert (weights.BlockSize, weights.Packing, weights.Width) == (0, 0, 0)
+        assert as_tensor(weights.Values).element == t.f8e4m3.identifier  # type: ignore[union-attr]
+        assert _bytes_of(weights.Values) == E4M3_VALUES
+        assert _floats_of(weights.Scale) == [0.5]
+        weights.validate()
+        # The resource's type was fetched; the record's never was.
+        assert not any(is_well_known_id(type_id) for type_id in client._typedefs)
+
+
+@pytest.mark.parametrize(
+    ("element", "values"),
+    [(t.f8e4m3, E4M3_VALUES), (t.f8e5m2, E5M2_VALUES)],
+    ids=["Float8E4M3", "Float8E5M2"],
+)
+async def test_a_ts_function_negates_fp8_values_of_a_python_record(
+    ts_server: dict[str, Any], element: Any, values: list[int]
+) -> None:
+    async with await EpConnection.connect(url(ts_server)) as client:
+        quantizer = await client.get("sys/quantizer")
+        result = await asyncio.wait_for(quantizer.negate(fp8_record(element, values)), 10)
+        assert isinstance(result, QuantizedTensor)
+        assert as_tensor(result.Values).element == element.identifier  # type: ignore[union-attr]
+        # 1, NaN, -0, the largest finite value and the smallest subnormal, signs changed.
+        assert _bytes_of(result.Values) == [byte ^ 0x80 for byte in values]
+        assert _floats_of(result.Scale) == [1.0]
+        assert result.Axis is None and result.ZeroPoint is None
+
+
+async def test_per_channel_int8_values_are_leased_to_ts_and_back(
+    ts_server: dict[str, Any],
+) -> None:
+    # 8 KiB of values: above this client's inline limit (position 6) and the node's (position 8).
+    async with await EpConnection.connect(url(ts_server), inline_tensor_limit=1024) as client:
+        reads: list[Any] = []
+        serve_read = client.leases.serve_read
+
+        def counted(callback_id: int, tdu: Any) -> None:
+            reads.append(callback_id)
+            serve_read(callback_id, tdu)
+
+        client.leases.serve_read = counted  # type: ignore[method-assign]
+        quantizer = await client.get("sys/quantizer")
+        record = per_channel(128, 64)
+        result = await asyncio.wait_for(quantizer.negate(record), 20)
+        assert reads, "the node read the leased Values"
+        assert result.Axis == 0
+        assert as_tensor(result.Values).element == t.i8.identifier  # type: ignore[union-attr]
+        assert _bytes_of(result.Values) == _bytes_of(record.Values)
+        assert _floats_of(result.Scale) == [
+            float(Tensor.from_values(t.f32, (), [2 * v]).values()[0])
+            for v in _floats_of(record.Scale)
+        ]
+
+        # The handle API: the record with a TensorLease in its leased field, which from_leased
+        # loads.
+        negate = quantizer.typedef.find_function("negate").index  # type: ignore[union-attr]
+        leased = await asyncio.wait_for(
+            client.invoke_leased(quantizer.instance_id, negate, record), 20
+        )
+        assert isinstance(leased, QuantizedTensor)
+        assert isinstance(leased.Values, TensorLease)
+        assert leased.Values.head == TensorHead(t.i8, (128, 64))
+        whole = await asyncio.wait_for(QuantizedTensor.from_leased(leased), 20)
+        assert _bytes_of(whole.Values) == _bytes_of(record.Values)
+        leased.Values.release()
+        for _ in range(100):
+            if client.leases.owned_count == client.leases.held_count == 0:
+                break
+            await asyncio.sleep(0.02)
+        assert client.leases.owned_count == client.leases.held_count == 0
+
+
+async def test_a_record_that_breaks_the_rules_is_refused_by_ts_and_by_python_with_one_message(
+    ts_server: dict[str, Any],
+) -> None:
+    async with await EpConnection.connect(url(ts_server)) as client:
+        quantizer = await client.get("sys/quantizer")
+        received = await quantizer.receivedCount()
+        # On send, here.
+        with pytest.raises(QuantizedTensorError, match="Width` must be 0 without a packing"):
+            quantizer.negate(broken())
+        # On receipt, by the esiur-ts node, with the same message.
+        error = await asyncio.wait_for(refusal(quantizer.negate(unchecked(broken()))), 10)
+        assert (error.type, error.code, error.message) == (
+            ErrorType.EXCEPTION,
+            ExceptionCode.RUNTIME_EXCEPTION,
+            BROKEN,
+        )
+        assert await quantizer.receivedCount() == received
+        # A reply the esiur-ts node sends unchecked, refused here on receipt.
+        error = await asyncio.wait_for(refusal(quantizer.broken()), 10)
+        assert (error.type, error.code, error.message) == (
+            ErrorType.EXCEPTION,
+            ExceptionCode.RUNTIME_EXCEPTION,
+            BROKEN,
+        )

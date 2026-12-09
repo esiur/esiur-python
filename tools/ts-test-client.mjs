@@ -15,7 +15,10 @@
 // the server, a Float32 tensor of `shape` whose element i is i (docs/tensor-arguments.md), reads
 // a region of it, loads it, releases it, and loads lease `missing`, which the server does not
 // own; it reports them under "lease" in the final phase. With {calls: true} it calls sys/calls with
-// tensors above the limits, served by leases, and reports the outcomes under "calls".
+// tensors above the limits, served by leases, and reports the outcomes under "calls". With
+// {quantized: true} it reads the FP8 tensors and the Esiur.QuantizedTensor of sys/quantizer, calls its
+// negate with FP8 records and with per-channel Int8 values it leases, and has records that break a rule
+// refused on both sides (docs/tensor-quantized.md, "Live exchange"); it reports them under "quantized".
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -36,6 +39,9 @@ import { t } from "${root}/src/data/descriptors.ts";
 import { Tensor } from "${root}/src/data/Tensor.ts";
 import { TensorHead } from "${root}/src/data/TensorHead.ts";
 import { LeaseRef } from "${root}/src/data/LeaseRef.ts";
+import { TruIdentifier } from "${root}/src/data/TruIdentifier.ts";
+import { QuantizedTensor } from "${root}/src/resource/QuantizedTensor.ts";
+import { TensorLease } from "${root}/src/protocol/index.ts";
 
 const options = ${JSON.stringify(options)};
 // This client hosts the server account (so it can check the server) and proves its own identity.
@@ -61,7 +67,7 @@ const connectOptions = options.authenticationMode ? {
 } : {};
 if (options.tensorChunkSize != null) connectOptions.tensorChunkSize = options.tensorChunkSize;
 if (options.maximumTensorSize != null) connectOptions.maximumTensorSize = options.maximumTensorSize;
-if (options.calls) connectOptions.inlineTensorLimit = 1024;
+if (options.calls || options.quantized) connectOptions.inlineTensorLimit = 1024;
 let connection;
 try {
   connection = await EpConnection.connect("ws://127.0.0.1:${port}", warehouse, connectOptions);
@@ -212,6 +218,67 @@ if (options.calls) {
   handle.release();
   result.shaped = await refused(() => connection.invoke(id, index("shaped"), floatsOf(64, 64)));
   result.bounded = await refused(() => connection.invoke(id, index("bounded"), floatsOf(32, 32)));
+  await sleep(200);
+  result.heldAfter = connection.leases.heldCount;
+  result.ownedAfter = connection.leases.ownedCount;
+}
+// FP8 tensors and Esiur.QuantizedTensor (docs/tensor-quantized.md, "Live exchange"), against
+// sys/quantizer of the server.
+if (options.quantized) {
+  const quantizer = await connection.get("sys/quantizer");
+  const id = quantizer.ResourceInstanceId;
+  const index = (name) => quantizer.typeDef.getFunctionByName(name).index;
+  const bytesOf = (tensor) => Array.from(tensor.data, Number);
+  const describe = (record) => record instanceof QuantizedTensor ? {
+    axis: record.Axis ?? null,
+    blockSize: record.BlockSize,
+    packing: record.Packing,
+    width: record.Width,
+    zeroPoint: record.ZeroPoint ?? null,
+    scale: tensorOf(record.Scale),
+    values: record.Values instanceof Tensor ? { type: record.Values.toString(), bytes: bytesOf(record.Values) } : null,
+  } : { notARecord: String(record) };
+  const result = (out.quantized = {});
+  result.activations = { type: quantizer.activations.toString(), bytes: bytesOf(quantizer.activations) };
+  result.gradients = { type: quantizer.gradients.toString(), bytes: bytesOf(quantizer.gradients) };
+  result.weights = describe(quantizer.weights);
+  // 1, NaN, -0, the largest finite value and the smallest subnormal.
+  const fp8 = (element, values) => new QuantizedTensor({
+    Scale: new Tensor(TruIdentifier.Float32, [], new Float32Array([0.5])),
+    Values: new Tensor(element, [values.length], new Uint8Array(values)),
+  });
+  result.e4m3 = describe(await quantizer.negate(fp8(TruIdentifier.Float8E4M3, [0x38, 0x7f, 0x80, 0x7e, 0x01])));
+  result.e5m2 = describe(await quantizer.negate(fp8(TruIdentifier.Float8E5M2, [0x3c, 0x7e, 0x80, 0x7b, 0x01])));
+  // Per-channel Int8 values of [64, 64], 4 KiB: leased as an argument and as a result.
+  const values = Int8Array.from({ length: 64 * 64 }, (_, i) => (i % 251) - 125);
+  const perChannel = new QuantizedTensor({
+    Axis: 0,
+    Scale: new Tensor(TruIdentifier.Float32, [64], Float32Array.from({ length: 64 }, (_, row) => 1 / (row + 1))),
+    Values: new Tensor(TruIdentifier.Int8, [64, 64], values),
+  });
+  const leasedBack = await quantizer.negate(perChannel);
+  result.perChannel = {
+    axis: leasedBack.Axis,
+    type: leasedBack.Values.toString(),
+    same: Array.from(leasedBack.Values.data).every((v, i) => v === values[i]),
+    scale: Array.from(leasedBack.Scale.data).every((v, row) => v === Math.fround(Math.fround(1 / (row + 1)) * 2)),
+  };
+  const handled = await connection.invokeWith(id, index("negate"), [perChannel], { leased: true });
+  result.handle = { isLease: handled.Values instanceof TensorLease, head: handled.Values?.head?.toString() ?? null };
+  const whole = await QuantizedTensor.fromLeased(handled);
+  result.handle.loaded = Array.from(whole.Values.data).every((v, i) => v === values[i]);
+  handled.Values.release();
+  // A record that breaks rule 2: refused here on send, by the node on receipt, and here on receipt.
+  const broken = () => new QuantizedTensor({
+    Scale: new Tensor(TruIdentifier.Float32, [], new Float32Array([1])),
+    Values: new Tensor(TruIdentifier.Int8, [3], new Int8Array([1, 2, 3])),
+    Width: 3,
+  });
+  try { quantizer.negate(broken()); result.onSend = "no error"; } catch (e) { result.onSend = message(e); }
+  const unchecked = broken();
+  unchecked.validate = () => {};
+  result.argument = await refused(() => quantizer.negate(unchecked));
+  result.reply = await refused(() => quantizer.broken());
   await sleep(200);
   result.heldAfter = connection.leases.heldCount;
   result.ownedAfter = connection.leases.ownedCount;

@@ -48,6 +48,51 @@
   as 0.2.0b1: a node of this release answers a call request without `Leases` with `PARSE_ERROR`,
   and an earlier preview answers a leased argument with `PARSE_ERROR`, fails a `Leased` reply and
   answers `GetLeaseRegion` with `NotSupported`.
+- **`Float8E4M3` and `Float8E5M2` tensor elements** (`docs/tensor-quantized.md` of esiur-dotnet).
+  Two new element types, one byte each: TRU `0x1A` is OCP E4M3 (bias 7, no infinities, largest
+  finite 448; `dtype` name `float8_e4m3fn`) and `0x1B` is OCP E5M2 (`float8_e5m2`), carried
+  unchanged. `t.f8e4m3` and `t.f8e5m2` are the descriptors. `float8_e4m3_bits(x, saturate=False)`
+  and `float8_e5m2_bits` round to nearest even, once, from the binary64 value; by default an
+  overflow or an infinity becomes NaN in E4M3 and an infinity in E5M2, and `saturate` clamps to
+  the largest finite value. `float8_e4m3_value(bits)` and `float8_e5m2_value` widen exactly, and
+  `Tensor.from_values` narrows by the default rule. Under the NumPy mapping a received FP8 tensor
+  is an `ndarray` of `ml_dtypes.float8_e4m3fn` or `ml_dtypes.float8_e5m2` when `ml_dtypes` is
+  installed (`pip install esiur[ml]`) and stays a `Tensor` otherwise, never a `uint8` array. The
+  other 1-byte ml_dtypes types are refused by name (``float8_e4m3 is not an element type;
+  Float8E4M3 is float8_e4m3fn.``). Like `Float16` and `BFloat16` they are valid only as tensor
+  elements.
+- **The well-known record `Esiur.QuantizedTensor`.** TypeDef ids `0xFFFFFFFFFFFFFF00` to
+  `0xFFFFFFFFFFFFFFFF` are reserved for definitions built into every library;
+  `esiur.data.QuantizedTensor`, a dataclass, is `0xFFFFFFFFFFFFFF01`, a record of the quantized
+  values and their parameters with the fields `Axis`, `BlockSize`, `Packing`
+  (`QuantizedPacking.INT4`, ...), `Scale` (a `Float32` tensor), `Values`, `Width` and `ZeroPoint`,
+  named as on the wire. It covers per-tensor, per-axis and blocked quantization and 4-bit values
+  packed two to a byte. `t.quantized_tensor` declares a member of it. It is the first record this
+  library decodes from a .NET or esiur-ts peer: the definition is built in, so a connection with no
+  registry composes, decodes and leases it. It is written as `LocalType64` with its integer fields
+  as `UInt8` and `UInt32`, is never fetched, and `TypeDefById` answers it with a fixed
+  `TypeDefInfo`. A definition a peer sends for an id in the range is refused, and so are
+  `RemoteType64` with such an id and an id with no built-in definition. `register_record` and `add`
+  refuse an id in the range and the name `Esiur.QuantizedTensor`.
+- **Validation at the member boundary.** `validate()` checks the shapes and element types of the
+  fields, never the elements, and raises `QuantizedTensorError` (a `TensorDeclarationError`) with
+  the rule's message. It runs on a top-level record when a property is set, an event is emitted or
+  a call is made, before anything is sent; a return value that fails is answered Execution
+  `RuntimeException`. On receipt an argument or a written property is answered the same, a reply
+  fails locally and releases its leases, an attach fails, and a `PropertyModified` or an event is
+  dropped. Leased fields are checked from their heads before any load. `dequantize()` gives a
+  `float32` NumPy array in one evaluation order (binary64, rounded once), and
+  `await QuantizedTensor.from_leased(record)` loads the `TensorLease` fields of a record taken under
+  the handle API.
+- **PyTorch and ONNX conversions**, which import `torch` only when called and never import `onnx`:
+  `QuantizedTensor.from_torch(q, strict=False)` and `to_torch()` for per-tensor and per-channel
+  `qint8`, `quint8` and `qint32`; `from_float8(values, scale, axis=None, block_size=0)` and
+  `to_float8()` for FP8 values with a separate scale; `from_onnx(y, y_scale, y_zero_point=None,
+  axis=1, block_size=0, y_type=None)` and `onnx_parameters(scale_dtype=None)` for the
+  `QuantizeLinear` / `DequantizeLinear` parameters, 4-bit types included; and
+  `quantize_linear(x, scale, ...)`, `QuantizeLinear` in NumPy with the division in binary64.
+- **Breaking for previews.** An earlier preview such as 0.2.0b1 rejects a tensor of `0x1A` or
+  `0x1B` and cannot decode TypeDef `0xFFFFFFFFFFFFFF01`.
 
 ## 0.2.0b1
 

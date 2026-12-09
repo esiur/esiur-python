@@ -7,12 +7,14 @@ import json
 from collections.abc import Callable
 from typing import Any
 
-from hosted_types import Calls, Greeter
+import pytest
+from hosted_types import BROKEN, Calls, Greeter, Quantizer
 from test_hosting_net import build_warehouse
 
 from esiur.core import ErrorType, ExceptionCode
 from esiur.data import Tensor, t
-from esiur.net import EpServer
+from esiur.net import EpConnection, EpServer
+from esiur.net.packets import EpPacketRequest
 from esiur.security import AllowAll
 
 
@@ -183,6 +185,119 @@ async def test_a_ts_client_calls_a_python_node_with_tensors_above_the_limits(
                 await asyncio.sleep(0.02)
             assert connection.leases.owned_count == connection.leases.held_count == 0
             assert connection.leases.admitted_argument_load == 0
+
+            assert process.stdin is not None
+            process.stdin.write(b"go\n")
+            await process.stdin.drain()
+            await read_phase(process, "final")
+            assert await asyncio.wait_for(process.wait(), 30) == 0
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+    await warehouse.close()
+
+
+async def test_a_ts_client_exchanges_fp8_tensors_and_quantized_records_with_a_python_node(
+    ts_client_command: Callable[[int], list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # docs/tensor-quantized.md, "Live exchange": the esiur-ts client reads this node's FP8 tensors
+    # and its Esiur.QuantizedTensor, and calls negate with records it leases.
+    # Every lease region this node reads from the esiur-ts client (position 6).
+    reads: list[int] = []
+    send = EpConnection._send_composed_request
+
+    def counted(
+        self: EpConnection, action: Any, value: bytes | None
+    ) -> tuple[int, asyncio.Future[Any]]:
+        if action == EpPacketRequest.GET_LEASE_REGION:
+            reads.append(action)
+        return send(self, action, value)
+
+    monkeypatch.setattr(EpConnection, "_send_composed_request", counted)
+    warehouse, _, _ = await build_warehouse(AllowAll())
+    quantizer = await warehouse.put("sys/quantizer", Quantizer())
+    async with await EpServer.listen(warehouse, port=0, inline_tensor_limit=1024) as server:
+        process = await asyncio.create_subprocess_exec(
+            *ts_client_command(server.port),
+            json.dumps({"quantized": True}),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            result = (await read_phase(process, "attached"))["quantized"]
+            assert result["activations"] == {
+                "type": "Tensor<Float8E4M3>[2,2]",
+                "bytes": [0x38, 0xC0, 0x30, 0x7E],
+            }
+            assert result["gradients"] == {
+                "type": "Tensor<Float8E5M2>[3]",
+                "bytes": [0x3C, 0x7C, 0x7E],
+            }
+            fp8 = {
+                "axis": None,
+                "blockSize": 0,
+                "packing": 0,
+                "width": 0,
+                "zeroPoint": None,
+            }
+            assert result["weights"] == {
+                **fp8,
+                "scale": {"shape": [], "values": [0.5], "type": "Tensor<Float32>[]"},
+                "values": {
+                    "type": "Tensor<Float8E4M3>[5]",
+                    "bytes": [0x38, 0x7F, 0x80, 0x7E, 0x01],
+                },
+            }
+            # 1, NaN, -0, the largest finite value and the smallest subnormal, signs changed, and
+            # the scale doubled.
+            doubled = {"shape": [], "values": [1], "type": "Tensor<Float32>[]"}
+            assert result["e4m3"] == {
+                **fp8,
+                "scale": doubled,
+                "values": {"type": "Tensor<Float8E4M3>[5]", "bytes": [0xB8, 0xFF, 0x00, 0xFE, 0x81]},
+            }
+            assert result["e5m2"] == {
+                **fp8,
+                "scale": doubled,
+                "values": {"type": "Tensor<Float8E5M2>[5]", "bytes": [0xBC, 0xFE, 0x00, 0xFB, 0x81]},
+            }
+            # Per-channel Int8 values above both inline limits: position 6 (this node read the
+            # client's leased Values) and position 8 (the reply's, a handle under the handle API).
+            assert reads, "the node read the leased Values of the esiur-ts client"
+            assert result["perChannel"] == {
+                "axis": 0,
+                "type": "Tensor<Int8>[64,64]",
+                "same": True,
+                "scale": True,
+            }
+            assert result["handle"] == {
+                "isLease": True,
+                "head": "Tensor<Int8>[64,64]",
+                "loaded": True,
+            }
+            # Refused on send by esiur-ts, on receipt by this node, and on receipt by esiur-ts,
+            # with one message.
+            assert result["onSend"] == BROKEN
+            refusal = {
+                "type": ErrorType.EXCEPTION,
+                "code": ExceptionCode.RUNTIME_EXCEPTION,
+                "message": BROKEN,
+            }
+            assert result["argument"] == refusal
+            assert result["reply"] == refusal
+            assert (result["heldAfter"], result["ownedAfter"]) == (0, 0)
+            # The records this node received: two FP8 ones and two leased ones, none refused.
+            assert len(quantizer.received) == 4
+
+            (connection,) = server.connections
+            for _ in range(100):
+                if connection.leases.owned_count == connection.leases.held_count == 0:
+                    break
+                await asyncio.sleep(0.02)
+            assert connection.leases.owned_count == connection.leases.held_count == 0
 
             assert process.stdin is not None
             process.stdin.write(b"go\n")

@@ -14,6 +14,13 @@ NumPy has no bfloat16. A ``BFloat16`` tensor becomes an ``ndarray`` of ``ml_dtyp
 ``ml_dtypes`` is installed (``pip install esiur[ml]``) and stays a :class:`Tensor` otherwise; it
 is never handed over as ``uint16``. :func:`bfloat16_bits` and :func:`bfloat16_value` convert
 between a Python float and the bits of an element.
+
+The two FP8 elements, ``Float8E4M3`` (OCP E4M3, ``float8_e4m3fn``) and ``Float8E5M2`` (OCP E5M2,
+``float8_e5m2``), are handed over the same way: as an ``ndarray`` of ``ml_dtypes.float8_e4m3fn``
+or ``ml_dtypes.float8_e5m2`` when ml_dtypes is installed, as a :class:`Tensor` otherwise, and
+never as ``uint8``. :func:`float8_e4m3_bits` and :func:`float8_e5m2_bits` narrow a number to the
+bits of an element (docs/tensor-quantized.md, "Narrowing"); :func:`float8_e4m3_value` and
+:func:`float8_e5m2_value` widen them back, exactly.
 """
 
 from __future__ import annotations
@@ -52,6 +59,25 @@ _FORMATS: dict[int, tuple[str, str, str]] = {
     TruIdentifier.FLOAT16: ("e", "<f2", "float16"),
     # Bit patterns; NumPy knows the dtype only once ml_dtypes is imported.
     TruIdentifier.BFLOAT16: ("H", "bfloat16", "bfloat16"),
+    # Bit patterns too, one byte each; the NumPy names are those of ml_dtypes.
+    TruIdentifier.FLOAT8_E4M3: ("B", "float8_e4m3fn", "float8_e4m3fn"),
+    TruIdentifier.FLOAT8_E5M2: ("B", "float8_e5m2", "float8_e5m2"),
+}
+
+#: The element types whose NumPy dtype comes from ml_dtypes, by its name. A dtype is looked up
+#: here by name before :data:`_NUMPY_KINDS`: ``ml_dtypes.float8_e5m2`` has kind ``f`` and
+#: itemsize 1, and the 4-bit types have kind ``V``, so the kind alone would map them wrongly or
+#: not at all.
+_ML_DTYPES: dict[str, int] = {
+    "bfloat16": TruIdentifier.BFLOAT16,
+    "float8_e4m3fn": TruIdentifier.FLOAT8_E4M3,
+    "float8_e5m2": TruIdentifier.FLOAT8_E5M2,
+}
+
+#: ml_dtypes types that are not element types, with the reason when there is more to say than
+#: the name (docs/tensor-quantized.md, "Python"). Any other ml_dtypes type is refused by name too.
+_REFUSED_DTYPES: dict[str, str] = {
+    "float8_e4m3": "float8_e4m3 is not an element type; Float8E4M3 is float8_e4m3fn.",
 }
 
 #: NumPy ``(kind, itemsize)`` -> element type.
@@ -114,10 +140,148 @@ def _ml_dtypes() -> Any:
     return _ml_dtypes_module
 
 
-def _is_bfloat16_dtype(dtype: Any) -> bool:
-    """Whether a NumPy dtype is ``bfloat16`` (from ml_dtypes, which registers it under that
-    name with kind ``V``)."""
-    return bool(dtype.kind == "V" and dtype.itemsize == 2 and dtype.name == "bfloat16")
+def _ml_dtype_element(dtype: Any) -> int | None:
+    """The element type of a NumPy dtype that comes from ml_dtypes, by its name: ``None`` for a
+    dtype that is not one of ml_dtypes. Raises ``TypeError``, naming it, for an ml_dtypes type
+    that is not an element type (``float8_e4m3``, the FNUZ types, the 4-bit types, ...)."""
+    module = getattr(getattr(dtype, "type", None), "__module__", "") or ""
+    name = str(dtype.name)
+    element = _ML_DTYPES.get(name)
+    from_ml_dtypes = module.split(".")[0] == "ml_dtypes"
+    if element is not None and (from_ml_dtypes or dtype.kind == "V"):
+        if dtype.itemsize != tensor_element_size(element):
+            raise TypeError(f"NumPy dtype {name} is not a tensor element type.")
+        return element
+    if name in _REFUSED_DTYPES:
+        raise TypeError(_REFUSED_DTYPES[name])
+    if from_ml_dtypes:
+        raise TypeError(f"{name} is not an element type.")
+    return None
+
+
+# ---- float8 ------------------------------------------------------------------------------
+
+#: The smallest normal E4M3, 2^-6, and E5M2, 2^-14.
+_E4M3_SMALLEST_NORMAL = math.ldexp(1.0, -6)
+_E5M2_SMALLEST_NORMAL = math.ldexp(1.0, -14)
+
+
+def _float8_operand(value: Any) -> tuple[int, float | None]:
+    """The sign bit (0x80 or 0) and the binary64 magnitude of a number to narrow, ``None`` for
+    a magnitude beyond binary64 (an ``int`` too large for it). A NaN is returned as NaN, its
+    sign read from its bits."""
+    if isinstance(value, str | bytes | bytearray):
+        raise TypeError(f"a float8 element is a number, not {type(value).__name__}")
+    try:
+        number = float(value)
+    except OverflowError:
+        # An int beyond binary64 is beyond every float8 as well.
+        return (0x80 if value < 0 else 0), None
+    double: int = struct.unpack("<Q", struct.pack("<d", number))[0]
+    return (0x80 if double >> 63 else 0), abs(number)
+
+
+def float8_e4m3_bits(value: float, saturate: bool = False) -> int:
+    """The ``Float8E4M3`` (OCP E4M3, ``float8_e4m3fn``) bit pattern nearest to ``value``, a tie
+    going to the even significand (docs/tensor-quantized.md, "Narrowing"). The number is narrowed
+    from binary64 directly, never through binary32 or binary16, so it rounds once; a number that
+    is not a float (an ``int``, a ``Fraction``) is converted to binary64 first.
+
+    * A magnitude above 464 and an infinity overflow: by default to the NaN of the sign, ``0x7F``
+      or ``0xFF``; with ``saturate``, to ±448, ``0x7E`` or ``0xFE``. 464 itself rounds to 448.
+    * A magnitude of 2^-10 (half the smallest subnormal) or below is a zero of the sign.
+    * A NaN is the NaN of its sign, ``0x7F`` or ``0xFF``, whatever its payload and with or
+      without ``saturate``."""
+    sign, magnitude = _float8_operand(value)
+    if magnitude is not None and math.isnan(magnitude):
+        # saturate does not change a NaN.
+        return sign | 0x7F
+    if magnitude is None or magnitude > 464:
+        # An infinity is above 464 too.
+        return sign | (0x7E if saturate else 0x7F)
+    if magnitude == 0:
+        return sign
+    if magnitude < _E4M3_SMALLEST_NORMAL:
+        # A count of 2^-9 units. One that rounds up to 8 is the smallest normal number, which
+        # is the same bits. Scaling by a power of two is exact; round() ties to even.
+        return sign | round(math.ldexp(magnitude, 9))
+    # A normal number: frexp gives magnitude = m * 2^e with m in [0.5, 1).
+    exponent = math.frexp(magnitude)[1] - 1
+    significand = round(math.ldexp(magnitude, 3 - exponent))  # in [8, 16]
+    if significand == 16:
+        significand = 8
+        exponent += 1
+    return sign | ((exponent + 7) << 3) | (significand - 8)
+
+
+def float8_e4m3_value(bits: int) -> float:
+    """The value of a ``Float8E4M3`` bit pattern. Exact: exponent 0 is the subnormal
+    ``m × 2^-9``, exponents 1 to 15 are ``(1 + m/8) × 2^(e-7)``, and ``S.1111.111`` is a NaN of
+    sign S."""
+    if not 0 <= bits <= 0xFF:
+        raise ValueError(f"{bits} is not a float8 bit pattern (0 to 0xFF).")
+    negative = bool(bits & 0x80)
+    exponent = (bits >> 3) & 0xF
+    fraction = bits & 0x7
+    if exponent == 0xF and fraction == 0x7:
+        return math.copysign(math.nan, -1.0 if negative else 1.0)
+    if exponent == 0:
+        magnitude = math.ldexp(fraction, -9)
+    else:
+        magnitude = math.ldexp(8 + fraction, exponent - 10)
+    return -magnitude if negative else magnitude
+
+
+def float8_e5m2_bits(value: float, saturate: bool = False) -> int:
+    """The ``Float8E5M2`` (OCP E5M2, ``float8_e5m2``) bit pattern nearest to ``value``, a tie
+    going to the even significand (docs/tensor-quantized.md, "Narrowing"). The number is narrowed
+    from binary64 directly, never through binary32 or binary16, so it rounds once; a number that
+    is not a float is converted to binary64 first.
+
+    * A magnitude of 61440 or more (halfway between 57344 and 2^16) overflows: by default to the
+      infinity of the sign, ``0x7C`` or ``0xFC``; with ``saturate``, to ±57344, ``0x7B`` or
+      ``0xFB``. An infinity is kept, or with ``saturate`` becomes ±57344.
+    * A magnitude of 2^-17 (half the smallest subnormal) or below is a zero of the sign.
+    * A NaN is the quiet NaN of its sign, ``0x7E`` or ``0xFE``, whatever its payload and with or
+      without ``saturate``."""
+    sign, magnitude = _float8_operand(value)
+    if magnitude is not None and math.isnan(magnitude):
+        # The quiet NaN of the sign, whatever the payload; saturate does not change it.
+        return sign | 0x7E
+    if magnitude is None or magnitude >= 61440:
+        return sign | (0x7B if saturate else 0x7C)
+    if magnitude == 0:
+        return sign
+    if magnitude < _E5M2_SMALLEST_NORMAL:
+        # A count of 2^-16 units; one that rounds up to 4 is the smallest normal number.
+        return sign | round(math.ldexp(magnitude, 16))
+    exponent = math.frexp(magnitude)[1] - 1
+    significand = round(math.ldexp(magnitude, 2 - exponent))  # in [4, 8]
+    if significand == 8:
+        significand = 4
+        exponent += 1
+    return sign | ((exponent + 15) << 2) | (significand - 4)
+
+
+def float8_e5m2_value(bits: int) -> float:
+    """The value of a ``Float8E5M2`` bit pattern: the value of the binary16 whose upper byte
+    it is. Exact; exponent 31 is an infinity or, with a fraction, a NaN of the sign."""
+    if not 0 <= bits <= 0xFF:
+        raise ValueError(f"{bits} is not a float8 bit pattern (0 to 0xFF).")
+    value: float = struct.unpack("<e", (bits << 8).to_bytes(2, "little"))[0]
+    return value
+
+
+def _float8_narrower(element: int) -> Any:
+    return float8_e4m3_bits if element == TruIdentifier.FLOAT8_E4M3 else float8_e5m2_bits
+
+
+def _float8_widener(element: int) -> Any:
+    return float8_e4m3_value if element == TruIdentifier.FLOAT8_E4M3 else float8_e5m2_value
+
+
+def _is_float8(element: int) -> bool:
+    return element in (TruIdentifier.FLOAT8_E4M3, TruIdentifier.FLOAT8_E5M2)
 
 
 # ---- bfloat16 ----------------------------------------------------------------------------
@@ -309,13 +473,18 @@ class Tensor:
     @classmethod
     def from_values(cls, element: int | Tru, shape: Iterable[int], values: Iterable[Any]) -> Tensor:
         """A tensor from its elements as Python numbers, in row-major order. For ``BFloat16``
-        each number is rounded to the nearest bfloat16 by :func:`bfloat16_bits`."""
+        each number is rounded to the nearest bfloat16 by :func:`bfloat16_bits`, and for the FP8
+        types by :func:`float8_e4m3_bits` and :func:`float8_e5m2_bits` with the default rule: an
+        overflow is NaN in ``Float8E4M3`` and an infinity in ``Float8E5M2``."""
         identifier = _element_identifier(element)
         items = list(values)
         try:
             if identifier == TruIdentifier.BFLOAT16:
                 # Each number rounds once to the nearest bfloat16 (see bfloat16_bits).
                 items = [bfloat16_bits(item) for item in items]
+            elif _is_float8(identifier):
+                narrow = _float8_narrower(identifier)
+                items = [narrow(item) for item in items]
             packed = struct.pack(f"<{len(items)}{_FORMATS[identifier][0]}", *items)
         except (struct.error, TypeError, ValueError) as error:
             raise ValueError(
@@ -327,17 +496,20 @@ class Tensor:
     def from_numpy(cls, array: Any) -> Tensor:
         """A tensor over the elements of an ``ndarray``. A C-contiguous little-endian array is
         not copied, so the tensor and the array share their elements. An array of
-        ``ml_dtypes.bfloat16`` is a ``BFloat16`` tensor."""
+        ``ml_dtypes.bfloat16`` is a ``BFloat16`` tensor, and arrays of
+        ``ml_dtypes.float8_e4m3fn`` and ``ml_dtypes.float8_e5m2`` are ``Float8E4M3`` and
+        ``Float8E5M2`` tensors. Any other ml_dtypes type is refused by name."""
         numpy = _numpy()
         if numpy is None or not isinstance(array, numpy.ndarray):
             raise TypeError("Tensor.from_numpy takes a numpy.ndarray.")
-        if _is_bfloat16_dtype(array.dtype):
+        element = _array_element(array)
+        if element == TruIdentifier.BFLOAT16:
             bits = numpy.ascontiguousarray(array).reshape(-1).view(numpy.uint16)
             bits = bits.astype("<u2", copy=False)
             return cls(TruIdentifier.BFLOAT16, array.shape, memoryview(bits.view(numpy.uint8)))
-        element = _NUMPY_KINDS.get((array.dtype.kind, array.dtype.itemsize))
-        if element is None:
-            raise TypeError(f"NumPy dtype {array.dtype} is not a tensor element type.")
+        if _is_float8(element):
+            raw = numpy.ascontiguousarray(array).reshape(-1).view(numpy.uint8)
+            return cls(element, array.shape, memoryview(raw))
         shape = array.shape
         flat = numpy.ascontiguousarray(array, dtype=_FORMATS[element][1]).reshape(-1)
         return cls(element, shape, memoryview(flat.view(numpy.uint8)))
@@ -399,6 +571,9 @@ class Tensor:
         items = list(struct.unpack_from(f"<{count}{_FORMATS[self.element][0]}", self._data))
         if self.element == TruIdentifier.BFLOAT16:
             return [bfloat16_value(bits) for bits in items]
+        if _is_float8(self.element):
+            widen = _float8_widener(self.element)
+            return [widen(bits) for bits in items]
         return items
 
     def tolist(self) -> Any:
@@ -436,6 +611,16 @@ class Tensor:
             if sys.byteorder != "little":
                 bits = bits.astype("=u2")
             return bits.view(ml_dtypes.bfloat16).reshape(self.shape)
+        if _is_float8(self.element):
+            ml_dtypes = _ml_dtypes()
+            if ml_dtypes is None:
+                # Never as uint8: it would read back as integers and be sent as UInt8.
+                raise ImportError(
+                    f"A {tensor_element_name(self.element)} tensor needs ml_dtypes to be an "
+                    "ndarray (pip install esiur[ml])."
+                )
+            dtype = getattr(ml_dtypes, _FORMATS[self.element][1])
+            return numpy.frombuffer(self._data, dtype=numpy.uint8).view(dtype).reshape(self.shape)
         return numpy.frombuffer(self._data, dtype=_FORMATS[self.element][1]).reshape(self.shape)
 
     def copy(self) -> Tensor:
@@ -576,8 +761,10 @@ def as_tensor(value: Any) -> Tensor | None:
 def _array_element(array: Any) -> int:
     """The element type of an ``ndarray``, as :meth:`Tensor.from_numpy` takes it."""
     dtype = array.dtype
-    if _is_bfloat16_dtype(dtype):
-        return int(TruIdentifier.BFLOAT16)
+    # By name first: the ml_dtypes types are told apart by name, not by kind and size.
+    named = _ml_dtype_element(dtype)
+    if named is not None:
+        return int(named)
     element = _NUMPY_KINDS.get((dtype.kind, dtype.itemsize))
     if element is None:
         raise TypeError(f"NumPy dtype {dtype} is not a tensor element type.")
@@ -620,13 +807,13 @@ def is_tensor(value: Any) -> bool:
 
 def tensor_value(tensor: Tensor) -> Any:
     """What a decoded tensor is handed to the application as: an ``ndarray`` under the NumPy
-    mapping (see :func:`set_numpy_mapping`), the :class:`Tensor` otherwise. A ``BFloat16``
-    tensor stays a :class:`Tensor` when ``ml_dtypes`` is not installed."""
+    mapping (see :func:`set_numpy_mapping`), the :class:`Tensor` otherwise. A ``BFloat16`` or
+    FP8 tensor stays a :class:`Tensor` when ``ml_dtypes`` is not installed."""
     if _numpy_mapping is False:
         return tensor
     if _numpy() is None:
         return tensor
-    if tensor.element == TruIdentifier.BFLOAT16 and _ml_dtypes() is None:
+    if tensor.element in _ML_DTYPES.values() and _ml_dtypes() is None:
         return tensor
     return tensor.to_numpy()
 
@@ -670,6 +857,10 @@ __all__ = [
     "describe_missing_region",
     "describe_tensor_mismatch",
     "dtype_name",
+    "float8_e4m3_bits",
+    "float8_e4m3_value",
+    "float8_e5m2_bits",
+    "float8_e5m2_value",
     "is_tensor",
     "region_fits",
     "set_numpy_mapping",

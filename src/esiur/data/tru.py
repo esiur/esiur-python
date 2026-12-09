@@ -55,6 +55,12 @@ class TruIdentifier(enum.IntEnum):
     #: bfloat16, the upper half of an IEEE-754 binary32. Valid only as the element type of a
     #: tensor.
     BFLOAT16 = 0x19
+    #: OCP E4M3 (PyTorch and ml_dtypes ``float8_e4m3fn``): bias 7, no infinities, NaN only at
+    #: ``S.1111.111``. Valid only as the element type of a tensor.
+    FLOAT8_E4M3 = 0x1A
+    #: OCP E5M2 (``float8_e5m2``), the upper byte of an IEEE-754 binary16. Valid only as the
+    #: element type of a tensor.
+    FLOAT8_E5M2 = 0x1B
 
     LOCAL_TYPE8 = 0x40
     REMOTE_TYPE8 = 0x41
@@ -180,11 +186,26 @@ TENSOR_ELEMENTS: dict[int, tuple[str, int]] = {
     TruIdentifier.FLOAT64: ("Float64", 8),
     TruIdentifier.FLOAT16: ("Float16", 2),
     TruIdentifier.BFLOAT16: ("BFloat16", 2),
+    TruIdentifier.FLOAT8_E4M3: ("Float8E4M3", 1),
+    TruIdentifier.FLOAT8_E5M2: ("Float8E5M2", 1),
 }
 
 #: Element types that exist only as the element of a tensor: no value of its own, no typed list,
-#: map or tuple of them.
-ELEMENT_ONLY_TYPES = frozenset({TruIdentifier.FLOAT16, TruIdentifier.BFLOAT16})
+#: map or tuple of them. The next tensor-only type is one more entry here.
+ELEMENT_ONLY_TYPES = frozenset(
+    {
+        TruIdentifier.FLOAT16,
+        TruIdentifier.BFLOAT16,
+        TruIdentifier.FLOAT8_E4M3,
+        TruIdentifier.FLOAT8_E5M2,
+    }
+)
+
+
+def is_tensor_only(identifier: int) -> bool:
+    """Whether ``identifier`` is valid only as the element type of a tensor (``Float16``,
+    ``BFloat16`` and the two FP8 types)."""
+    return identifier in ELEMENT_ONLY_TYPES
 
 #: Highest rank a tensor can have.
 MAXIMUM_TENSOR_RANK = 8
@@ -356,15 +377,20 @@ class TruTypeDef(Tru):
     @property
     def identifier(self) -> int:  # type: ignore[override]
         width = next(w for w in (1, 2, 4, 8) if self.type_id < (1 << (8 * w)))
-        return (_REMOTE_BY_WIDTH if self.remote else _LOCAL_BY_WIDTH)[width]
+        # A well-known definition is always LocalType64: its id means the same to every peer
+        # (docs/tensor-quantized.md, "Well-known definitions").
+        remote = self.remote and not is_well_known_id(self.type_id)
+        return (_REMOTE_BY_WIDTH if remote else _LOCAL_BY_WIDTH)[width]
 
     def compose(self) -> bytes:
         name_of = name_hash_source()
         if name_of is not None:
             # Signature mode: the hash of the referenced name, written with the widest
-            # identifier, so the result never depends on a TypeDef id or its width.
+            # identifier, so the result never depends on a TypeDef id or its width. A
+            # well-known definition is named by the built-in table, whatever ``name_of`` knows.
             header = (0x80 if self.nullable else 0) | TruIdentifier.LOCAL_TYPE64
-            return bytes([header]) + name64(name_of(self.type_id)).to_bytes(8, "little")
+            name = _well_known_name(self.type_id) or name_of(self.type_id)
+            return bytes([header]) + name64(name).to_bytes(8, "little")
         ident = self.identifier
         width = _TYPE_ID_WIDTH[TruIdentifier(ident)][0]
         return bytes([self._header]) + self.type_id.to_bytes(width, "little")
@@ -373,9 +399,44 @@ class TruTypeDef(Tru):
         return isinstance(other, TruTypeDef) and other.type_id == self.type_id
 
     def __str__(self) -> str:
+        name = _well_known_name(self.type_id)
+        if name is not None:
+            return name + ("?" if self.nullable else "")
         return f"{'remote:' if self.remote else ''}type#{self.type_id}" + (
             "?" if self.nullable else ""
         )
+
+
+#: The first TypeDef id of the range reserved for well-known definitions
+#: (docs/tensor-quantized.md, "Well-known definitions"); the range runs to 2**64 - 1.
+WELL_KNOWN_TYPEDEF_FIRST = 0xFFFF_FFFF_FFFF_FF00
+
+
+def is_well_known_id(type_id: int) -> bool:
+    """Whether a TypeDef id is in the range reserved for well-known definitions."""
+    return WELL_KNOWN_TYPEDEF_FIRST <= type_id < (1 << 64)
+
+
+def _well_known_name(type_id: int) -> str | None:
+    """The name of the built-in definition with this id, or ``None``."""
+    if not is_well_known_id(type_id):
+        return None
+    # Imported here: the table is built from Trus, so it cannot be imported by this module.
+    from .wellknown import well_known_by_id
+
+    definition = well_known_by_id(type_id)
+    return None if definition is None else definition.name
+
+
+def _check_well_known_reference(type_id: int, remote: bool) -> None:
+    """A reference to an id in the reserved range is ``LocalType64`` to a built-in definition;
+    anything else is a parse error."""
+    if not is_well_known_id(type_id):
+        return
+    if remote:
+        raise ParserError(f"TypeDef {type_id} is well-known and is referenced as LocalType64.")
+    if _well_known_name(type_id) is None:
+        raise ParserError(f"TypeDef {type_id} is reserved and not known here.")
 
 
 def _outside_tensor(identifier: int) -> str:
@@ -449,6 +510,8 @@ def _parse(
         if ends - offset < width:
             raise ParserError("Truncated TRU TypeDef id.")
         type_id = int.from_bytes(data[offset : offset + width], "little")
+        # The reserved range is resolved before any registry or fetch is asked.
+        _check_well_known_reference(type_id, remote)
         return TruTypeDef(type_id, nullable, remote), 1 + width
 
     subs: list[Tru] = []

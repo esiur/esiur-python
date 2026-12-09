@@ -53,8 +53,15 @@ from esiur.data.leases import (
     compose_leased_reply,
     read_call_request,
 )
+from esiur.data.quantized import (
+    QuantizedTensorError,
+    validate_quantized_arguments,
+    validate_quantized_value,
+)
 from esiur.data.tensor import describe_tensor_mismatch, region_fits, tensor_value
 from esiur.data.tensor_head import describe_head_mismatch, tensor_byte_length
+from esiur.data.tru import is_well_known_id
+from esiur.data.wellknown import well_known_info
 from esiur.resource import (
     EventOccurred,
     Function,
@@ -475,6 +482,16 @@ class HostedSession:
 
     async def _typedef_by_id(self, callback_id: int, tdu: ParsedTdu | None) -> None:
         type_id = self._integer(self._values(tdu, 1)[0], "type id")
+        if is_well_known_id(type_id):
+            # A well-known definition is answered from its fixed TypeDefInfo, never composed
+            # from the definition (docs/tensor-quantized.md, "Well-known definitions"); an id
+            # of the range this library has none for is not found.
+            info = well_known_info(type_id)
+            if info is None:
+                raise _refuse(ExceptionCode.TYPEDEF_NOT_FOUND)
+            self._permit(None, ActionType.VIEW_TYPEDEF, None, ExceptionCode.NOT_ALLOWED)
+            self.connection.send_reply(EpPacketReply.COMPLETED, callback_id, info.answer)
+            return
         try:
             hosted = self.warehouse.type_by_id(type_id)
         except KeyError:
@@ -638,6 +655,16 @@ class HostedSession:
                 answer(*refused)
                 return None
 
+        # Then a QuantizedTensor argument by its own rules, a field that is a head by its
+        # descriptor, so a record that fails loads nothing (docs/tensor-quantized.md, "Heads and
+        # leases").
+        try:
+            validate_quantized_arguments(call.arguments)
+        except QuantizedTensorError as error:
+            served.end()
+            answer(ErrorType.EXCEPTION, ExceptionCode.RUNTIME_EXCEPTION, str(error))
+            return None
+
         held: list[tuple[LeaseRef, TensorLease]] = []
         try:
             for ref in call.leases:
@@ -757,6 +784,9 @@ class HostedSession:
             mismatch = describe_tensor_mismatch(function.returns, result)
             if mismatch is not None:
                 raise TensorDeclarationError(f"Return value of `{function.name}` {mismatch}")
+            # A QuantizedTensor result that breaks a rule of its own is answered as a refused
+            # one is (docs/tensor-quantized.md, "Validation").
+            validate_quantized_value(result)
         except TensorDeclarationError as error:
             self._answer_call(
                 served, ErrorType.EXCEPTION, callback_id, ExceptionCode.RUNTIME_EXCEPTION,

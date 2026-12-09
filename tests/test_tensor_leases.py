@@ -30,6 +30,8 @@ from esiur.data import (
     LeaseRef,
     ParserError,
     ParserLimitError,
+    QuantizedTensor,
+    QuantizedTensorError,
     Tensor,
     TensorHead,
     Tru,
@@ -68,8 +70,10 @@ from esiur.data.leases import (
     read_leased_reply,
     read_region_reply,
 )
+from esiur.data.tensor import dtype_name
 from esiur.data.tensor_chunks import count_box_chunks, iter_box_chunks
-from esiur.data.tru import TENSOR_ELEMENTS
+from esiur.data.tru import TENSOR_ELEMENTS, TruIdentifier, is_well_known_id
+from esiur.data.wellknown import well_known_by_id, well_known_definition_of
 from esiur.net import EpConnection, ParserConfiguration
 from esiur.net.packets import (
     EpAuthPacketHeader,
@@ -85,7 +89,9 @@ from esiur.security import AllowAll
 FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures" / "tensor-v1.json").read_text(encoding="utf-8")
 )
-DTYPES = {name.lower(): identifier for identifier, (name, _) in TENSOR_ELEMENTS.items()}
+# The dtype of each element by this library's own table, the one the JSON form uses: not always
+# the lowercased element name (``float8_e4m3fn`` for ``Float8E4M3``).
+DTYPES = {dtype_name(identifier): identifier for identifier in TENSOR_ELEMENTS}
 DTYPE_NAMES = {identifier: name for name, identifier in DTYPES.items()}
 
 # A head is a tensor descriptor with no content, which no reader outside the call value and the
@@ -138,6 +144,17 @@ TYPES.register_record(LeasedOuter, [("inner", t.dynamic), ("step", t.string)])
 RECORDS: dict[int, type] = {1: LeasedLayer, 2: LeasedOuter}
 
 
+def record_class(type_def_id: str) -> type:
+    """The class of a record of the lease sections, whose TypeDef id is a decimal string. An id
+    in the reserved range comes from the built-in table, never from ``records`` or ``TYPES``."""
+    type_id = int(type_def_id)
+    if is_well_known_id(type_id):
+        definition = well_known_by_id(type_id)
+        assert definition is not None and definition.python_type is not None
+        return definition.python_type
+    return RECORDS[type_id]
+
+
 def head_of(value: dict[str, Any]) -> TensorHead:
     return TensorHead(DTYPES[value["dtype"]], value["shape"])
 
@@ -148,7 +165,15 @@ def argument(value: dict[str, Any]) -> Any:
         return LeaseRef(value["lease"], head_of(value["head"]))
     if "record" in value:
         record = value["record"]
-        return RECORDS[record["typeDefId"]](*(argument(field) for field in record["fields"]))
+        return record_class(record["typeDefId"])(*(argument(field) for field in record["fields"]))
+    # The other fields of a QuantizedTensor: a plain int, written as its declared UInt8 or
+    # UInt32 by the composer, and Null.
+    if "null" in value:
+        return None
+    if "uint8" in value:
+        return value["uint8"]
+    if "uint32" in value:
+        return value["uint32"]
     if "tuple" in value:
         types = [Tru.parse(bytes.fromhex(declared))[0] for declared in value["tuple"]["types"]]
         return TypedTuple(types, [argument(element) for element in value["tuple"]["elements"]])
@@ -168,10 +193,19 @@ def describe(value: Any) -> Any:
             "lease": value.lease_id,
             "head": {"dtype": DTYPE_NAMES[value.head.element], "shape": list(value.head.shape)},
         }
+    built_in = well_known_definition_of(value)
+    if built_in is not None:
+        fields = [
+            describe_field(prop.value_type, getattr(value, prop.name))
+            for prop in built_in.properties
+        ]
+        return {"record": {"typeDefId": str(built_in.id), "fields": fields}}
     for type_def_id, record_type in RECORDS.items():
         if isinstance(value, record_type):
             fields = [describe(getattr(value, field)) for field in vars(value)]
-            return {"record": {"typeDefId": type_def_id, "fields": fields}}
+            return {"record": {"typeDefId": str(type_def_id), "fields": fields}}
+    if value is None:
+        return {"null": True}
     if isinstance(value, tuple):
         return {"tuple": [describe(element) for element in value]}
     if isinstance(value, str):
@@ -187,6 +221,18 @@ def describe(value: Any) -> Any:
             "data": bytes(tensor.to_bytes()).hex(),
         }
     }
+
+
+def describe_field(declared: Tru | None, value: Any) -> Any:
+    """A field of a record a receiver read: a number by the width its declaration gives it, as
+    the lease sections write the fields of a QuantizedTensor; anything else as :func:`describe`
+    does."""
+    if type(value) is int and declared is not None:
+        if declared.identifier == TruIdentifier.UINT8:
+            return {"uint8": value}
+        if declared.identifier == TruIdentifier.UINT32:
+            return {"uint32": value}
+    return describe(value)
 
 
 def comparable(value: dict[str, Any]) -> Any:
@@ -358,9 +404,10 @@ def test_the_record_types_are_registered_as_the_fixture_names_them() -> None:
     records = [r for d in FIXTURE["leasedCalls"] + FIXTURE["leasedReplies"] for r in d["records"]]
     assert records
     for record in records:
-        definition = TYPES.by_id(record["typeDefId"])
+        definition = TYPES.by_id(int(record["typeDefId"]))
+        assert str(definition.id) == record["typeDefId"]
         assert definition.name == record["name"]
-        assert definition.python_type is RECORDS[record["typeDefId"]]
+        assert definition.python_type is RECORDS[int(record["typeDefId"])]
         fields = [
             {"name": p.name, "type": p.value_type.compose().hex() if p.value_type else None}
             for p in definition.properties
@@ -411,6 +458,149 @@ def test_leased_replies(entry: dict[str, Any]) -> None:
     read = read_leased_reply(data, 5, sender_parity=parity, types=TYPES)
     assert describe(read.value) == comparable(entry["value"])
     assert [describe_lease(lease) for lease in read.leases] == entry["heads"]
+
+
+# ---- QuantizedTensor in the lease positions (docs/tensor-quantized.md) ----------------------------
+
+
+def _is_quantized(value: dict[str, Any]) -> bool:
+    return "record" in value and is_well_known_id(int(value["record"]["typeDefId"]))
+
+
+QUANTIZED_CASES = [
+    pytest.param(entry, argument["index"], id=f"leasedCalls/{entry['name']}")
+    for entry in FIXTURE["leasedCalls"]
+    for argument in entry["arguments"]
+    if _is_quantized(argument["value"])
+] + [
+    pytest.param(entry, None, id=f"leasedReplies/{entry['name']}")
+    for entry in FIXTURE["leasedReplies"]
+    if _is_quantized(entry["value"])
+]
+
+
+def test_the_lease_sections_hold_quantized_records() -> None:
+    names = [case.id for case in QUANTIZED_CASES]
+    assert "leasedCalls/quantized-values-leased" in names
+    assert "leasedReplies/quantized-values-leased" in names
+    for section in ("leasedCalls", "leasedReplies"):
+        # A record whose Scale, not only its Values, is a head.
+        assert any(
+            case.id.startswith(section)
+            and {head["member"] for head in case.values[0]["heads"]} >= {3, 4}
+            for case in QUANTIZED_CASES
+        ), section
+    kinds = set()
+    for case in QUANTIZED_CASES:
+        entry, index = case.values
+        # The definition is built in, so the fixture names no record type for it.
+        assert entry["records"] == []
+        value = entry["value"] if index is None else entry["arguments"][index]["value"]
+        kinds |= {next(iter(field)) for field in value["record"]["fields"]}
+    assert kinds >= {"null", "uint8", "uint32", "tensor", "lease"}
+
+
+def _read_quantized(entry: dict[str, Any], index: int | None) -> Any:
+    """The record of a quantized case as a receiver with no registry reads it."""
+    data = bytes.fromhex(entry["packet"])
+    parity = sender_parity(entry["opened"])
+    if index is None:
+        return read_leased_reply(data, 5, sender_parity=parity, types=None).value
+    request = request_of(entry["request"])
+    read = read_call_request(data, 5, call_target_count(request), sender_parity=parity, types=None)
+    return read.arguments[index]
+
+
+class _ServedLease:
+    """A stand-in for a ``TensorLease`` handle: its head, and a load that counts."""
+
+    def __init__(self, ref: LeaseRef, tensor: Tensor, loads: list[str], name: str) -> None:
+        self.lease_id = ref.lease_id
+        self.head = ref.head
+        self._tensor = tensor
+        self._loads = loads
+        self._name = name
+
+    async def load(self) -> Tensor:
+        self._loads.append(self._name)
+        await asyncio.sleep(0)
+        return self._tensor
+
+
+@pytest.mark.parametrize(("entry", "index"), QUANTIZED_CASES)
+def test_quantized_records_are_read_without_a_registry(
+    entry: dict[str, Any], index: int | None
+) -> None:
+    # The same record as the packet, read with no registry of any kind.
+    value = _read_quantized(entry, index)
+    assert isinstance(value, QuantizedTensor)
+    expected = entry["value"] if index is None else entry["arguments"][index]["value"]
+    assert describe(value) == comparable(expected)
+    # And composed with none.
+    request = None if index is None else request_of(entry["request"])
+    parity = sender_parity(entry["opened"])
+    if request is None:
+        composed = compose_leased_reply(argument(expected), sender_parity=parity)
+        packet = EpPacket.compose_reply(EpPacketReply.LEASED, entry["callbackId"], composed.value)
+    else:
+        args = [argument(a["value"]) for a in entry["arguments"]]
+        composed = compose_call_request(call_target(entry), args, sender_parity=parity)
+        packet = EpPacket.compose_request(request, entry["callbackId"], composed.value)
+    assert packet.hex() == entry["packet"]
+    assert list(composed.leases) == entry["leases"]
+
+
+@pytest.mark.parametrize(("entry", "index"), QUANTIZED_CASES)
+def test_quantized_records_are_made_whole_by_from_leased(
+    entry: dict[str, Any], index: int | None
+) -> None:
+    record = _read_quantized(entry, index)
+    assert isinstance(record, QuantizedTensor)
+    inline = {name: getattr(record, name) for name in ("Scale", "Values", "ZeroPoint")}
+
+    # The handle API leaves a handle in each field that was a head; each is served here from a
+    # tensor of the head's element and shape, and counted as it loads.
+    served: dict[str, Tensor] = {}
+    loads: list[str] = []
+    for name in ("Scale", "Values", "ZeroPoint"):
+        ref = getattr(record, name)
+        if not isinstance(ref, LeaseRef):
+            continue
+        # (i * 7 + 3) & 0xFF, which repeats every 256 bytes.
+        length = ref.head.byte_length
+        content = (bytes((i * 7 + 3) & 0xFF for i in range(256)) * (length // 256 + 1))[:length]
+        served[name] = Tensor(ref.head.element, ref.head.shape, content)
+        setattr(record, name, _ServedLease(ref, served[name], loads, name))
+    assert len(served) == len(entry["heads"])
+
+    # Validated against the heads' descriptors, before anything is loaded.
+    record.validate()
+    assert loads == []
+    whole = asyncio.run(QuantizedTensor.from_leased(record))
+    assert sorted(loads) == sorted(served)
+    assert isinstance(whole, QuantizedTensor) and whole is not record
+    for name in ("Scale", "Values", "ZeroPoint"):
+        if name in served:
+            assert getattr(whole, name) is served[name]
+        else:
+            assert getattr(whole, name) is inline[name]
+    for name in ("Axis", "BlockSize", "Packing", "Width"):
+        assert getattr(whole, name) == getattr(record, name)
+    whole.validate()
+
+    # A record that fails its rules loads nothing.
+    loads.clear()
+    record.Width = 3
+    with pytest.raises(QuantizedTensorError, match="`Width` must be 0 without a packing, not 3."):
+        asyncio.run(QuantizedTensor.from_leased(record))
+    assert loads == []
+
+    # A lease reference with no handle cannot be loaded, and a lease is not dequantized.
+    unloaded = _read_quantized(entry, index)
+    with pytest.raises(TypeError, match="is a lease reference with no handle to load it from."):
+        asyncio.run(QuantizedTensor.from_leased(unloaded))
+    with pytest.raises(ValueError, match="is a lease; load the record with from_leased first."):
+        unloaded.dequantize()
 
 
 @pytest.mark.parametrize("entry", named("leaseReads"))

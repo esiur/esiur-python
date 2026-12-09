@@ -26,9 +26,27 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from hosted_types import (
+    BROKEN,
+    E4M3_VALUES,
+    E5M2_VALUES,
+    broken,
+    fp8_record,
+    per_channel,
+    unchecked,
+)
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
-from esiur.data import Tensor, TensorHead, TensorRegion, as_tensor, t
+from esiur.data import (
+    QuantizedTensor,
+    QuantizedTensorError,
+    Tensor,
+    TensorHead,
+    TensorRegion,
+    as_tensor,
+    t,
+)
+from esiur.data.tru import is_well_known_id
 from esiur.net import (
     EpConnection,
     EpServer,
@@ -583,6 +601,252 @@ async def test_the_dotnet_client_leases_arguments_and_results_with_a_python_node
             "ESIUR-DOTNET-LEASE-ARGUMENT-OK",
             "ESIUR-DOTNET-LEASE-RESULT-OK",
             "ESIUR-DOTNET-LEASE-OK",
+        ], report
+    finally:
+        await server.close()
+        await warehouse.close()
+
+
+# ---- FP8 tensors and Esiur.QuantizedTensor with esiur-dotnet (docs/tensor-quantized.md) -------
+#
+# sys/quantized of the node is interop/QuantizedProbe.cs: Small (Tensor<Float8E4M3>), Wide
+# (Tensor<Float8E5M2>), Weights (the first example under "Bytes"), NegateAndDouble and Broken,
+# whose result breaks rule 3.
+
+
+def bytes_of(value: Any) -> list[int]:
+    tensor = as_tensor(value)
+    assert tensor is not None, f"{value!r} is no tensor"
+    return list(tensor.to_bytes())
+
+
+def floats_of(value: Any) -> list[float]:
+    tensor = as_tensor(value)
+    assert tensor is not None, f"{value!r} is no tensor"
+    return [float(item) for item in tensor.values()]
+
+
+def f32_of(values: list[float]) -> list[float]:
+    """The values as Float32 holds them."""
+    return list(array("f", values))
+
+
+async def test_a_python_client_with_no_registry_reads_fp8_and_quantized_properties_of_dotnet(
+    dotnet_node: str,
+) -> None:
+    # The interop milestone: a record defined by the other side, decoded by a client with no
+    # registry of its own; the well-known definition needs no fetch.
+    async with await EpConnection.connect(dotnet_node) as client:
+        assert client.registry is None and client.warehouse is None
+        probe = await client.get("sys/quantized")
+        small = as_tensor(probe.Small)
+        assert small is not None and (small.element, small.shape) == (t.f8e4m3.identifier, (6,))
+        assert bytes_of(small) == [0x38, 0xC0, 0x7E, 0x7F, 0x01, 0x80]
+        wide = as_tensor(probe.Wide)
+        assert wide is not None and (wide.element, wide.shape) == (t.f8e5m2.identifier, (6,))
+        assert bytes_of(wide) == [0x3C, 0xC0, 0x7B, 0x7C, 0x7E, 0x01]
+        weights = probe.Weights
+        assert isinstance(weights, QuantizedTensor)
+        assert weights.Axis == 0 and weights.ZeroPoint is None
+        assert (weights.BlockSize, weights.Packing, weights.Width) == (0, 0, 0)
+        assert as_tensor(weights.Values).element == t.i8.identifier  # type: ignore[union-attr]
+        weights.validate()
+        assert floats_of(weights.dequantize()) == [0.5, -1, 1.5, -1, 1.25, -1.5]
+        # The resource's type was fetched; the record's never was.
+        assert not any(is_well_known_id(type_id) for type_id in client._typedefs)
+
+
+@pytest.mark.parametrize(
+    ("element", "values"),
+    [(t.f8e4m3, E4M3_VALUES), (t.f8e5m2, E5M2_VALUES)],
+    ids=["Float8E4M3", "Float8E5M2"],
+)
+async def test_a_dotnet_function_negates_fp8_values_of_a_python_record(
+    dotnet_node: str, element: Any, values: list[int]
+) -> None:
+    async with await EpConnection.connect(dotnet_node) as client:
+        probe = await client.get("sys/quantized")
+        result = await asyncio.wait_for(probe.NegateAndDouble(fp8_record(element, values)), 10)
+        assert isinstance(result, QuantizedTensor)
+        assert as_tensor(result.Values).element == element.identifier  # type: ignore[union-attr]
+        # 1, NaN, -0, the largest finite value and the smallest subnormal, signs changed.
+        assert bytes_of(result.Values) == [byte ^ 0x80 for byte in values]
+        assert floats_of(result.Scale) == [1.0]
+        assert result.Axis is None and result.ZeroPoint is None
+
+    # A per-axis E5M2 record: the axis and every scale come back.
+    async with await EpConnection.connect(dotnet_node) as client:
+        probe = await client.get("sys/quantized")
+        record = QuantizedTensor(
+            Axis=1,
+            Scale=Tensor.from_values(t.f32, (5,), [0.5, 3, 0.125, 7, 1.5]),
+            Values=Tensor(t.f8e5m2, (1, 5), bytes(E5M2_VALUES)),
+        )
+        result = await asyncio.wait_for(probe.NegateAndDouble(record), 10)
+        assert result.Axis == 1
+        assert bytes_of(result.Values) == [byte ^ 0x80 for byte in E5M2_VALUES]
+        assert floats_of(result.Scale) == [1, 6, 0.25, 14, 3]
+
+
+async def test_per_channel_int8_values_are_leased_to_dotnet_and_back(dotnet_node: str) -> None:
+    # 8 KiB of values: above this client's inline limit (position 6), and above the allocation
+    # it advertises, so the node leases the result's Values too (position 8).
+    parser = ParserConfiguration(maximum_allocation_size=2048)
+    async with await EpConnection.connect(
+        dotnet_node, inline_tensor_limit=1024, parser=parser
+    ) as client:
+        served: list[int] = []
+        serve_read = client.leases.serve_read
+
+        def counted(callback_id: int, tdu: Any) -> None:
+            served.append(callback_id)
+            serve_read(callback_id, tdu)
+
+        client.leases.serve_read = counted  # type: ignore[method-assign]
+        probe = await client.get("sys/quantized")
+        record = per_channel(128, 64)
+        result = await asyncio.wait_for(probe.NegateAndDouble(record), 20)
+        assert served, "the node read the leased Values"
+        assert isinstance(result, QuantizedTensor) and result.Axis == 0
+        assert as_tensor(result.Values).element == t.i8.identifier  # type: ignore[union-attr]
+        assert as_tensor(result.Values).shape == (128, 64)  # type: ignore[union-attr]
+        assert bytes_of(result.Values) == bytes_of(record.Values)
+        assert floats_of(result.Scale) == f32_of([2 * v for v in floats_of(record.Scale)])
+        await eventually(lambda: client.leases.owned_count == client.leases.held_count == 0)
+
+        # The handle API: the record with a TensorLease in its leased field, which from_leased
+        # loads.
+        negate = probe.typedef.find_function("NegateAndDouble").index
+        leased = await asyncio.wait_for(client.invoke_leased(probe.instance_id, negate, record), 20)
+        assert isinstance(leased, QuantizedTensor)
+        assert isinstance(leased.Values, TensorLease)
+        assert leased.Values.head == TensorHead(t.i8, (128, 64))
+        whole = await asyncio.wait_for(QuantizedTensor.from_leased(leased), 20)
+        assert bytes_of(whole.Values) == bytes_of(record.Values)
+        leased.Values.release()
+        await eventually(lambda: client.leases.owned_count == client.leases.held_count == 0)
+
+
+async def test_a_record_that_breaks_the_rules_is_refused_by_dotnet_and_by_python_with_one_message(
+    dotnet_node: str,
+) -> None:
+    async with await EpConnection.connect(dotnet_node, inline_tensor_limit=1024) as client:
+        probe = await client.get("sys/quantized")
+        # On send, here.
+        with pytest.raises(QuantizedTensorError, match="Width` must be 0 without a packing"):
+            probe.NegateAndDouble(broken())
+        # On receipt, by the esiur-dotnet node, with the same message.
+        with pytest.raises(AsyncException) as inline:
+            await asyncio.wait_for(probe.NegateAndDouble(unchecked(broken())), 10)
+        assert (inline.value.type, inline.value.code, inline.value.message) == (
+            ErrorType.EXCEPTION,
+            ExceptionCode.RUNTIME_EXCEPTION,
+            BROKEN,
+        )
+        # The same with leased Values: refused from the head, before any of it is read.
+        served: list[int] = []
+        serve_read = client.leases.serve_read
+
+        def counted(callback_id: int, tdu: Any) -> None:
+            served.append(callback_id)
+            serve_read(callback_id, tdu)
+
+        client.leases.serve_read = counted  # type: ignore[method-assign]
+        big = broken()
+        big.Values = Tensor(t.i8, (64, 64), bytes(64 * 64))
+        big = unchecked(big)
+        with pytest.raises(AsyncException) as leased:
+            await asyncio.wait_for(probe.NegateAndDouble(big), 10)
+        assert (leased.value.type, leased.value.code, leased.value.message) == (
+            ErrorType.EXCEPTION,
+            ExceptionCode.RUNTIME_EXCEPTION,
+            BROKEN,
+        )
+        assert served == []
+        await eventually(lambda: client.leases.owned_count == 0)
+        # A result that breaks rule 3 is answered as an execution error by the node.
+        with pytest.raises(AsyncException) as result:
+            await asyncio.wait_for(probe.Broken(), 10)
+        assert (result.value.type, result.value.code, result.value.message) == (
+            ErrorType.EXCEPTION,
+            ExceptionCode.RUNTIME_EXCEPTION,
+            "QuantizedTensor `Scale` must not be null.",
+        )
+
+
+class QuantizedNode(Resource):
+    """What interop/QuantizedClient.cs expects at ``sys/quantized``: the same surface as
+    QuantizedProbe.cs, under the names of the esiur-ts node."""
+
+    # 1, -2, 448, NaN, the smallest subnormal and -0.
+    small = Property(
+        t.tensor(t.f8e4m3),
+        default_factory=lambda: Tensor(t.f8e4m3, (6,), bytes([0x38, 0xC0, 0x7E, 0x7F, 0x01, 0x80])),
+    )
+    # 1, -2, 57344, +Infinity, NaN and the smallest subnormal.
+    wide = Property(
+        t.tensor(t.f8e5m2),
+        default_factory=lambda: Tensor(t.f8e5m2, (6,), bytes([0x3C, 0xC0, 0x7B, 0x7C, 0x7E, 0x01])),
+    )
+    # The first example under "Bytes": per-channel Int8 weights.
+    weights = Property(
+        t.quantized_tensor,
+        default_factory=lambda: QuantizedTensor(
+            Axis=0,
+            Scale=Tensor.from_values(t.f32, (2,), [0.5, 0.25]),
+            Values=Tensor.from_values(t.i8, (2, 3), [1, -2, 3, -4, 5, -6]),
+        ),
+    )
+
+    @function(t.quantized_tensor, [t.quantized_tensor], name="negateAndDouble")
+    def negate_and_double(self, record: QuantizedTensor) -> QuantizedTensor:
+        record.validate()
+        values = as_tensor(record.Values)
+        scale = as_tensor(record.Scale)
+        assert values is not None and scale is not None
+        fp8 = values.element in (t.f8e4m3.identifier, t.f8e5m2.identifier)
+        return QuantizedTensor(
+            Axis=record.Axis,
+            BlockSize=record.BlockSize,
+            Packing=record.Packing,
+            Scale=Tensor.from_values(t.f32, scale.shape, [2 * v for v in scale.values()]),
+            Values=(
+                Tensor(values.element, values.shape, bytes(b ^ 0x80 for b in values.to_bytes()))
+                if fp8
+                else values
+            ),
+            Width=record.Width,
+            ZeroPoint=record.ZeroPoint,
+        )
+
+    @function(t.quantized_tensor)
+    def broken(self) -> QuantizedTensor:
+        """A result that breaks rule 3: this node refuses to send it."""
+        return QuantizedTensor(Values=Tensor.from_values(t.i8, (2,), [1, 2]))
+
+
+async def test_the_dotnet_client_exchanges_fp8_tensors_and_quantized_records_with_a_python_node() -> (
+    None
+):
+    warehouse = Warehouse()
+    warehouse.register_permissions(AllowAll())
+    await warehouse.put("sys", MemoryStore())
+    await warehouse.put("sys/quantized", QuantizedNode())
+    await warehouse.open()
+    # The node leases results above 1024 bytes; the client leases arguments above 1024 bytes.
+    server = await EpServer.listen(warehouse, port=0, inline_tensor_limit=1024)
+    try:
+        stdout, report = await run_dotnet_client(server.port, "quantized")
+        printed = [
+            line.strip().split()[0]
+            for line in stdout.splitlines()
+            if line.startswith("ESIUR-DOTNET-QUANTIZED-")
+        ]
+        assert printed == [
+            "ESIUR-DOTNET-QUANTIZED-PROPERTIES-OK",
+            "ESIUR-DOTNET-QUANTIZED-FP8-OK",
+            "ESIUR-DOTNET-QUANTIZED-LEASED-OK",
+            "ESIUR-DOTNET-QUANTIZED-OK",
         ], report
     finally:
         await server.close()

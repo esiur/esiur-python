@@ -3,8 +3,12 @@
 same bytes and reads them back.
 
 Each test runs under both mappings: tensors decoded as :class:`~esiur.data.Tensor`, and as
-``numpy.ndarray`` when NumPy is installed. Under NumPy a ``BFloat16`` tensor is an ``ndarray`` only
-when ml_dtypes is installed, and stays a ``Tensor`` otherwise.
+``numpy.ndarray`` when NumPy is installed. Under NumPy a ``BFloat16`` or FP8 tensor is an
+``ndarray`` only when ml_dtypes is installed, and stays a ``Tensor`` otherwise.
+
+The quantized sections (docs/tensor-quantized.md, "Conformance") are checked here too: the FP8
+narrowing through the helpers, since this library has no JSON form, the well-known definition and
+the ``QuantizedTensor`` records.
 """
 
 from __future__ import annotations
@@ -15,15 +19,21 @@ import datetime as dt
 import importlib.util
 import json
 import math
+import re
+import struct
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from esiur.core import ExceptionCode
 from esiur.data import (
+    QUANTIZED_TENSOR_TYPEDEF_ID,
     ParserError,
     ParserLimitError,
+    QuantizedTensor,
+    QuantizedTensorError,
     Tensor,
     TensorHead,
     TensorRegion,
@@ -31,20 +41,30 @@ from esiur.data import (
     TruIdentifier,
     TruPrimitive,
     TruTensor,
+    TruTypeDef,
     TypedList,
     TypedMap,
     UInt64,
     as_tensor,
     compose,
+    float8_e4m3_bits,
+    float8_e4m3_value,
+    float8_e5m2_bits,
+    float8_e5m2_value,
+    name64,
     parse,
     parse_state_with_length,
     parse_with_length,
     parse_with_state,
     set_numpy_mapping,
+    signature_mode,
+    signature_of,
     t,
 )
 from esiur.data.tensor import dtype_name
 from esiur.data.tru import TENSOR_ELEMENTS
+from esiur.data.typedefinfo import TypeDefInfo, TypeDefKind
+from esiur.data.wellknown import well_known_by_id, well_known_info
 from esiur.net.hosting import notification_values, region_values
 from esiur.net.packets import EpPacket, EpPacketMethod, EpPacketNotification
 from esiur.resource import ResourceCursor
@@ -53,8 +73,18 @@ FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures" / "tensor-v1.json").read_text(encoding="utf-8")
 )
 ELEMENTS = {name: identifier for identifier, (name, _) in TENSOR_ELEMENTS.items()}
-DTYPES = {name.lower(): identifier for name, identifier in ELEMENTS.items()}
+# The dtype of each element by this library's own table, which the JSON form uses: not always the
+# lowercased element name (``float8_e4m3fn`` for ``Float8E4M3``).
+DTYPES = {dtype_name(identifier): identifier for identifier in TENSOR_ELEMENTS}
+#: How many element types the fixture covers: every count of element types below is this one.
+ELEMENT_COUNT = len({entry["element"] for entry in FIXTURE["tensors"]})
 HAS_ML_DTYPES = importlib.util.find_spec("ml_dtypes") is not None
+#: The elements NumPy knows only through ml_dtypes.
+ML_DTYPES_ELEMENTS = {
+    TruIdentifier.BFLOAT16,
+    TruIdentifier.FLOAT8_E4M3,
+    TruIdentifier.FLOAT8_E5M2,
+}
 
 
 def named(section: str) -> list[Any]:
@@ -72,7 +102,7 @@ def mapping(request: pytest.FixtureRequest) -> Iterator[str]:
 
 def as_ndarray(element: int, mapping: str) -> bool:
     """Whether a tensor of ``element`` is an ``ndarray`` under the mapping."""
-    return mapping == "numpy" and (element != TruIdentifier.BFLOAT16 or HAS_ML_DTYPES)
+    return mapping == "numpy" and (element not in ML_DTYPES_ELEMENTS or HAS_ML_DTYPES)
 
 
 def decoded(value: Any, mapping: str) -> Tensor:
@@ -96,9 +126,12 @@ def given(tensor: Tensor, mapping: str) -> Any:
 def test_the_fixture_is_the_one_this_library_speaks() -> None:
     assert FIXTURE["fixtureVersion"] == 1
     assert FIXTURE["protocolVersion"] == 2
-    assert sum(len(v) for v in FIXTURE.values() if isinstance(v, list)) == 832
+    assert sum(len(v) for v in FIXTURE.values() if isinstance(v, list)) == 1010
+    # The element types of the fixture are those of this library.
     assert set(ELEMENTS) == {entry["element"] for entry in FIXTURE["tensors"]}
-    assert len(ELEMENTS) == 13
+    assert len(ELEMENTS) == ELEMENT_COUNT
+    assert len(DTYPES) == ELEMENT_COUNT
+    assert len({entry["element"] for entry in FIXTURE["descriptors"]}) == ELEMENT_COUNT
 
 
 @pytest.mark.parametrize("entry", named("descriptors"))
@@ -197,6 +230,47 @@ def test_bfloat16_numbers_round_once(entry: dict[str, Any]) -> None:
     assert bytes(tensor.data) == bytes.fromhex(entry["dataHex"])
 
 
+FLOAT8_HELPERS = {
+    "Float8E4M3": (float8_e4m3_bits, float8_e4m3_value),
+    "Float8E5M2": (float8_e5m2_bits, float8_e5m2_value),
+}
+
+
+@pytest.mark.parametrize(
+    "entry", [e for e in named("jsonNested") if e.values[0]["element"] in FLOAT8_HELPERS]
+)
+def test_float8_numbers_narrow_once(entry: dict[str, Any]) -> None:
+    # A number of the nested-array form is binary64 (so "-0" is negative zero), narrowed by the
+    # default rule of docs/tensor-quantized.md, as Tensor.from_values narrows it.
+    numbers = list(_numbers(json.loads(entry["json"], parse_int=float)))
+    element = ELEMENTS[entry["element"]]
+    tensor = Tensor.from_values(element, entry["shape"], numbers)
+    assert bytes(tensor.data) == bytes.fromhex(entry["dataHex"])
+    narrow = FLOAT8_HELPERS[entry["element"]][0]
+    assert bytes(narrow(number) for number in numbers) == bytes.fromhex(entry["dataHex"])
+
+
+@pytest.mark.parametrize(
+    "entry", [e for e in named("jsonRejects") if '"float8_' in e.values[0]["json"]]
+)
+def test_float8_dtypes_that_are_not_element_types(entry: dict[str, Any]) -> None:
+    # This library has no JSON form; it refuses the same types by name as NumPy dtypes.
+    numpy = pytest.importorskip("numpy")
+    ml_dtypes = pytest.importorskip("ml_dtypes")
+    name = json.loads(entry["json"])["dtype"]
+    array = numpy.zeros(1, dtype=numpy.uint8).view(getattr(ml_dtypes, name))
+    expected = (
+        "float8_e4m3 is not an element type; Float8E4M3 is float8_e4m3fn."
+        if name == "float8_e4m3"
+        else f"{name} is not an element type."
+    )
+    with pytest.raises(TypeError) as refused:
+        Tensor.from_numpy(array)
+    assert str(refused.value) == expected
+    with pytest.raises(TypeError):
+        compose(array)
+
+
 @pytest.mark.parametrize("entry", named("rejects"))
 def test_rejects(entry: dict[str, Any]) -> None:
     wire = bytes.fromhex(entry["hex"])
@@ -285,7 +359,7 @@ def test_the_fixture_covers_every_case_of_heads_and_regions() -> None:
         "value",
     }
     alone = [entry for entry in heads if entry["position"] == "value"]
-    assert len({entry["dtype"] for entry in alone}) == 13
+    assert len({entry["dtype"] for entry in alone}) == ELEMENT_COUNT
     assert any(not entry["shape"] for entry in alone)
     assert any(entry["byteLength"] > 0xFFFF_FFFF for entry in alone)
 
@@ -449,3 +523,306 @@ def test_heads_where_a_value_is_expected(entry: dict[str, Any]) -> None:
         with pytest.raises(ParserError) as notified:
             parse_with_state(data, state_index=entry["stateIndex"])
         assert not isinstance(notified.value, ParserLimitError)
+
+
+# ---- quantized tensors (docs/tensor-quantized.md) ---------------------------------------------
+
+QUANTIZED_FIELDS = ("Axis", "BlockSize", "Packing", "Scale", "Values", "Width", "ZeroPoint")
+QUANTIZED_TENSOR_FIELDS = ("Scale", "Values", "ZeroPoint")
+
+
+def quantized_record(fields: dict[str, Any], mapping: str = "tensor") -> QuantizedTensor:
+    """A record with the fields the quantized sections give, its tensors as the application
+    would hand them over under the mapping."""
+
+    def tensor(value: dict[str, Any] | None) -> Any:
+        if value is None:
+            return None
+        whole = Tensor(DTYPES[value["dtype"]], value["shape"], bytes.fromhex(value["data"]))
+        return given(whole, mapping)
+
+    return QuantizedTensor(
+        Axis=fields["Axis"],
+        BlockSize=fields["BlockSize"],
+        Packing=fields["Packing"],
+        Scale=tensor(fields["Scale"]),
+        Values=tensor(fields["Values"]),
+        Width=fields["Width"],
+        ZeroPoint=tensor(fields["ZeroPoint"]),
+    )
+
+
+def describe_quantized(value: Any, mapping: str) -> dict[str, Any]:
+    """A record read back, in the form of the quantized sections."""
+    assert isinstance(value, QuantizedTensor)
+    described: dict[str, Any] = {}
+    for name in QUANTIZED_FIELDS:
+        field = getattr(value, name)
+        if name in QUANTIZED_TENSOR_FIELDS and field is not None:
+            received = decoded(field, mapping)
+            field = {
+                "dtype": dtype_name(received.element),
+                "shape": list(received.shape),
+                "data": bytes(received.to_bytes()).hex(),
+            }
+        else:
+            assert field is None or type(field) is int, (name, field)
+        described[name] = field
+    return described
+
+
+def _binary64(hex_bits: str) -> float:
+    value: float = struct.unpack(">d", bytes.fromhex(hex_bits))[0]
+    return value
+
+
+def test_the_fixture_covers_the_quantized_sections() -> None:
+    def names(section: str) -> set[str]:
+        return {entry["name"] for entry in FIXTURE[section]}
+
+    assert {"float8e4m3-special-values", "float8e5m2-special-values"} <= names("tensors")
+    assert {"float8e4m3-special-values", "float8e5m2-special-values"} <= names("json")
+    assert {
+        "float8e4m3-ties-to-even",
+        "float8e4m3-rounds-once",
+        "float8e4m3-464-is-max",
+        "float8e4m3-overflow-is-nan",
+        "float8e4m3-subnormals",
+        "float8e5m2-rounds-once",
+        "float8e5m2-overflow-is-infinity",
+        "float8e5m2-subnormals",
+        "float8-negative-zero",
+    } <= names("jsonNested")
+    for lower in ("float8e4m3", "float8e5m2"):
+        assert {
+            f"{lower}-descriptor-outside-tensor",
+            f"{lower}-list-descriptor",
+            f"{lower}-list-value",
+        } <= names("rejects")
+    assert "float8e4m3-equal-shapes" in names("tensorLists")
+    assert "float8e5m2-one-past-the-edge" in names("regionRejects")
+    assert "region-float8e4m3" in names("notifications")
+
+    narrowings = FIXTURE["float8Narrowing"]
+    assert len(names("float8Narrowing")) == len(narrowings)
+    for element in ("Float8E4M3", "Float8E5M2"):
+        of = [d for d in narrowings if d["kind"] == "narrow" and d["element"] == element]
+        assert any(d["bits"] != d["saturateBits"] for d in of)
+        assert any(d["signVisible"] for d in of)
+        inputs = {d["input"] for d in of}
+        for nan_or_infinity in (
+            "7ff8000000000000",
+            "7ff0000000000001",
+            "fff8000000000000",
+            "7ff0000000000000",
+            "fff0000000000000",
+        ):
+            assert nan_or_infinity in inputs
+    # Casting rule 2 is .NET and TypeScript only: this library refuses a list for a declared
+    # tensor, so the one entry of that kind is not checked here.
+    assert [d for d in narrowings if d["kind"] == "cast"] == [
+        {
+            "name": "float8e4m3-casting-rule-2",
+            "kind": "cast",
+            "element": "Float8E4M3",
+            "declared": "491a01ffffffff",
+            "list": [1, 465],
+            "dataHex": "387f",
+        }
+    ]
+
+    messages = [d["message"] for d in FIXTURE["quantizedRejects"] if d["kind"] == "record"]
+    for pattern in (
+        r"^QuantizedTensor `Values` must be a tensor of a quantized element type, not Float32\.$",
+        r"^QuantizedTensor `Values` must be a tensor of a quantized element type, not Null\.$",
+        r"^QuantizedTensor `Values` with packing Int4 must be a tensor of UInt8 of rank 1 or more, not ",
+        r"^QuantizedTensor `Values` with packing Int4 and width \d+ must have \d+ in its last dimension, not \d+\.$",
+        r"^QuantizedTensor `Width` must be 0 without a packing, not \d+\.$",
+        r"^QuantizedTensor `Scale` must not be null\.$",
+        r"^QuantizedTensor `Axis` \d+ is outside values of rank \d+\.$",
+        r"^QuantizedTensor `Scale` of rank 0 must have a null `Axis` and block size 0\.$",
+        r"^QuantizedTensor `Scale` of rank \d+ needs an `Axis`\.$",
+        r"^QuantizedTensor `Scale` is Tensor<Float32>\[[\d,]*\] and the values have \d+ along axis \d+\.$",
+        r"^QuantizedTensor `Scale` is Tensor<Float32>\[[\d,]*\]; block size \d+ on axis \d+ of \[[\d,]*\] needs \[[\d,]*\]\.$",
+        r"^QuantizedTensor `ZeroPoint` must be null or a tensor of \w+ with shape \[[\d,]*\]\.$",
+        r"^QuantizedTensor `ZeroPoint` must be null with packing Float4E2M1\.$",
+        r"^QuantizedTensor `Values` with packing 9 must be a tensor of UInt8 of rank 1 or more, not ",
+        r"^QuantizedTensor `Width` 0 with packing 9 needs 0 in the last dimension of `Values`, not \d+\.$",
+    ):
+        assert any(re.search(pattern, message) for message in messages), pattern
+    kinds = {d["kind"] for d in FIXTURE["quantizedRejects"]}
+    assert kinds == {"record", "nested", "reference"}
+    assert any(d["hex"] == "4602ffffffffffffff" for d in FIXTURE["quantizedRejects"])
+    assert {d["kind"] for d in FIXTURE["wellKnown"]} == {
+        "definition",
+        "reference",
+        "signatureReference",
+        "reject",
+    }
+
+
+@pytest.mark.parametrize(
+    "entry", [p for p in named("float8Narrowing") if p.values[0]["kind"] == "narrow"]
+)
+def test_float8_narrowing(entry: dict[str, Any]) -> None:
+    # Every input is built from its bits, never from a platform NaN constant. Python sees the
+    # sign of a NaN, so the entries marked signVisible are checked too.
+    narrow, widen = FLOAT8_HELPERS[entry["element"]]
+    value = _binary64(entry["input"])
+    bits, saturated = int(entry["bits"], 16), int(entry["saturateBits"], 16)
+    assert narrow(value) == bits
+    assert narrow(value, saturate=False) == bits
+    assert narrow(value, saturate=True) == saturated
+    assert entry["signVisible"] == (entry["input"] == "fff8000000000000")
+    # The result widens to a value that narrows to itself, saturated or not (an E5M2 infinity
+    # saturates to the largest finite value); a NaN keeps its sign both ways.
+    for result in (bits, saturated):
+        widened = widen(result)
+        if math.isnan(widened):
+            assert math.copysign(1.0, widened) == (-1.0 if result & 0x80 else 1.0)
+        assert narrow(widened) == result
+        if not math.isinf(widened):
+            assert narrow(widened, saturate=True) == result
+
+
+@pytest.mark.parametrize("entry", named("wellKnown"))
+def test_well_known_definitions(entry: dict[str, Any]) -> None:
+    built_in = well_known_by_id(QUANTIZED_TENSOR_TYPEDEF_ID)
+    assert built_in is not None
+    kind = entry["kind"]
+    if kind == "definition":
+        type_id = int(entry["typeDefId"])
+        definition = well_known_by_id(type_id)
+        info = well_known_info(type_id)
+        assert definition is built_in and info is not None
+        assert definition.name == entry["typeName"]
+        assert definition.kind == TypeDefKind.RECORD
+        assert definition.python_type is QuantizedTensor
+        assert [
+            {"name": p.name, "type": p.value_type.compose().hex() if p.value_type else None}
+            for p in definition.properties
+        ] == entry["fields"]
+        assert [p.name for p in definition.properties] == list(QUANTIZED_FIELDS)
+        assert info.canonical.hex() == entry["canonical"]
+        assert info.answer.hex() == entry["answer"]
+        assert str(info.signature) == entry["signature"]
+        assert str(signature_of(info.canonical)) == entry["signature"]
+        # The answer decodes to the definition, under its id and with its signature; the
+        # canonical form has id 0 and no signature.
+        answer = parse(info.answer)
+        assert isinstance(answer, TypeDefInfo)
+        assert (str(answer.id), answer.name, str(answer.signature)) == (
+            entry["typeDefId"],
+            entry["typeName"],
+            entry["signature"],
+        )
+        assert answer.kind == TypeDefKind.RECORD
+        assert [p.name for p in answer.properties or []] == list(QUANTIZED_FIELDS)
+        canonical = parse(info.canonical)
+        assert isinstance(canonical, TypeDefInfo)
+        assert (canonical.id, canonical.name, canonical.signature) == (0, entry["typeName"], None)
+        assert t.quantized_tensor.type_id == type_id
+    elif kind == "reference":
+        declared = t.nullable(t.quantized_tensor) if entry["nullable"] else t.quantized_tensor
+        assert declared.compose().hex() == entry["hex"]
+        # Never RemoteType: the id means the same definition to the receiver.
+        remote = TruTypeDef(int(entry["typeDefId"]), entry["nullable"], remote=True)
+        assert remote.compose().hex() == entry["hex"]
+        read, size = Tru.parse(bytes.fromhex(entry["hex"]))
+        assert size == 9
+        assert isinstance(read, TruTypeDef) and not read.remote
+        assert str(read.type_id) == entry["typeDefId"]
+        assert read.nullable == entry["nullable"]
+        assert read.match(t.quantized_tensor)
+    elif kind == "signatureReference":
+
+        def unknown(type_id: int) -> str:
+            raise AssertionError(f"TypeDef {type_id} was looked up outside the built-in table.")
+
+        with signature_mode(unknown):
+            assert t.quantized_tensor.compose().hex() == entry["hex"]
+        assert entry["hex"] == "46" + name64("Esiur.QuantizedTensor").to_bytes(8, "little").hex()
+    else:
+        assert kind == "reject"
+        with pytest.raises(ParserError) as refused:
+            Tru.parse(bytes.fromhex(entry["hex"]))
+        assert str(refused.value) == entry["message"]
+        # And as the type of a value.
+        record = bytes.fromhex(entry["hex"])
+        with pytest.raises(ParserError) as as_value:
+            parse(bytes([0x88, len(record)]) + record)
+        assert str(as_value.value) == entry["message"]
+
+
+@pytest.mark.parametrize("entry", named("quantized"))
+def test_quantized_records(entry: dict[str, Any], mapping: str) -> None:
+    # Composed with no registry: the definition is built in.
+    assert compose(quantized_record(entry["fields"], mapping)).hex() == entry["hex"]
+    read = parse(bytes.fromhex(entry["hex"]))
+    assert describe_quantized(read, mapping) == entry["fields"]
+    read.validate()
+    # Read back, the record composes to the same bytes.
+    assert compose(read).hex() == entry["hex"]
+    pytest.importorskip("numpy")
+    if entry["dequantized"] is None:
+        with pytest.raises(ValueError) as refused:
+            read.dequantize()
+        assert str(refused.value) == entry["refusal"]
+        return
+    real = read.dequantize()
+    assert str(real.dtype) == "float32"
+    assert list(real.shape) == entry["dequantized"]["shape"]
+    assert real.astype("<f4").tobytes().hex() == entry["dequantized"]["data"]
+
+
+@pytest.mark.parametrize("entry", named("quantizedAccepts"))
+def test_quantized_accepts(entry: dict[str, Any]) -> None:
+    declared, _ = Tru.parse(bytes.fromhex(entry["declared"]))
+    assert isinstance(declared, TruTypeDef)
+    assert declared.type_id == QUANTIZED_TENSOR_TYPEDEF_ID
+    assert declared.match(t.quantized_tensor)
+    value = parse(bytes.fromhex(entry["value"]))
+    if value is None:
+        assert declared.nullable
+    else:
+        assert isinstance(value, QuantizedTensor)
+        value.validate()
+
+
+@pytest.mark.parametrize("entry", named("quantizedRejects"))
+def test_quantized_rejects(entry: dict[str, Any], mapping: str) -> None:
+    kind = entry["kind"]
+    if kind == "reference":
+        with pytest.raises(ParserError) as refused:
+            Tru.parse(bytes.fromhex(entry["hex"]))
+        assert str(refused.value) == entry["message"]
+        return
+
+    record = quantized_record(entry["fields"], mapping)
+    if kind == "nested":
+        # A record inside a list is checked by no member boundary: it travels and decodes.
+        assert entry["message"] is None
+        assert compose([record]).hex() == entry["hex"]
+        read = parse(bytes.fromhex(entry["hex"]))
+        assert isinstance(read, list) and len(read) == 1
+        assert describe_quantized(read[0], mapping) == entry["fields"]
+        with pytest.raises(QuantizedTensorError):
+            read[0].validate()
+        return
+
+    assert kind == "record"
+    # The composer and the parser never validate: the record travels and decodes.
+    assert compose(record).hex() == entry["hex"]
+    read = parse(bytes.fromhex(entry["hex"]))
+    assert describe_quantized(read, mapping) == entry["fields"]
+    for refused_by in (record.validate, read.validate, read.dequantize):
+        with pytest.raises(QuantizedTensorError) as refused:
+            refused_by()
+        assert str(refused.value) == entry["message"]
+    outcomes = entry["outcomes"]
+    assert outcomes["send"] == "refused"
+    for boundary in ("argument", "writtenProperty", "returnValue", "reply"):
+        assert outcomes[boundary]["errorType"] == "Exception"
+        assert outcomes[boundary]["code"] == ExceptionCode.RUNTIME_EXCEPTION
+    assert outcomes["reply"]["local"] is True
+    assert (outcomes["attachReply"], outcomes["notification"]) == ("attachFails", "dropped")

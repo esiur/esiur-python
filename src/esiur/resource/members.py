@@ -30,6 +30,7 @@ from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast, overload
 
 from esiur.data import TensorDeclarationError, Tru, t
+from esiur.data.quantized import validate_quantized_value
 from esiur.data.tensor import describe_tensor_mismatch
 
 if TYPE_CHECKING:
@@ -108,6 +109,9 @@ class Property(Generic[_T]):
         mismatch = describe_tensor_mismatch(self.type, value)
         if mismatch is not None:
             raise TensorDeclarationError(f"Property `{self.name}` {mismatch}")
+        # A QuantizedTensor is checked by its own rules, whatever the declaration, before it is
+        # stored (docs/tensor-quantized.md, "Validation").
+        validate_quantized_value(value)
         obj.__dict__[self.attribute] = value
         instance = getattr(obj, "instance", None)
         if instance is not None:
@@ -135,6 +139,7 @@ class EventSource:
         mismatch = describe_tensor_mismatch(self._event.type, value)
         if mismatch is not None:
             raise TensorDeclarationError(f"Event `{self._event.name}` {mismatch}")
+        validate_quantized_value(value)
         for listener in list(self._listeners):
             try:
                 result = listener(value)

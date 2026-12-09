@@ -3,7 +3,9 @@
 // tensor property (sys/model) and one with tensors above the node's inlineTensorLimit (sys/large), prints {"port": ..., "greeterId": ..., "otherId": ...} on one
 // line, and runs until stdin closes. sys/leaser makes this node the owner of a lease on its
 // connections (docs/tensor-arguments.md), for a Python holder to read. sys/calls takes tensors above
-// the limits as arguments and returns them as results, served by leases.
+// the limits as arguments and returns them as results, served by leases. sys/quantizer has FP8 tensor
+// properties and an Esiur.QuantizedTensor property, and a function that takes and returns the record
+// (docs/tensor-quantized.md, "Live exchange").
 // Usage: node tools/ts-test-server.mjs [path-to-esiur-ts]
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,6 +28,8 @@ import { PasswordAuthenticationProvider, IdentityPassword, PasswordHash } from "
 import { AesEncryptionProvider } from "${root}/src/security/cryptography/AesEncryptionProvider.ts";
 import { stringToBytes } from "${root}/src/data/DC.ts";
 import { TensorLease } from "${root}/src/protocol/index.ts";
+import { QuantizedTensor } from "${root}/src/resource/QuantizedTensor.ts";
+import { TruIdentifier } from "${root}/src/data/TruIdentifier.ts";
 
 // Writing a property is denied unless a permissions manager allows it; this one allows everything.
 class AllowAll {
@@ -203,6 +207,50 @@ class Calls extends Resource {
   }
 }
 
+// FP8 tensors and the well-known Esiur.QuantizedTensor (docs/tensor-quantized.md, "Live exchange").
+// negate gives every FP8 value with its sign changed, which is exact, and the scale doubled; other
+// values come back as they came. broken gives a record that breaks rule 2 without checking it, so
+// the caller refuses it on receipt.
+const fp8Bits = (element: TruIdentifier, shape: number[], bytes: number[]): Tensor =>
+  new Tensor(element, shape, new Uint8Array(bytes));
+class Quantizer extends Resource {
+  received = 0;
+  @Export(t.tensor(t.f8e4m3)) accessor activations: unknown = fp8Bits(TruIdentifier.Float8E4M3, [2, 2], [0x38, 0xc0, 0x30, 0x7e]);
+  @Export(t.tensor(t.f8e5m2)) accessor gradients: unknown = fp8Bits(TruIdentifier.Float8E5M2, [3], [0x3c, 0x7c, 0x7e]);
+  @Export(t.nullable(t.quantizedTensor)) accessor weights: unknown = new QuantizedTensor({
+    Scale: new Tensor(TruIdentifier.Float32, [], new Float32Array([0.5])),
+    Values: fp8Bits(TruIdentifier.Float8E4M3, [5], [0x38, 0x7f, 0x80, 0x7e, 0x01]),
+  });
+
+  @Export(t.quantizedTensor, [t.quantizedTensor]) negate(record: QuantizedTensor): QuantizedTensor {
+    this.received++;
+    const values = record.Values as Tensor;
+    const scale = record.Scale as Tensor;
+    const fp8 = values.element === TruIdentifier.Float8E4M3 || values.element === TruIdentifier.Float8E5M2;
+    return new QuantizedTensor({
+      Axis: record.Axis,
+      BlockSize: record.BlockSize,
+      Packing: record.Packing,
+      Scale: new Tensor(TruIdentifier.Float32, scale.shape, (scale.data as Float32Array).map((v) => v * 2)),
+      Values: fp8 ? new Tensor(values.element, values.shape, (values.data as Uint8Array).map((b) => b ^ 0x80)) : values,
+      Width: record.Width,
+      ZeroPoint: record.ZeroPoint,
+    });
+  }
+  @Export(t.quantizedTensor) broken(): QuantizedTensor {
+    const record = new QuantizedTensor({
+      Scale: new Tensor(TruIdentifier.Float32, [], new Float32Array([1])),
+      Values: new Tensor(TruIdentifier.Int8, [3], new Int8Array([1, 2, 3])),
+      Width: 3,
+    });
+    (record as { validate: () => void }).validate = () => {};
+    return record;
+  }
+  @Export(t.i32) receivedCount(): number {
+    return this.received;
+  }
+}
+
 const warehouse = new Warehouse();
 warehouse.registerManager(new AllowAll() as never, true);
 warehouse.registerAuthenticationProvider(new Accounts());
@@ -214,6 +262,7 @@ await warehouse.put("sys/model", new Model());
 await warehouse.put("sys/large", new Large());
 await warehouse.put("sys/leaser", new Leaser());
 await warehouse.put("sys/calls", new Calls());
+await warehouse.put("sys/quantizer", new Quantizer());
 await warehouse.open();
 // Two resources that refer to each other.
 greeter.partner = other;

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
 from esiur.data import Tensor, TensorRegion, as_tensor
+from esiur.data.quantized import validate_quantized_value
 from esiur.data.tensor import _numpy, describe_missing_region, region_fits
 from esiur.data.tru import tensor_element_name
 
@@ -133,7 +134,10 @@ class Instance:
     # ---- changes --------------------------------------------------------------------------
 
     def modified(self, property_: Property[Any], value: Any) -> None:
-        """A property changed (the descriptor calls this from its setter)."""
+        """A property changed (the descriptor calls this from its setter). A QuantizedTensor
+        that breaks its own rules is refused before it is stored or sent
+        (docs/tensor-quantized.md, "Validation")."""
+        validate_quantized_value(value)
         index = self._index_of_property(property_)
         if index < 0:
             return
@@ -258,7 +262,9 @@ class Instance:
         return self._ages[index], tensor.copy_region(offset, size)
 
     def event_occurred(self, event: Event, value: Any) -> None:
-        """An exported event was raised."""
+        """An exported event was raised; a QuantizedTensor that breaks its own rules is
+        refused before it is sent."""
+        validate_quantized_value(value)
         try:
             index = self.type.events.index(event)
         except ValueError:

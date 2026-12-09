@@ -25,13 +25,13 @@ It is a port of [esiur-ts](https://github.com/esiur/esiur-ts) and must stay wire
 | TypeDefs: indexed structures, `TypeDefInfo` and member infos, signatures (`name64`), records, enums, `TypeRegistry` | Done, byte-identical to esiur-ts (resource-kind values and remote TypeDefs wait for the resource layer) |
 | EP packets: `EpPacket`, `EpAuthPacket` and their enums (`esiur.net.packets`) | Done; parsing and composing match esiur-ts on every header byte and every truncation |
 | `EpConnection` core: anonymous handshake (initiator and responder), request/reply correlation, progress/warning/chunk replies, notifications, limits exchange, close handling | Done, interoperates with esiur-ts over WebSocket; attach, subscribe, streaming, reconnect, keep-alive wait for the resource layer |
-| Remote resources (client): `EpResource` proxies, `attach`/`get`, TypeDef fetching, property snapshots and notifications, calls, property writes, ref-counted event subscriptions, resource references (including cycles) | Done, tested against a real esiur-ts server. Not yet: streaming functions, historical event replay, reattach/reconnect, SyncTypeDefs, record/enum values from a peer's TypeDefs |
+| Remote resources (client): `EpResource` proxies, `attach`/`get`, TypeDef fetching, property snapshots and notifications, calls, property writes, ref-counted event subscriptions, resource references (including cycles) | Done, tested against a real esiur-ts server. Not yet: streaming functions, historical event replay, reattach/reconnect, SyncTypeDefs, record/enum values from a peer's TypeDefs (the built-in `QuantizedTensor` excepted) |
 | Local resources: `Resource`, `Property`/`Event`/`@function` declarations, `Instance`, `Warehouse`, `MemoryStore`, TypeDefs built from classes, permissions managers | Done. Not yet: historical members and the journal, streaming functions, per-instance managers, rate-control and auditing managers, persistent stores, store children/parents |
 | Server-side request handlers: attach, detach, link lookup, TypeDef by id / by resource, invoke, static call, set property, subscribe, unsubscribe | Done, a real esiur-ts client drives a Python server. Answered `NotImplemented`: reattach, SyncTypeDefs, TypeDefIdsByNames, query, link TypeDefs, create/delete/move resource, stream control, journal query |
 | Transports: WebSocket (`pip install esiur[websockets]`) and TCP | Done, client and server. HTTP long-poll not started |
 | Server: `EpServer` (WebSocket and TCP listeners) | Done. No connection-admission limits yet. `EpHttpHandler` (ASGI) not started |
 | Authentication: `password-sha3-v1` in all three modes (initiator, responder, dual identity), providers, sessions seen by permissions managers | Done, both directions against esiur-ts. Only the password protocol exists; others plug in as `AuthenticationProvider`s |
-| Tensors: `Tensor`, `TruTensor`, `t.tensor`, Float16 and BFloat16 elements, packed `TypedList` of Float32/Float64, declared shapes checked on properties, arguments, events and return values, arguments and return values above the limits leased (`TensorLease`) | Done, checked against the shared `tensor-v1.json` vectors and a live esiur-ts peer. Not yet: casting a `list` to a declared tensor, NumPy scalars |
+| Tensors: `Tensor`, `TruTensor`, `t.tensor`, Float16, BFloat16, Float8E4M3 and Float8E5M2 elements, the well-known `QuantizedTensor` record with its PyTorch and ONNX conversions, packed `TypedList` of Float32/Float64, declared shapes checked on properties, arguments, events and return values, arguments and return values above the limits leased (`TensorLease`) | Done, checked against the shared `tensor-v1.json` vectors and a live esiur-ts peer. Not yet: casting a `list` to a declared tensor, NumPy scalars |
 | Region updates: `Instance.modified_region`, `Store.modify_region`, `PropertyRegionModified` on both sides | Done, both directions against esiur-ts. A proxy that misses an update detaches and attaches again (no reattach yet). No journal, so regions are not recorded |
 | Protocol version 2 and 16-bit member indexes | Done. A peer that sends another version, or none, is refused in the handshake |
 | Encryption: `aes-gcm` (AES-256-GCM records, HKDF-SHA256 keys), negotiated in the handshake (`pip install esiur[crypto]`) | Done, both directions against esiur-ts. Not yet: address-bound mode (`EncryptWithSessionKeyAndAddress`; esiur-ts cannot run it either) |
@@ -53,7 +53,8 @@ it before the next is added.
 | `Int8`, `UInt32`, `Float32`, `Int128`, ... | pin a specific width |
 | `TypedList(t.i32, [...])`, `TypedMap(t.string, t.f64, {...})`, `TypedTuple([t.i32, t.string], (...))` | Typed list / map / tuple; decode back to `list` / `dict` / `tuple` |
 | `TypedList(t.f32, [...])`, `TypedList(t.f64, [...])` | Packed: the raw little-endian floats, no per-element header |
-| `Tensor`, `numpy.ndarray` | Tensor (`t.tensor(t.f32, (None, 768))` declares one; `None` is a free dimension). Decodes to a read-only `numpy.ndarray` over the packet when NumPy is installed (`pip install esiur[numpy]`), otherwise to a `Tensor`; `set_numpy_mapping(False)` always gives a `Tensor`. A `BFloat16` tensor decodes to an `ndarray` of `ml_dtypes.bfloat16` only when `ml_dtypes` is installed too (`pip install esiur[ml]`), and stays a `Tensor` otherwise |
+| `Tensor`, `numpy.ndarray` | Tensor (`t.tensor(t.f32, (None, 768))` declares one; `None` is a free dimension). Decodes to a read-only `numpy.ndarray` over the packet when NumPy is installed (`pip install esiur[numpy]`), otherwise to a `Tensor`; `set_numpy_mapping(False)` always gives a `Tensor`. A `BFloat16`, `Float8E4M3` or `Float8E5M2` tensor decodes to an `ndarray` of `ml_dtypes.bfloat16`, `ml_dtypes.float8_e4m3fn` or `ml_dtypes.float8_e5m2` only when `ml_dtypes` is installed too (`pip install esiur[ml]`), and stays a `Tensor` otherwise, never a `uint16` or `uint8` array |
+| `QuantizedTensor` | The well-known record `Esiur.QuantizedTensor` (TypeDef `0xFFFFFFFFFFFFFF01`, `t.quantized_tensor`): quantized values and their scale, zero point, axis, block size and packing. Built in, so it needs no registry and decodes from any peer |
 | `t.list(t.i32)`, `t.nullable(t.string)`, ... (a `Tru`) | TRU value |
 | `TypeDefInfo`, `PropertyDefInfo`, ... or any `IndexedStructure` dataclass | TypeDef (0x81) / sparse `TypedMap<UInt8, dynamic>`; decode back to the dataclass (`TypeDefInfo`) or a `dict` |
 | dataclass registered with `TypeRegistry.register_record`, `Enum` registered with `register_enum` | Typed value with a `TruTypeDef`; pass `types=registry` to `compose` and `parse` |
@@ -207,6 +208,39 @@ result; `maximum_bytes` bounds one parameter, refused before any read. A handle 
 session it came from, and a result handle that is never released ends after `lease_idle_timeout`
 (60 s) on the node. Events are not leased: an event whose argument a subscriber's limits refuse is
 skipped for that subscriber (`on_event_refused`).
+
+### FP8 and quantized tensors
+
+`Float8E4M3` (OCP E4M3, `float8_e4m3fn`, largest finite 448, no infinities) and `Float8E5M2`
+(`float8_e5m2`) are tensor elements of one byte, carried as their bits (`docs/tensor-quantized.md`
+of esiur-dotnet). `float8_e4m3_bits(x, saturate=False)` and `float8_e5m2_bits` narrow a number,
+rounding to nearest even once; by default an overflow becomes NaN in E4M3 and an infinity in E5M2,
+and `saturate=True` clamps to the largest finite value. `float8_e4m3_value(bits)` and
+`float8_e5m2_value` widen exactly. With `ml_dtypes` installed (`pip install esiur[ml]`) an FP8
+tensor is handed over as an `ndarray` of `ml_dtypes.float8_e4m3fn` or `float8_e5m2`.
+
+`QuantizedTensor` holds quantized values (`Int8`, `UInt8`, `Int16`, `UInt16`, `Int32` or FP8, or
+4-bit values packed two to a byte) with their `Float32` scale, zero point, axis and block size:
+per tensor, per axis or blocked, the forms of ONNX `QuantizeLinear` and PyTorch. Every Esiur
+library has it built in. It is checked where it meets a member (`validate()`), and
+`dequantize()` gives a `float32` array.
+
+```python
+from esiur.data import QuantizedTensor, quantize_linear, t
+
+class Model(Resource):
+    weights = Property(t.quantized_tensor)
+
+q = QuantizedTensor.from_torch(torch.quantize_per_channel(w, scales, zero_points, 0, torch.qint8))
+params = q.onnx_parameters()                    # y, y_scale, y_zero_point, axis, block_size, ...
+q = QuantizedTensor.from_onnx(y, y_scale, axis=0)
+q = quantize_linear(x, scale, axis=0, element=t.i8)
+q = QuantizedTensor.from_float8(values, scale)  # a torch.float8_e4m3fn tensor and its scale
+```
+
+`torch` is imported only by the PyTorch conversions and `onnx` never: they take and return NumPy
+arrays and PyTorch tensors. A record received under the handle API, with `TensorLease` fields, is
+made whole with `await QuantizedTensor.from_leased(record)`.
 
 ## Authentication and encryption
 

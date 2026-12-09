@@ -9,7 +9,15 @@ import struct
 from array import array
 from typing import Any
 
-from esiur.data import Tensor, TensorRegion, as_tensor, bfloat16_bits, bfloat16_value, t
+from esiur.data import (
+    QuantizedTensor,
+    Tensor,
+    TensorRegion,
+    as_tensor,
+    bfloat16_bits,
+    bfloat16_value,
+    t,
+)
 from esiur.net import TensorLease
 from esiur.resource import Event, Property, Resource, function
 
@@ -181,3 +189,92 @@ class Calls(Resource):
     def bounded(self, x: Tensor) -> float:
         self.calls += 1
         return total(x)
+
+
+#: 1, NaN, -0, the largest finite value and the smallest subnormal of each FP8 type.
+E4M3_VALUES = [0x38, 0x7F, 0x80, 0x7E, 0x01]
+E5M2_VALUES = [0x3C, 0x7E, 0x80, 0x7B, 0x01]
+#: The message of the record :meth:`Quantizer.broken` gives: rule 2 of
+#: docs/tensor-quantized.md ("Validation").
+BROKEN = "QuantizedTensor `Width` must be 0 without a packing, not 3."
+
+
+def fp8_record(element: Any, values: list[int]) -> QuantizedTensor:
+    """A per-tensor record of FP8 values given as their bits, scale 0.5."""
+    return QuantizedTensor(
+        Scale=Tensor.from_values(t.f32, (), [0.5]),
+        Values=Tensor(element, (len(values),), bytes(values)),
+    )
+
+
+def per_channel(rows: int, columns: int) -> QuantizedTensor:
+    """Per-channel ``Int8`` values of shape ``[rows, columns]`` on axis 0, scale 1/(row+1)."""
+    return QuantizedTensor(
+        Axis=0,
+        Scale=Tensor.from_values(t.f32, (rows,), [1 / (row + 1) for row in range(rows)]),
+        Values=Tensor(t.i8, (rows, columns), bytes(((i % 251) - 125) & 0xFF for i in range(rows * columns))),
+    )
+
+
+def unchecked(record: QuantizedTensor) -> QuantizedTensor:
+    """A record its own side no longer checks, as one changed in place after it passed: it is
+    sent as it is, and the receiver refuses it."""
+    record.validate = lambda: None  # type: ignore[method-assign]
+    return record
+
+
+def broken() -> QuantizedTensor:
+    """A record that breaks rule 2: a width without a packing (:data:`BROKEN`)."""
+    return QuantizedTensor(
+        Scale=Tensor.from_values(t.f32, (), [1]),
+        Values=Tensor(t.i8, (3,), bytes([1, 2, 3])),
+        Width=3,
+    )
+
+
+class Quantizer(Resource):
+    """FP8 tensors and ``Esiur.QuantizedTensor`` (esiur-dotnet ``docs/tensor-quantized.md``,
+    "Live exchange"): the same surface as ``sys/quantizer`` of the esiur-ts test server."""
+
+    activations = Property(
+        t.tensor(t.f8e4m3),
+        default_factory=lambda: Tensor(t.f8e4m3, (2, 2), bytes([0x38, 0xC0, 0x30, 0x7E])),
+    )
+    gradients = Property(
+        t.tensor(t.f8e5m2),
+        default_factory=lambda: Tensor(t.f8e5m2, (3,), bytes([0x3C, 0x7C, 0x7E])),
+    )
+    weights = Property(
+        t.nullable(t.quantized_tensor), default_factory=lambda: fp8_record(t.f8e4m3, E4M3_VALUES)
+    )
+
+    def __init__(self) -> None:
+        self.received: list[Any] = []
+
+    @function(t.quantized_tensor, [t.quantized_tensor])
+    def negate(self, record: QuantizedTensor) -> QuantizedTensor:
+        """Every FP8 value with its sign changed, which is exact, and the scale doubled; other
+        values are given back as they came."""
+        self.received.append(record)
+        values = as_tensor(record.Values)
+        scale = as_tensor(record.Scale)
+        assert values is not None and scale is not None
+        fp8 = values.element in (t.f8e4m3.identifier, t.f8e5m2.identifier)
+        return QuantizedTensor(
+            Axis=record.Axis,
+            BlockSize=record.BlockSize,
+            Packing=record.Packing,
+            Scale=Tensor.from_values(t.f32, scale.shape, [2 * v for v in scale.values()]),
+            Values=(
+                Tensor(values.element, values.shape, bytes(b ^ 0x80 for b in values.to_bytes()))
+                if fp8
+                else values
+            ),
+            Width=record.Width,
+            ZeroPoint=record.ZeroPoint,
+        )
+
+    @function(t.quantized_tensor)
+    def broken(self) -> QuantizedTensor:
+        """A record that breaks a rule, sent unchecked: the caller refuses it on receipt."""
+        return unchecked(broken())

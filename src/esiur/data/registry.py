@@ -85,7 +85,11 @@ class TypeRegistry:
         self._by_type: dict[type, TypeDefinition] = {}
         self._counter = 0
 
-    def _allocate(self, requested: int | None) -> int:
+    def _allocate(self, requested: int | None, name: str) -> int:
+        # A reserved id or name is refused before the counter moves.
+        from .wellknown import refuse_well_known_registration
+
+        refuse_well_known_registration(requested, name)
         if requested is not None:
             if not 0 < requested < (1 << 64):
                 raise ValueError("A TypeDef id must be between 1 and 2**64 - 1.")
@@ -98,7 +102,13 @@ class TypeRegistry:
                 return self._counter
 
     def add(self, definition: TypeDefinition) -> TypeDefinition:
-        """Register a prebuilt definition (for example one received from a peer)."""
+        """Register a prebuilt definition (for example one received from a peer). An id in the
+        range reserved for well-known definitions, and the name of one, are refused
+        (docs/tensor-quantized.md): those definitions are built in."""
+        # Imported here: the table of well-known definitions is built from this module.
+        from .wellknown import refuse_well_known_registration
+
+        refuse_well_known_registration(definition.id, definition.name)
         if definition.id in self._by_id:
             raise ValueError(f"TypeDef id {definition.id} is already registered.")
         if definition.python_type is not None and definition.python_type in self._by_type:
@@ -129,7 +139,8 @@ class TypeRegistry:
             raise ValueError("A record cannot have two properties with the same name.")
         return self.add(
             TypeDefinition(
-                self._allocate(id), TypeDefKind.RECORD, name or cls.__name__, normalized,
+                self._allocate(id, name or cls.__name__), TypeDefKind.RECORD,
+                name or cls.__name__, normalized,
                 (), cls, factory,
             )
         )
@@ -146,7 +157,8 @@ class TypeRegistry:
             raise ValueError("An enum travels as a one-byte index, so it has at most 256 members.")
         return self.add(
             TypeDefinition(
-                self._allocate(id), TypeDefKind.ENUM, name or cls.__name__, (), constants, cls
+                self._allocate(id, name or cls.__name__), TypeDefKind.ENUM, name or cls.__name__,
+                (), constants, cls,
             )
         )
 

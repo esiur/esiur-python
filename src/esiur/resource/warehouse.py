@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from esiur.data import TypeRegistry
+from esiur.data.wellknown import refuse_well_known_registration, well_known_by_id
 from esiur.security.authentication import AuthenticationProvider
 from esiur.security.encryption import EncryptionProvider
 from esiur.security.permissions import (
@@ -153,6 +154,9 @@ class Warehouse:
         existing = self._types_by_class.get(cls)
         if existing is not None:
             return existing
+        # A local type with the name of a well-known definition is refused, before the counter
+        # moves (docs/tensor-quantized.md).
+        refuse_well_known_registration(None, cls.__name__)
         self._type_counter += 1
         hosted = describe(cls, self._type_counter, self._name_of_type)
         self._types_by_class[cls] = hosted
@@ -164,6 +168,10 @@ class Warehouse:
         return self._types_by_id[type_id]
 
     def _name_of_type(self, type_id: int) -> str:
+        # A well-known definition is named by the built-in table (docs/tensor-quantized.md).
+        well_known = well_known_by_id(type_id)
+        if well_known is not None:
+            return well_known.name
         hosted = self._types_by_id.get(type_id)
         if hosted is not None:
             return hosted.name

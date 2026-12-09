@@ -52,6 +52,7 @@ from esiur.data import (
     plan_box_chunks,
     plan_chunks,
 )
+from esiur.data.quantized import validate_quantized_arguments, validate_quantized_value
 from esiur.data.tensor import (
     describe_missing_region,
     describe_tensor_mismatch,
@@ -246,6 +247,9 @@ class EpResource:
         mismatch = describe_tensor_mismatch(property_.value_type, value)
         if mismatch is not None:
             raise TensorDeclarationError(f"Property `{property_.name}` {mismatch}")
+        # A proxy checks a QuantizedTensor it writes before it sends SetProperty
+        # (docs/tensor-quantized.md, "Validation").
+        validate_quantized_value(value)
         await self.connection.set_property(self.instance_id, property_.index, value)
         # The node sends the modification. A tensor that is unloaded or loading is left to it.
         if property_.index not in self._heads and property_.index not in self._loads:
@@ -290,6 +294,9 @@ class EpResource:
                 raise TensorDeclarationError(
                     f"Argument `{argument.name}` of `{function.name}` {mismatch}"
                 )
+        # So is a QuantizedTensor argument that breaks a rule of its own
+        # (docs/tensor-quantized.md, "Validation").
+        validate_quantized_arguments([value for _, value in given])
         arguments: Sequence[Any] | Mapping[int, Any] = indexed if indexed is not None else args
         if self.typedef.is_static(function):
             target: tuple[Any, ...] = (UInt64(self.type_id or self.typedef.id), UInt16(index))

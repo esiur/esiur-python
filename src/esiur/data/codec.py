@@ -39,6 +39,7 @@ import contextvars
 import datetime as _dt
 import decimal
 import math
+import numbers
 import struct
 import sys
 import uuid
@@ -87,6 +88,7 @@ from .tru import (
 from .typed import TypedList, TypedMap, TypedTuple
 from .typedefinfo import TypeDefInfo, TypeDefKind
 from .values import NotModified, ResourceId, ResourceLink
+from .wellknown import well_known_by_id, well_known_definition_of
 from .widths import (
     Char16,
     Float32,
@@ -467,6 +469,10 @@ def _compose_value(value: Any, depth: int) -> _Tdu:
         return _make(Id.TYPEDEF, _compose_tdu(to_indexed_map(value), depth + 1).composed)
     if isinstance(value, IndexedStructure):
         return _compose_tdu(to_indexed_map(value), depth + 1)
+    # A well-known record (docs/tensor-quantized.md) composes with or without a registry.
+    definition = well_known_definition_of(value)
+    if definition is not None:
+        return _compose_defined(value, definition, depth)
     types = _TYPES.get()
     if types is not None:
         definition = types.definition_of(value)
@@ -491,8 +497,14 @@ def _compose_defined(value: Any, definition: TypeDefinition, depth: int) -> _Tdu
             return _wrap(compose_tdu(Id.NULL))  # not a constant of the enum: like esiur-ts
         return _make(Id.TYPED, bytes([index]), metadata)
     parts: list[bytes] = []
+    well_known = well_known_by_id(definition.id) is definition
     for prop in definition.properties:
-        tdu = _compose_tdu(getattr(value, prop.name), depth + 1)
+        field = getattr(value, prop.name)
+        if well_known:
+            # A Python int carries no width: the integer fields of a well-known record are
+            # written as their declared unsigned type, in the narrowest form that holds them.
+            field = _declared_width(field, prop.value_type)
+        tdu = _compose_tdu(field, depth + 1)
         # A head is written in full, even where the declared field fixes every size.
         if (
             not tdu.head
@@ -505,6 +517,22 @@ def _compose_defined(value: Any, definition: TypeDefinition, depth: int) -> _Tdu
         else:
             parts.append(tdu.composed)
     return _make(Id.TYPED, b"".join(parts), metadata)
+
+
+def _declared_width(value: Any, declared: Tru | None) -> Any:
+    """An integer field cast to its declared ``UInt8`` or ``UInt32`` (docs/tensor-quantized.md,
+    "QuantizedTensor"); anything else as it is."""
+    if (
+        declared is None
+        or isinstance(value, bool)
+        or not isinstance(value, numbers.Integral)
+    ):
+        return value
+    if declared.identifier == TruIdentifier.UINT8:
+        return UInt8(int(value))
+    if declared.identifier == TruIdentifier.UINT32:
+        return UInt32(int(value))
+    return value
 
 
 def _compose_array(items: Iterable[Any], identifier: int, depth: int) -> _Tdu:
@@ -982,6 +1010,11 @@ def _parse_typed(tdu: ParsedTdu, depth: int, lim: _Limits) -> Any:
 
 
 def _parse_defined(tdu: ParsedTdu, tru: TruTypeDef, depth: int, lim: _Limits) -> Any:
+    # A well-known definition is built in: no registry is asked, and none is needed. The TRU
+    # reader has already refused a RemoteType64 reference to one and an id it does not know.
+    well_known = well_known_by_id(tru.type_id)
+    if well_known is not None and not tru.remote:
+        return _parse_record(tdu, well_known, depth, lim)
     if tru.remote:
         raise ParserError("Remote type definitions require a connection.")
     if lim.types is None:
@@ -1185,9 +1218,13 @@ def _parse_leased_item(
         _inherit(current, previous)
     if current.tdu_class == TduClass.TYPED and current.identifier == Id.TYPED:
         tru = current.metadata
-        if isinstance(tru, TruTypeDef) and not tru.remote and lim.types is not None:
-            definition = lim.types.by_id(tru.type_id)
-            if definition.kind == TypeDefKind.RECORD:
+        if isinstance(tru, TruTypeDef) and not tru.remote:
+            # A well-known record has its definition built in, so it is read here with or
+            # without a registry (docs/tensor-quantized.md, "Heads and leases").
+            definition = well_known_by_id(tru.type_id)
+            if definition is None and lim.types is not None:
+                definition = lim.types.by_id(tru.type_id)
+            if definition is not None and definition.kind == TypeDefKind.RECORD:
                 return _parse_record(current, definition, depth, lim, on_head)
         elif isinstance(tru, TruComposite) and tru.identifier in TUPLE_IDENTIFIERS.values():
             return _parse_typed_tuple(current, tru.sub_types, depth, lim, on_head)

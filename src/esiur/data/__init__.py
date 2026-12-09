@@ -19,6 +19,7 @@ from .gvwie import (
 )
 from .lease_ref import LeasePosition, LeaseRef
 from .leases import CallValueError, LeaseErrors
+from .quantized import QuantizedPacking, QuantizedTensor, QuantizedTensorError, quantize_linear
 from .registry import TypeDefConstant, TypeDefinition, TypeDefProperty, TypeRegistry
 from .signature import name64, signature_mode, signature_of
 from .structure import IndexedStructure, member, to_indexed_map
@@ -31,6 +32,10 @@ from .tensor import (
     bfloat16_bits,
     bfloat16_from_float32_bits,
     bfloat16_value,
+    float8_e4m3_bits,
+    float8_e4m3_value,
+    float8_e5m2_bits,
+    float8_e5m2_value,
     is_tensor,
     set_numpy_mapping,
 )
@@ -57,6 +62,7 @@ from .typedefinfo import (
     TypeDefKind,
 )
 from .values import NotModified, ResourceId, ResourceLink
+from .wellknown import QUANTIZED_TENSOR_TYPEDEF_ID
 from .widths import (
     Char16,
     Float32,
@@ -74,18 +80,20 @@ from .widths import (
 
 __all__ = [
     "GROUP_INT16", "GROUP_INT32", "GROUP_INT64", "GROUP_UINT16", "GROUP_UINT32",
-    "GROUP_UINT64", "ArgumentDefFlags", "ArgumentDefInfo", "CallValueError", "Char16", "ConstantDefFlags",
+    "GROUP_UINT64", "QUANTIZED_TENSOR_TYPEDEF_ID", "ArgumentDefFlags", "ArgumentDefInfo", "CallValueError", "Char16", "ConstantDefFlags",
     "ConstantDefInfo", "EventDefFlags", "EventDefInfo", "Float32", "FunctionDefFlags",
     "FunctionDefInfo", "GroupCodec", "IndexedStructure", "Int8", "Int16", "Int32", "Int64",
     "Int128", "LeaseErrors", "LeasePosition", "LeaseRef", "MemberDefInfo", "NotModified", "OperationEffects", "OrderingControl",
     "ParsedTdu", "ParserError", "ParserLimitError", "PropertyDefFlags", "PropertyDefInfo",
+    "QuantizedPacking", "QuantizedTensor", "QuantizedTensorError",
     "RemoteParserLimitError", "ResourceId", "ResourceLink", "StreamMode", "TduClass", "TduIdentifier", "Tensor",
     "TensorDeclarationError", "TensorHead", "TensorRegion", "Tru", "TruComposite", "TruIdentifier",
     "TruPrimitive", "TruTensor", "TruTypeDef", "TypeDefConstant",
     "TypeDefInfo", "TypeDefKind", "TypeDefProperty", "TypeDefinition", "TypeRegistry",
     "TypedList", "TypedMap", "TypedTuple", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128",
     "UndecodableValue",
-    "as_tensor", "bfloat16_bits", "bfloat16_from_float32_bits", "bfloat16_value", "chunk_bytes", "compose", "compose_tdu", "framed_header", "is_tensor", "member", "name64",
-    "parse", "parse_notification", "parse_state_with_length", "parse_with_length", "parse_with_state",
-    "plan_box_chunks", "plan_chunks", "set_numpy_mapping", "signature_mode", "signature_of", "t", "to_indexed_map",
+    "as_tensor", "bfloat16_bits", "bfloat16_from_float32_bits", "bfloat16_value", "chunk_bytes", "compose", "compose_tdu",
+    "float8_e4m3_bits", "float8_e4m3_value", "float8_e5m2_bits", "float8_e5m2_value",
+    "framed_header", "is_tensor", "member", "name64", "parse", "parse_notification", "parse_state_with_length", "parse_with_length", "parse_with_state",
+    "plan_box_chunks", "plan_chunks", "quantize_linear", "set_numpy_mapping", "signature_mode", "signature_of", "t", "to_indexed_map",
 ]

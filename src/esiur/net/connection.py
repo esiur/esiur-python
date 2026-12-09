@@ -68,9 +68,14 @@ from esiur.data.leases import (
     lease_parity,
     read_leased_reply,
 )
+from esiur.data.quantized import (
+    QuantizedTensorError,
+    validate_quantized_arguments,
+    validate_quantized_value,
+)
 from esiur.data.tensor import tensor_byte_length, tensor_value
 from esiur.data.tensor_head import TensorHead, describe_head_mismatch
-from esiur.data.tru import Tru
+from esiur.data.tru import Tru, is_well_known_id
 from esiur.resource import Resource, ResourceCursor, TypeDef, Warehouse
 from esiur.security.authentication import (
     AuthenticationContext,
@@ -809,6 +814,14 @@ class EpConnection:
         except (TypeError, ValueError) as error:
             future.set_exception(AsyncException.from_error(error))
             return future
+        # A QuantizedTensor argument that breaks a rule of its own fails the call here, before
+        # anything is leased or sent, with Execution RUNTIME_EXCEPTION and the rule's message
+        # (docs/tensor-quantized.md, "Validation").
+        try:
+            validate_quantized_arguments(values)
+        except QuantizedTensorError as error:
+            future.set_exception(AsyncException.from_error(error))
+            return future
 
         callback_id = self._next_callback_id()
         state = _CallState(int(action), object(), leased, return_type, function_name)
@@ -1447,6 +1460,13 @@ class EpConnection:
                 if pending.call is not None:
                     self._end_call_state(pending.call)
                 value = self.decode(tdu)
+                # The result of a call is checked as it meets the caller: a QuantizedTensor that
+                # breaks a rule of its own fails the call locally (docs/tensor-quantized.md,
+                # "Validation").
+                refused = _quantized_refusal(value) if pending.call is not None else None
+                if refused is not None:
+                    self._settle_error(pending, refused)
+                    return
                 if pending.resolve and _has_remote_reference(value):
                     self._spawn(self._settle_resolved(pending, value))
                 else:
@@ -1578,8 +1598,20 @@ class EpConnection:
                 self._settle_error(pending, failure)
             return
 
+        # A QuantizedTensor result is checked by its own rules from its heads' descriptors,
+        # before anything is read; one that fails releases the result's leases
+        # (docs/tensor-quantized.md, "Heads and leases").
+        def passes_its_rules() -> bool:
+            refused = _quantized_refusal(read.value)
+            if refused is None:
+                return True
+            self.leases.release_handles(handles)
+            self._settle_error(pending, refused)
+            return False
+
         if state.leased:
-            self._settle_value(pending, replace_lease_refs(read.value, values.__getitem__))
+            if passes_its_rules():
+                self._settle_value(pending, replace_lease_refs(read.value, values.__getitem__))
             return
 
         # Before any read: the declared return type, and what a tensor here holds.
@@ -1589,6 +1621,10 @@ class EpConnection:
                 self.leases.release_handles(handles)
                 self._settle_error(pending, refused)
                 return
+        # Then the record's own rules, as the node runs its step 3 before its step 4; then
+        # maximum_result_load, in the load below.
+        if not passes_its_rules():
+            return
 
         # A caller that gives up while the result loads releases what is left of it.
         def given_up(done: asyncio.Future[Any]) -> None:
@@ -1837,6 +1873,11 @@ class EpConnection:
                 parts.append(value)
                 offset += used
             age, date, value = parts
+            # A QuantizedTensor that breaks its own rules fails the attach of the resource with
+            # the rule's message (docs/tensor-quantized.md, "Validation").
+            refused = _quantized_refusal(value)
+            if refused is not None:
+                raise refused
             state.append(
                 (
                     property_.index,
@@ -1905,6 +1946,9 @@ class EpConnection:
         known = self._typedefs.get(type_id)
         if known is not None:
             return known
+        if is_well_known_id(type_id):
+            # Built in, never asked for (docs/tensor-quantized.md, "Well-known definitions").
+            raise _malformed(f"TypeDef {type_id} is well-known and is never taken from a peer.")
         info = await self.send_request(EpPacketRequest.TYPEDEF_BY_ID, UInt64(type_id))
         return self._remember_typedef(info, type_id)
 
@@ -1922,6 +1966,11 @@ class EpConnection:
                 raise _decode_failure(error) from error
         if not isinstance(info, TypeDefInfo):
             raise _malformed("The peer did not return a TypeDef.")
+        for type_id in (info.id, requested_id):
+            if type_id and is_well_known_id(type_id):
+                # A well-known definition is taken from the built-in table only: nothing a peer
+                # sends for one is kept (docs/tensor-quantized.md, "Sync and caching").
+                raise _malformed(f"TypeDef {type_id} is well-known and is never taken from a peer.")
         typedef = TypeDef(info)
         if info.id != 0:
             self._typedefs[info.id] = typedef
@@ -2113,6 +2162,16 @@ class EpConnection:
                     )
                 else:
                     resource._discard_undecodable(index, cursor, value.error)
+            elif not region and (refused := _quantized_refusal(value)) is not None:
+                # A QuantizedTensor that breaks its own rules is dropped: a property keeps its
+                # value and nothing is asked again, since the node would send the same record
+                # (docs/tensor-quantized.md, "Validation").
+                logger.warning(
+                    "EP dropped a notification of member %d of resource %d: %s",
+                    index,
+                    resource.instance_id,
+                    refused.message,
+                )
             elif region:
                 resource._update_property_region(index, values[5], values[6], values[7], cursor, date)
             elif action == EpPacketNotification.PROPERTY_MODIFIED:
@@ -2809,6 +2868,18 @@ def _reply_decode_failure(error: Exception) -> AsyncException:
         else ExceptionCode.PARSE_ERROR
     )
     return AsyncException(ErrorType.MANAGEMENT, code, str(error))
+
+
+def _quantized_refusal(value: Any) -> AsyncException | None:
+    """How a value that is a QuantizedTensor breaking its own rules is refused where it meets
+    this side (docs/tensor-quantized.md, "Validation"): Execution ``RUNTIME_EXCEPTION`` with the
+    rule's message, caused by the :class:`~esiur.data.QuantizedTensorError`. ``None`` for a
+    value that passes, and for any value that is not a QuantizedTensor."""
+    try:
+        validate_quantized_value(value)
+    except QuantizedTensorError as error:
+        return AsyncException.from_error(error)
+    return None
 
 
 def _lease_transfer_failed(message: str) -> AsyncException:

@@ -16,7 +16,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .tru import Tru, TruComposite, TruIdentifier, TruPrimitive, TruTensor, tuple_identifier
+from .tru import (
+    Tru,
+    TruComposite,
+    TruIdentifier,
+    TruPrimitive,
+    TruTensor,
+    TruTypeDef,
+    tuple_identifier,
+)
 
 
 class _Types:
@@ -41,6 +49,12 @@ class _Types:
     #: bfloat16, the upper half of a binary32. Valid only as the element type of a tensor:
     #: ``t.tensor(t.bf16)``.
     bf16 = TruPrimitive(TruIdentifier.BFLOAT16)
+    #: OCP E4M3, ``float8_e4m3fn``. Valid only as the element type of a tensor:
+    #: ``t.tensor(t.f8e4m3)``.
+    f8e4m3 = TruPrimitive(TruIdentifier.FLOAT8_E4M3)
+    #: OCP E5M2, ``float8_e5m2``. Valid only as the element type of a tensor:
+    #: ``t.tensor(t.f8e5m2)``.
+    f8e5m2 = TruPrimitive(TruIdentifier.FLOAT8_E5M2)
     f32 = TruPrimitive(TruIdentifier.FLOAT32)
     f64 = TruPrimitive(TruIdentifier.FLOAT64)
     decimal = TruPrimitive(TruIdentifier.DECIMAL)
@@ -49,6 +63,10 @@ class _Types:
     datetime = TruPrimitive(TruIdentifier.DATETIME)
     resource = TruPrimitive(TruIdentifier.RESOURCE)
     record = TruPrimitive(TruIdentifier.RECORD)
+    #: The well-known record ``Esiur.QuantizedTensor`` (TypeDef ``0xFFFFFFFFFFFFFF01``), for a
+    #: hosted member of that type: ``46 01 FF FF FF FF FF FF FF``. ``t.nullable(...)`` gives the
+    #: nullable form.
+    quantized_tensor = TruTypeDef(0xFFFF_FFFF_FFFF_FF01)
 
     @staticmethod
     def list(element: Tru) -> TruComposite:
