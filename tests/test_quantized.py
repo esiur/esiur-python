@@ -438,18 +438,24 @@ def test_integer_fields_are_written_as_their_declared_unsigned_types() -> None:
     record.BlockSize = numpy.int64(300)
     record.Axis = numpy.uint8(1)
     assert compose(record) == wire
-    # A value the declared type cannot hold is refused by the composer.
+    # An integral float in range is written as the declared type too.
+    record.BlockSize = 300.0
+    assert compose(record) == wire
+    # A value the declared type cannot hold is written as received, in the narrowest integer
+    # type, so a relay forwards it and the node that binds it refuses it by rule 0.
     record.BlockSize = -1
-    with pytest.raises(OverflowError, match="unsigned expected"):
-        compose(record)
+    assert compose(record).startswith(bytes.fromhex("0801" "09ff" "0800"), 12)
+    assert parse(compose(record)).BlockSize == -1
     record.BlockSize = 1 << 33
-    with pytest.raises(OverflowError, match="does not fit in UInt32"):
-        compose(record)
+    assert compose(record).startswith(bytes.fromhex("0801" "200000000002000000" "0800"), 12)
+    assert parse(compose(record)).BlockSize == 1 << 33
     # A bool is not an integer field: it travels as a Boolean, and validate refuses it.
     record.BlockSize = True
     with pytest.raises(QuantizedTensorError) as refused:
         record.validate()
-    assert str(refused.value) == "QuantizedTensor `BlockSize` must be an integer, not True."
+    assert str(refused.value) == (
+        "QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not True."
+    )
 
 
 @pytest.mark.parametrize(
@@ -481,7 +487,43 @@ def test_integer_fields_are_written_as_their_declared_unsigned_types() -> None:
         ),
         (
             {"Packing": 9, "Width": 4, "BlockSize": 2.5},
-            "QuantizedTensor `BlockSize` must be an integer, not 2.5.",
+            "QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not 2.5.",
+        ),
+        (
+            {"Axis": 300},
+            "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not 300.",
+        ),
+        (
+            {"Axis": -1, "BlockSize": -1},
+            "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not -1.",
+        ),
+        (
+            {"BlockSize": None},
+            "QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not Null.",
+        ),
+        (
+            {"Packing": None},
+            "QuantizedTensor `Packing` must be an integer from 0 to 255, not Null.",
+        ),
+        (
+            {"Width": None},
+            "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not Null.",
+        ),
+        (
+            {"Packing": 300, "Width": -1},
+            "QuantizedTensor `Packing` must be an integer from 0 to 255, not 300.",
+        ),
+        (
+            {"Width": float("nan")},
+            "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not nan.",
+        ),
+        (
+            {"Width": "3"},
+            "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not '3'.",
+        ),
+        (
+            {"Values": None, "Packing": 2.0, "Axis": 0.5},
+            "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not 0.5.",
         ),
     ],
 )
@@ -596,12 +638,14 @@ def test_a_scale_of_another_element_is_refused() -> None:
         record.validate()
 
 
-def test_a_negative_axis_is_outside_the_values() -> None:
+def test_a_negative_axis_is_refused_by_rule_0() -> None:
     record = record_of("per-channel-int8")
     record.Axis = -1
     with pytest.raises(QuantizedTensorError) as refused:
         record.validate()
-    assert str(refused.value) == "QuantizedTensor `Axis` -1 is outside values of rank 2."
+    assert str(refused.value) == (
+        "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not -1."
+    )
 
 
 def test_heads_and_leases_are_checked_by_their_descriptors() -> None:

@@ -502,7 +502,7 @@ def _compose_defined(value: Any, definition: TypeDefinition, depth: int) -> _Tdu
         field = getattr(value, prop.name)
         if well_known:
             # A Python int carries no width: the integer fields of a well-known record are
-            # written as their declared unsigned type, in the narrowest form that holds them.
+            # written as their declared unsigned type, or as received when out of its range.
             field = _declared_width(field, prop.value_type)
         tdu = _compose_tdu(field, depth + 1)
         # A head is written in full, even where the declared field fixes every size.
@@ -521,18 +521,45 @@ def _compose_defined(value: Any, definition: TypeDefinition, depth: int) -> _Tdu
 
 def _declared_width(value: Any, declared: Tru | None) -> Any:
     """An integer field cast to its declared ``UInt8`` or ``UInt32`` (docs/tensor-quantized.md,
-    "QuantizedTensor"); anything else as it is."""
-    if (
-        declared is None
-        or isinstance(value, bool)
-        or not isinstance(value, numbers.Integral)
-    ):
+    "QuantizedTensor"); anything else as it is. A field out of the declared range, as a record
+    decoded from a peer may hold, is written as it was received, so a relay forwards it and the
+    node that binds it refuses it by rule 0: in the narrowest integer type that holds it,
+    unsigned when positive and signed when negative."""
+    if declared is None or isinstance(value, bool):
         return value
     if declared.identifier == TruIdentifier.UINT8:
-        return UInt8(int(value))
-    if declared.identifier == TruIdentifier.UINT32:
-        return UInt32(int(value))
-    return value
+        maximum = 0xFF
+    elif declared.identifier == TruIdentifier.UINT32:
+        maximum = 0xFFFF_FFFF
+    else:
+        return value
+    integral = isinstance(value, numbers.Integral) or (
+        isinstance(value, float) and math.isfinite(value) and value.is_integer()
+    )
+    if not integral:
+        return value
+    integer = int(value)
+    if 0 <= integer <= maximum:
+        return UInt8(integer) if maximum == 0xFF else UInt32(integer)
+    if not isinstance(value, int):
+        return value
+    if integer < 0:
+        return _narrowest_signed(integer) if integer >= _INT64_MIN else value
+    return _narrowest_unsigned(integer) if integer <= _UINT64_MAX else value
+
+
+def _narrowest_signed(integer: int) -> Any:
+    for kind, bits in ((Int8, 8), (Int16, 16), (Int32, 32)):
+        if integer >= -(1 << (bits - 1)):
+            return kind(integer)
+    return Int64(integer)
+
+
+def _narrowest_unsigned(integer: int) -> Any:
+    for kind, bits in ((UInt8, 8), (UInt16, 16), (UInt32, 32)):
+        if integer < 1 << bits:
+            return kind(integer)
+    return UInt64(integer)
 
 
 def _compose_array(items: Iterable[Any], identifier: int, depth: int) -> _Tdu:

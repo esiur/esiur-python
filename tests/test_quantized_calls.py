@@ -28,6 +28,7 @@ from esiur.data import (
     Tensor,
     TensorDeclarationError,
     as_tensor,
+    compose,
     float8_e4m3_value,
     parse,
     t,
@@ -656,6 +657,56 @@ async def test_each_record_of_quantized_rejects_is_refused_with_its_message_at_e
             assert node.id not in node.client._attached
         finally:
             await node.close()
+
+
+async def test_each_record_of_quantized_fields_breaking_rule_0_is_refused_the_others_taken() -> (
+    None
+):
+    # Rule 0: integer fields sent as other types. A record sent unchecked is written as it was
+    # decoded, never narrowed to the declared types, so the node sees the value that was sent.
+    entries = FIXTURE["quantizedFields"]
+    assert len([entry for entry in entries if entry["message"] is not None]) >= 7
+    node = await Node.start()
+    try:
+        weights = node.quantizer.weights
+        for entry in entries:
+            label, message = entry["name"], entry["message"]
+
+            def read(hex_: str = entry["hex"]) -> QuantizedTensor:
+                value = parse(bytes.fromhex(hex_))
+                assert isinstance(value, QuantizedTensor)
+                return value
+
+            if message is None:
+                # In range: an argument and a return value go through, with the declared types.
+                declared = compose(read())
+                node.quantizer.received.clear()
+                await node.remote.negate(read())
+                assert (label, compose(node.quantizer.received[0])) == (label, declared)
+                node.quantizer.result = read()
+                assert (label, compose(await node.remote.make())) == (label, declared)
+                continue
+            with pytest.raises(QuantizedTensorError) as raised:
+                node.remote.negate(read())
+            assert (label, str(raised.value)) == (label, message)
+            node.quantizer.received.clear()
+            error = await failure(node.remote.negate(unchecked(read())))
+            assert (label, refusal(error)) == (label, refused(message))
+            assert answered_by_the_node(error), label
+            assert node.quantizer.received == [], label
+            error = await failure(node.client.set_property(node.id, node.prop("weights"), read()))
+            assert (label, refusal(error)) == (label, refused(message))
+            node.quantizer.result = read()
+            error = await failure(node.remote.make())
+            assert (label, refusal(error)) == (label, refused(message))
+            assert answered_by_the_node(error), label
+            node.quantizer.result = unchecked(read())
+            error = await failure(node.remote.make())
+            assert (label, refusal(error)) == (label, refused(message))
+            assert str(error.__cause__) == message, label
+        assert node.quantizer.weights is weights
+    finally:
+        await node.close()
 
 
 async def test_an_argument_that_breaks_the_rules_is_answered_and_the_next_call_is_served() -> None:

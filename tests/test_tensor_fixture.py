@@ -126,7 +126,7 @@ def given(tensor: Tensor, mapping: str) -> Any:
 def test_the_fixture_is_the_one_this_library_speaks() -> None:
     assert FIXTURE["fixtureVersion"] == 1
     assert FIXTURE["protocolVersion"] == 2
-    assert sum(len(v) for v in FIXTURE.values() if isinstance(v, list)) == 1010
+    assert sum(len(v) for v in FIXTURE.values() if isinstance(v, list)) == 1019
     # The element types of the fixture are those of this library.
     assert set(ELEMENTS) == {entry["element"] for entry in FIXTURE["tensors"]}
     assert len(ELEMENTS) == ELEMENT_COUNT
@@ -826,3 +826,45 @@ def test_quantized_rejects(entry: dict[str, Any], mapping: str) -> None:
         assert outcomes[boundary]["code"] == ExceptionCode.RUNTIME_EXCEPTION
     assert outcomes["reply"]["local"] is True
     assert (outcomes["attachReply"], outcomes["notification"]) == ("attachFails", "dropped")
+
+
+@pytest.mark.parametrize("entry", named("quantizedFields"))
+def test_quantized_fields(entry: dict[str, Any]) -> None:
+    # Rule 0: the parser never validates and keeps each integer field as the wire gave it.
+    read = parse(bytes.fromhex(entry["hex"]))
+    assert isinstance(read, QuantizedTensor)
+    if entry["message"] is not None:
+        assert entry["dequantized"] is None
+        for refused_by in (read.validate, read.dequantize):
+            with pytest.raises(QuantizedTensorError) as refused:
+                refused_by()
+            assert str(refused.value) == entry["message"]
+        # Composed again, as a relay forwards it, the record is written as it was received.
+        assert compose(read).hex() == entry["hex"]
+        return
+    read.validate()
+    # The same record with the declared types: one of the quantized entries.
+    twins = [d for d in FIXTURE["quantized"] if d["hex"] == compose(read).hex()]
+    assert len(twins) == 1
+    assert twins[0]["dequantized"] == entry["dequantized"]
+    pytest.importorskip("numpy")
+    real = read.dequantize()
+    assert str(real.dtype) == "float32"
+    assert list(real.shape) == entry["dequantized"]["shape"]
+    assert real.astype("<f4").tobytes().hex() == entry["dequantized"]["data"]
+
+
+def test_quantized_fields_has_the_entries_of_the_document() -> None:
+    assert [d["name"] for d in FIXTURE["quantizedFields"]] == [
+        "axis-uint16-300",
+        "packing-uint16-300",
+        "blocksize-int8-minus-1",
+        "width-uint64-2pow32",
+        "blocksize-null",
+        "width-null",
+        "packing-null",
+        "axis-int8-blocksize-uint64",
+        "width-uint16",
+    ]
+    for entry in FIXTURE["quantizedFields"]:
+        assert list(entry) == ["name", "hex", "message", "dequantized"]

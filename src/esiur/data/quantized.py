@@ -26,7 +26,7 @@ import math
 import numbers
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple, NoReturn
 
 from .tensor import (
     _FORMATS,
@@ -43,6 +43,7 @@ from .tensor import (
 )
 from .tensor_head import TensorHead
 from .tru import Tru, TruIdentifier, TruTensor, tensor_element_name
+from .widths import Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64
 
 
 class QuantizedPacking:
@@ -136,7 +137,7 @@ class QuantizedTensorError(TensorDeclarationError):
     ``RuntimeException`` and this message."""
 
 
-def _fail(message: str) -> Any:
+def _fail(message: str) -> NoReturn:
     raise QuantizedTensorError(f"QuantizedTensor {message}")
 
 
@@ -175,17 +176,65 @@ _UINT8_MAX = 0xFF
 _UINT32_MAX = 0xFFFFFFFF
 
 
-def _integer(value: Any, name: str, maximum: int | None = None) -> int:
-    """A field that holds a number, as an ``int``; with ``maximum``, one its declared unsigned
-    type can hold, so a record that passes :meth:`QuantizedTensor.validate` can be written."""
-    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
-        raise QuantizedTensorError(f"QuantizedTensor `{name}` must be an integer, not {value!r}.")
-    number = int(value)
-    if maximum is not None and not 0 <= number <= maximum:
-        raise QuantizedTensorError(
-            f"QuantizedTensor `{name}` must be an integer from 0 to {maximum}, not {number}."
-        )
-    return number
+#: The width wrappers an integer field may hold when a record is built in code.
+_INTEGER_WRAPPERS = (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64)
+
+
+def _integer_value(value: Any) -> int | None:
+    """The integer a field holds, whatever integer type it was decoded or built as: an ``int``
+    (``Int128`` and ``UInt128`` too), a width wrapper, or a ``float`` with a finite integral
+    value. ``None`` for anything else, ``bool`` included."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, _INTEGER_WRAPPERS):
+        return int(value.value)
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _named(value: Any) -> str:
+    """A value that is not an integer, named by its text (rule 0 pins no text for it)."""
+    if isinstance(value, float):
+        return str(value)
+    return repr(value)
+
+
+def _integer_field(name: str, value: Any, maximum: int, nullable: bool = False) -> int | None:
+    """Rule 0 for one field: the value, whatever type it was decoded as, is an integer from 0
+    to ``maximum`` (``None`` too where ``nullable``); the result is a plain ``int``."""
+    allowed = f"{'null or ' if nullable else ''}an integer from 0 to {maximum}"
+    if value is None:
+        if nullable:
+            return None
+        _fail(f"`{name}` must be {allowed}, not Null.")
+    number = _integer_value(value)
+    if number is not None and 0 <= number <= maximum:
+        return number
+    _fail(f"`{name}` must be {allowed}, not {number if number is not None else _named(value)}.")
+
+
+class _IntegerFields(NamedTuple):
+    """The integer fields of a record after rule 0, as plain ``int`` values."""
+
+    axis: int | None
+    block_size: int
+    packing: int
+    width: int
+
+
+def _integer_fields(record: QuantizedTensor) -> _IntegerFields:
+    """Rule 0 of "Validation": ``Axis``, ``BlockSize``, ``Packing`` and ``Width`` in that order,
+    by value, so a field a peer sent as another integer type passes when its value is in
+    range."""
+    axis = _integer_field("Axis", record.Axis, _UINT8_MAX, nullable=True)
+    block_size = _integer_field("BlockSize", record.BlockSize, _UINT32_MAX)
+    packing = _integer_field("Packing", record.Packing, _UINT8_MAX)
+    width = _integer_field("Width", record.Width, _UINT32_MAX)
+    assert block_size is not None and packing is not None and width is not None
+    return _IntegerFields(axis, block_size, packing, width)
 
 
 @dataclass(eq=False)
@@ -200,7 +249,10 @@ class QuantizedTensor:
 
     The tensor fields hold a :class:`~esiur.data.Tensor` or a ``numpy.ndarray``; under the handle
     API a field that was a head holds a ``TensorLease`` (:meth:`from_leased` loads them). The four
-    integer fields hold plain ``int`` values and are written as their declared unsigned types.
+    integer fields hold plain ``int`` values and are written as their declared unsigned types. A
+    decoded record keeps them as the wire gave them (a peer may send ``BlockSize`` as a ``UInt64``
+    or ``Null`` in ``Width``): rule 0 of :meth:`validate` checks them by value, and a field out of
+    its declared range is written again as it was received.
 
     The fields are named as on the wire and declared in the order of the definition, which is
     frozen at 4.0: a later form is a new definition with a new id, never a change to this one. A
@@ -234,7 +286,14 @@ class QuantizedTensor:
         code this library does not know, the check is reduced to rule 1, ``Values`` of ``UInt8``
         with rank 1 or more, ``Width`` 0 only for an empty last dimension, and rule 3.
 
+        Rule 0 comes first: ``Axis`` (``None`` or 0 to 255), ``BlockSize`` (0 to 4294967295),
+        ``Packing`` (0 to 255) and ``Width`` (0 to 4294967295) hold integers in range, of
+        whatever integer type they were decoded as; a ``float`` with an integral value passes too.
+
         Raises :class:`QuantizedTensorError` with the message of the first rule that fails."""
+        # Rule 0: the integer fields, whatever integer type they were decoded as.
+        axis, block_size, packing, width = _integer_fields(self)
+
         # Rule 1: the element of Values.
         values = _descriptor_of(self.Values)
         if values is None:
@@ -249,9 +308,7 @@ class QuantizedTensor:
             )
 
         # Rule 2: the packing and the width.
-        packing = _integer(self.Packing if self.Packing is not None else 0, "Packing", _UINT8_MAX)
-        width = _integer(self.Width if self.Width is not None else 0, "Width", _UINT32_MAX)
-        known = 0 <= packing < len(_PACKING_NAMES)
+        known = packing < len(_PACKING_NAMES)
         named = f"packing {_PACKING_NAMES[packing] if known else packing}"
         shape = _shape(values)
         logical = shape
@@ -286,16 +343,8 @@ class QuantizedTensor:
         # built in code can hold, is refused rather than widened unrounded.
         if scale.element != TruIdentifier.FLOAT32:
             _fail(f"`Scale` must be a tensor of Float32, not {scale}.")
-        axis = None if self.Axis is None else _integer(self.Axis, "Axis")
-        if axis is not None and not 0 <= axis < len(logical):
+        if axis is not None and axis >= len(logical):
             _fail(f"`Axis` {axis} is outside values of rank {len(logical)}.")
-        if axis is not None:
-            _integer(axis, "Axis", _UINT8_MAX)
-        # Every integer field is read, and must fit its declared type, under the reduced rules
-        # too: the record is written with these fields whatever its packing.
-        block_size = _integer(
-            self.BlockSize if self.BlockSize is not None else 0, "BlockSize", _UINT32_MAX
-        )
 
         if not known:
             return
@@ -355,8 +404,9 @@ class QuantizedTensor:
         if not isinstance(values, TruTensor):
             raise TypeError("QuantizedTensor `Values` is not a tensor.")
         shape = _shape(values)
-        if self.Packing and shape:
-            return (*shape[:-1], int(self.Width))
+        fields = _integer_fields(self)
+        if fields.packing and shape:
+            return (*shape[:-1], fields.width)
         return shape
 
     def dequantize(self) -> Any:
@@ -372,19 +422,15 @@ class QuantizedTensor:
         know."""
         self.validate()
         numpy = _require_numpy("dequantize")
-        packing = int(self.Packing or 0)
+        axis, block_size, packing, width = _integer_fields(self)
         _known_packing(packing)
         values = _loaded(self.Values, "Values")
         scale = _loaded(self.Scale, "Scale")
         zero_point = _loaded(self.ZeroPoint, "ZeroPoint")
         assert values is not None and scale is not None
         logical = self.logical_shape
-        axis = self.Axis
-        block_size = int(self.BlockSize or 0)
 
-        real_values = (
-            _widened(values) if packing == 0 else _unpacked(values, packing, int(self.Width))
-        )
+        real_values = _widened(values) if packing == 0 else _unpacked(values, packing, width)
         scales = _expanded(_widened(scale), logical, axis, block_size)
         zeros: Any = (
             0.0
@@ -410,6 +456,7 @@ class QuantizedTensor:
         Raises :class:`QuantizedTensorError` with the message of :meth:`validate`, ``TypeError``
         for a field that is a lease reference with no handle, and the error of a load."""
         record.validate()
+        axis, block_size, packing, width = _integer_fields(record)
 
         async def load(field: Any, name: str) -> Any:
             if field is None or as_tensor_like(field):
@@ -428,12 +475,12 @@ class QuantizedTensor:
             load(record.ZeroPoint, "ZeroPoint"),
         )
         return cls(
-            Axis=record.Axis,
-            BlockSize=record.BlockSize,
-            Packing=record.Packing,
+            Axis=axis,
+            BlockSize=block_size,
+            Packing=packing,
             Scale=scale,
             Values=values,
-            Width=record.Width,
+            Width=width,
             ZeroPoint=zero_point,
         )
 
@@ -507,6 +554,7 @@ class QuantizedTensor:
         to binary64 exactly. Any other record is refused with
         ``to_torch: PyTorch has no quantized tensor for this record.``"""
         self.validate()
+        fields = _integer_fields(self)
         values = _loaded(self.Values, "Values")
         scale = _loaded(self.Scale, "Scale")
         zero_point = _loaded(self.ZeroPoint, "ZeroPoint")
@@ -518,8 +566,8 @@ class QuantizedTensor:
         }
         if (
             values.element not in torch_types
-            or self.Packing
-            or self.BlockSize
+            or fields.packing
+            or fields.block_size
             or scale.rank > 1
         ):
             raise ValueError("to_torch: PyTorch has no quantized tensor for this record.")
@@ -543,7 +591,7 @@ class QuantizedTensor:
             int_repr,
             torch.from_numpy(numpy.array(scales, dtype=numpy.float64)),
             torch.from_numpy(numpy.array(zeros, dtype=numpy.int64)),
-            int(self.Axis or 0),
+            fields.axis or 0,
         )
 
     @classmethod
@@ -589,7 +637,11 @@ class QuantizedTensor:
         values = _loaded(self.Values, "Values")
         scale = _loaded(self.Scale, "Scale")
         assert values is not None and scale is not None
-        if values.element not in _FLOAT8 or self.ZeroPoint is not None or self.Packing:
+        if (
+            values.element not in _FLOAT8
+            or self.ZeroPoint is not None
+            or _integer_fields(self).packing
+        ):
             raise ValueError("to_float8: the record holds no FP8 values.")
         torch = importlib.import_module("torch")
         numpy = _require_numpy("to_float8")
@@ -723,7 +775,7 @@ class QuantizedTensor:
         * ``output_dtype``: the ``TensorProto`` type of ``y``."""
         self.validate()
         numpy = _require_numpy("onnx_parameters")
-        packing = int(self.Packing or 0)
+        axis, block_size, packing, width = _integer_fields(self)
         _known_packing(packing)
         values = _loaded(self.Values, "Values")
         scale = _loaded(self.Scale, "Scale")
@@ -735,7 +787,7 @@ class QuantizedTensor:
 
         if packing:
             ml_dtypes = _require_ml_dtypes("onnx_parameters")
-            codes = _codes(values, packing, int(self.Width))
+            codes = _codes(values, packing, width)
             name = _PACKED_NAMES[packing]
             dtype = getattr(ml_dtypes, name)
             y = _from_codes(codes, packing).astype(dtype)
@@ -756,8 +808,8 @@ class QuantizedTensor:
             "y": y,
             "y_scale": y_scale,
             "y_zero_point": zeros,
-            "axis": 1 if self.Axis is None else int(self.Axis),
-            "block_size": int(self.BlockSize or 0),
+            "axis": 1 if axis is None else axis,
+            "block_size": block_size,
             "output_dtype": output,
         }
 
