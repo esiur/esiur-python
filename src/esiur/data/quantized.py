@@ -28,6 +28,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple, NoReturn
 
+from .ragged import RaggedTensor
 from .tensor import (
     _FORMATS,
     Tensor,
@@ -150,7 +151,12 @@ def _descriptor_of(field: Any) -> TruTensor | str | None:
     if field is None:
         return None
     if isinstance(field, TensorHead):
-        return field.descriptor
+        # A ragged head names its ragged descriptor, which rule 1 refuses.
+        return field.descriptor if field.ragged is None else str(field)
+    if isinstance(field, RaggedTensor):
+        # Rule 1 refuses a ragged value by its descriptor (docs/tensor-ragged.md, "Quantized
+        # tensors").
+        return str(field)
     try:
         descriptor = tensor_descriptor(field)
     except TypeError:
@@ -159,7 +165,7 @@ def _descriptor_of(field: Any) -> TruTensor | str | None:
         return descriptor
     head = getattr(field, "head", None)
     if isinstance(head, TensorHead):
-        return head.descriptor
+        return head.descriptor if head.ragged is None else str(head)
     return type(field).__name__
 
 

@@ -24,9 +24,11 @@ from memory_socket import MemorySocket
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
 from esiur.data import (
+    RAGGED,
     LeaseErrors,
     LeasePosition,
     LeaseRef,
+    RaggedTensor,
     Tensor,
     TensorHead,
     TypedMap,
@@ -1517,6 +1519,18 @@ def owner_tensor(shape: list[int]) -> Tensor:
     return Tensor(t.f32, tuple(shape), array("f", (i + 0.5 for i in range(length))).tobytes())
 
 
+def owner_value(lease: dict[str, Any]) -> Tensor | RaggedTensor:
+    """What the owner leases in a script: a float tensor of the lease's shape, or for a lease
+    with offsets the ragged value of that shape whose values tensor is such a tensor
+    (docs/tensor-ragged.md, "Leases")."""
+    if "offsets" not in lease:
+        return owner_tensor(lease["shape"])
+    shape = lease["shape"]
+    last = max(i for i, size in enumerate(shape) if size == RAGGED)
+    values = owner_tensor([lease["offsets"][-1][-1], *shape[last + 1 :]])
+    return RaggedTensor(t.f32, shape, lease["offsets"], values)
+
+
 def callback_of(data: bytes) -> int:
     packet = EpPacket()
     packet.parse(data)
@@ -1572,7 +1586,7 @@ async def test_lease_scripts_live(script: dict[str, Any], monkeypatch: pytest.Mo
         for lease in script["leases"]:
             assert lease["dtype"] == "float32"
             own.leases._next_id = lease["leaseId"]
-            assert own.leases.register_owned_lease(owner_tensor(lease["shape"])) == lease["leaseId"]
+            assert own.leases.register_owned_lease(owner_value(lease)) == lease["leaseId"]
 
         sent = len(own_socket.sent)
         expected = script["expect"]
@@ -1656,6 +1670,14 @@ def live_choices() -> list[Any]:
     ]
 
 
+def ragged_of_sizes(element_bytes: int, offset_bytes: int) -> RaggedTensor:
+    """A ``Ragged<UInt8>[rows,~]`` value of ``element_bytes`` elements whose offsets take
+    ``offset_bytes``: the elements in the last row."""
+    rows = offset_bytes // 4 - 1
+    offsets = [0] * rows + [element_bytes]
+    return RaggedTensor(t.u8, (rows, RAGGED), [offsets], Tensor(t.u8, (element_bytes,), bytes(element_bytes)))
+
+
 @pytest.mark.parametrize("entry", live_choices())
 async def test_lease_choices_live(entry: dict[str, Any]) -> None:
     limits = entry["limits"]
@@ -1675,8 +1697,23 @@ async def test_lease_choices_live(entry: dict[str, Any]) -> None:
     try:
         # No node behind the call: what is sent is what is compared.
         server._process_request = lambda *args: None  # type: ignore[method-assign]
-        tensors = [Tensor(t.u8, (length,), bytes(length)) for length in lengths]
+        offsets: list[int] = entry.get("offsetBytes") or [0] * len(lengths)
+        tensors = [
+            ragged_of_sizes(length, offset_bytes)
+            if offset_bytes
+            else Tensor(t.u8, (length,), bytes(length))
+            for length, offset_bytes in zip(lengths, offsets, strict=True)
+        ]
         start = len(a.sent)
+        if entry.get("refused"):
+            # Sender rule 6 (docs/tensor-ragged.md, "Leases"): nothing is sent, and the caller
+            # fails locally with Management ParserLimitExceeded.
+            with pytest.raises(AsyncException) as refused:
+                await asyncio.wait_for(client.invoke(7, 0, *tensors), 2)
+            assert refused.value.type == ErrorType.MANAGEMENT
+            assert refused.value.code == ExceptionCode.PARSER_LIMIT_EXCEEDED
+            assert not calls_sent(a, start)
+            return
         answer = client.invoke(7, 0, *tensors)
         await eventually(lambda: bool(calls_sent(a, start)), "the call")
         (call,) = calls_sent(a, start)

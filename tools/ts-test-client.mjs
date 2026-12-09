@@ -19,6 +19,9 @@
 // {quantized: true} it reads the FP8 tensors and the Esiur.QuantizedTensor of sys/quantizer, calls its
 // negate with FP8 records and with per-channel Int8 values it leases, and has records that break a rule
 // refused on both sides (docs/tensor-quantized.md, "Live exchange"); it reports them under "quantized".
+// With {ragged: true} it reads the ragged tensors of sys/tokenizer, one inline and one as a head, reads
+// and writes rows, calls with ragged values inline and leased, and has a ragged value as a region
+// refused (docs/tensor-ragged.md); it reports them under "ragged".
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -42,6 +45,7 @@ import { LeaseRef } from "${root}/src/data/LeaseRef.ts";
 import { TruIdentifier } from "${root}/src/data/TruIdentifier.ts";
 import { QuantizedTensor } from "${root}/src/resource/QuantizedTensor.ts";
 import { TensorLease } from "${root}/src/protocol/index.ts";
+import { RaggedTensor } from "${root}/src/data/RaggedTensor.ts";
 
 const options = ${JSON.stringify(options)};
 // This client hosts the server account (so it can check the server) and proves its own identity.
@@ -67,7 +71,7 @@ const connectOptions = options.authenticationMode ? {
 } : {};
 if (options.tensorChunkSize != null) connectOptions.tensorChunkSize = options.tensorChunkSize;
 if (options.maximumTensorSize != null) connectOptions.maximumTensorSize = options.maximumTensorSize;
-if (options.calls || options.quantized) connectOptions.inlineTensorLimit = 1024;
+if (options.calls || options.quantized || options.ragged) connectOptions.inlineTensorLimit = 1024;
 let connection;
 try {
   connection = await EpConnection.connect("ws://127.0.0.1:${port}", warehouse, connectOptions);
@@ -279,6 +283,50 @@ if (options.quantized) {
   unchecked.validate = () => {};
   result.argument = await refused(() => quantizer.negate(unchecked));
   result.reply = await refused(() => quantizer.broken());
+  await sleep(200);
+  result.heldAfter = connection.leases.heldCount;
+  result.ownedAfter = connection.leases.ownedCount;
+}
+// Ragged tensors (docs/tensor-ragged.md), against sys/tokenizer of the server.
+if (options.ragged) {
+  const tokenizer = await connection.get("sys/tokenizer");
+  const id = tokenizer.ResourceInstanceId;
+  const offsetsOf = (value) => value.offsets.map((o) => Array.from(o));
+  const raggedOf = (value) => value instanceof RaggedTensor
+    ? { type: value.toString(), offsets: offsetsOf(value), values: Array.from(value.values.data, Number) }
+    : { notRagged: String(value) };
+  const rowsOf = (value) => {
+    const offsets = value.offsets[0];
+    return Array.from({ length: offsets.length - 1 }, (_, r) => Array.from(value.values.data.slice(offsets[r], offsets[r + 1]), Number));
+  };
+  const result = (out.ragged = {});
+  result.tokens = raggedOf(tokenizer.tokens);
+  const head = tokenizer.getTensorHead("long");
+  result.head = head ? { type: head.toString(), values: head.describeWithValues().split(" with values ")[1], offsets: head.ragged.offsets.map((o) => Array.from(o)) } : null;
+  result.rows = raggedOf(await tokenizer.getRows("long", 1, 2));
+  const loaded = await tokenizer.loadTensor("long");
+  result.loaded = { type: loaded.toString(), same: Array.from(loaded.values.data).every((v, i) => v === i) };
+  const before = tokenizer.getAge("tokens");
+  await tokenizer.setToken(4, 50);
+  for (let i = 0; i < 100 && tokenizer.getAge("tokens") === before; i++) await sleep(20);
+  result.region = rowsOf(tokenizer.tokens);
+  await tokenizer.setRows("tokens", 1, [[30, 40, 50], [60]]);
+  const written = tokenizer.getAge("tokens");
+  for (let i = 0; i < 100 && rowsOf(tokenizer.tokens)[2][0] !== 60; i++) await sleep(20);
+  result.setRows = rowsOf(tokenizer.tokens);
+  result.writtenAge = written;
+  const ids = new RaggedTensor(t.i32, [3, "~"], [[0, 3, 3, 5]], new Tensor(t.i32, [5], new Int32Array([101, 7592, 102, 101, 102])));
+  result.embed = raggedOf(await tokenizer.embed(ids));
+  // 8000 bytes: above the node's limit as a result, and above this client's as an argument.
+  const made = await tokenizer.make(4, 500);
+  result.made = { type: made.toString(), offsets: offsetsOf(made), counts: Array.from(made.values.data).every((v, i) => v === i) };
+  const handle = await connection.invokeWith(id, tokenizer.typeDef.getFunctionByName("make").index, [4, 500], { leased: true });
+  result.handle = { head: handle.head?.toString() ?? null, region: Array.from((await handle.getRegion([1500], [3])).data, Number) };
+  handle.release();
+  result.total = await tokenizer.total(made);
+  const index = tokenizer.typeDef.getPropertyByName("tokens").index;
+  result.regionValue = await refused(() => connection.sendSetPropertyRegion(id, index, null, [0],
+    new RaggedTensor(t.i32, [1, "~"], [[0, 1]], new Tensor(t.i32, [1], new Int32Array([1])))));
   await sleep(200);
   result.heldAfter = connection.leases.heldCount;
   result.ownedAfter = connection.leases.ownedCount;

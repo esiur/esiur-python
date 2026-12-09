@@ -10,7 +10,9 @@ from array import array
 from typing import Any
 
 from esiur.data import (
+    RAGGED,
     QuantizedTensor,
+    RaggedTensor,
     Tensor,
     TensorRegion,
     as_tensor,
@@ -278,3 +280,67 @@ class Quantizer(Resource):
     def broken(self) -> QuantizedTensor:
         """A record that breaks a rule, sent unchecked: the caller refuses it on receipt."""
         return unchecked(broken())
+
+
+def token_batch() -> RaggedTensor:
+    """What ``reset`` of a :class:`Tokenizer` puts in ``tokens``."""
+    return RaggedTensor(t.i32, (3, RAGGED), [[0, 2, 5, 6]], Tensor.from_values(t.i32, (6,), range(1, 7)))
+
+
+def long_batch() -> RaggedTensor:
+    """What ``reset`` of a :class:`Tokenizer` puts in ``long``: 8000 bytes of values."""
+    values = Tensor.from_values(t.f32, (2000,), [float(i) for i in range(2000)])
+    return RaggedTensor(t.f32, (3, RAGGED), [[0, 1000, 1000, 2000]], values)
+
+
+class Tokenizer(Resource):
+    """Ragged tensors (esiur-dotnet ``docs/tensor-ragged.md``): the same surface as
+    ``sys/tokenizer`` of the esiur-ts test server. ``tokens`` travels inline; ``long`` has 8000
+    bytes of values, above an ``inline_tensor_limit`` of 4096, and reaches a client as a ragged
+    head. ``embed`` gives each token's id four times as Float32; ``make`` builds ``rows`` rows of
+    ``length`` elements, element ``i`` being ``i``."""
+
+    tokens = Property(
+        t.ragged(t.i32, (None, RAGGED)), default_factory=token_batch, region_writable=True
+    )
+    long = Property(
+        t.ragged(t.f32, (None, RAGGED)), default_factory=long_batch, region_writable=True
+    )
+
+    @function(t.void)
+    def reset(self) -> None:
+        self.tokens = token_batch()
+        self.long = long_batch()
+
+    @function(t.void, [t.i32, t.i32], name="setToken")
+    def set_token(self, index: int, value: int) -> None:
+        assert self.instance is not None
+        self.tokens.values_tensor.assign_region(
+            TensorRegion((index,), Tensor.from_values(t.i32, (1,), [value]))
+        )
+        self.instance.modified_region("tokens", (index,), (1,))
+
+    @function(t.ragged(t.f32, (None, RAGGED, 4)), [t.ragged(t.i32, (None, RAGGED))])
+    def embed(self, ids: RaggedTensor) -> RaggedTensor:
+        ints = ids.values_tensor.values()
+        values = Tensor.from_values(t.f32, (len(ints), 4), [float(v) for v in ints for _ in range(4)])
+        offsets = [list(ids.offset_values(0))]
+        return RaggedTensor(t.f32, (ids.row_count, RAGGED, 4), offsets, values)
+
+    @function(t.f64, [t.ragged(t.f32, (None, RAGGED))])
+    def total(self, x: RaggedTensor) -> float:
+        return float(sum(x.values_tensor.values()))
+
+    @function(t.ragged(t.f32, (None, RAGGED)), [t.i32, t.i32])
+    def make(self, rows: int, length: int) -> RaggedTensor:
+        values = Tensor.from_values(t.f32, (rows * length,), [float(i) for i in range(rows * length)])
+        return RaggedTensor(t.f32, (rows, RAGGED), [[i * length for i in range(rows + 1)]], values)
+
+    @function(t.ragged(t.i32, (None, RAGGED)), [t.ragged(t.i32, (None, RAGGED))])
+    def echo(self, x: RaggedTensor) -> RaggedTensor:
+        return x
+
+    @function(t.string, [t.ragged(t.i32)])
+    def describe(self, x: RaggedTensor) -> str:
+        lists = [",".join(str(v) for v in x.offset_values(i)) for i in range(len(x.offset_lists))]
+        return f"{x} {';'.join(lists)}"

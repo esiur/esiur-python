@@ -5,7 +5,9 @@
 // connections (docs/tensor-arguments.md), for a Python holder to read. sys/calls takes tensors above
 // the limits as arguments and returns them as results, served by leases. sys/quantizer has FP8 tensor
 // properties and an Esiur.QuantizedTensor property, and a function that takes and returns the record
-// (docs/tensor-quantized.md, "Live exchange").
+// (docs/tensor-quantized.md, "Live exchange"). sys/tokenizer has ragged tensor properties, one of
+// them above the inlineTensorLimit, and functions that take and return ragged tensors
+// (docs/tensor-ragged.md).
 // Usage: node tools/ts-test-server.mjs [path-to-esiur-ts]
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,6 +32,8 @@ import { stringToBytes } from "${root}/src/data/DC.ts";
 import { TensorLease } from "${root}/src/protocol/index.ts";
 import { QuantizedTensor } from "${root}/src/resource/QuantizedTensor.ts";
 import { TruIdentifier } from "${root}/src/data/TruIdentifier.ts";
+import { RaggedTensor } from "${root}/src/data/RaggedTensor.ts";
+import { RAGGED } from "${root}/src/data/Tru.ts";
 
 // Writing a property is denied unless a permissions manager allows it; this one allows everything.
 class AllowAll {
@@ -251,6 +255,49 @@ class Quantizer extends Resource {
   }
 }
 
+// Ragged tensors (docs/tensor-ragged.md). tokens is inline and region writable; long has 8000 bytes
+// of values, above the inlineTensorLimit, so it reaches a client as a ragged head. embed gives each
+// token's id four times as Float32; total sums a ragged argument; make builds a ragged value of
+// rows rows of length elements, element i being i, which is leased when above the limits; echo gives
+// back what it was given.
+const tokenBatch = () =>
+  new RaggedTensor(t.i32, [3, RAGGED], [[0, 2, 5, 6]], new Tensor(t.i32, [6], new Int32Array([1, 2, 3, 4, 5, 6])));
+const longBatch = () =>
+  new RaggedTensor(t.f32, [3, RAGGED], [[0, 1000, 1000, 2000]], new Tensor(t.f32, [2000], Float32Array.from({ length: 2000 }, (_, i) => i)));
+class Tokenizer extends Resource {
+  @Export(t.ragged(t.i32, [null, RAGGED])) @RegionWritable() accessor tokens: unknown = tokenBatch();
+  @Export(t.ragged(t.f32, [null, RAGGED])) @RegionWritable() accessor long: unknown = longBatch();
+
+  @Export(t.void) reset(): void {
+    this.tokens = tokenBatch();
+    this.long = longBatch();
+  }
+  @Export(t.void, [t.i32, t.i32]) setToken(index: number, value: number): void {
+    ((this.tokens as RaggedTensor).values.data as Int32Array)[index] = value;
+    this.instance!.modifiedRegion("tokens", [index], [1]);
+  }
+  @Export(t.ragged(t.f32, [null, RAGGED, 4]), [t.ragged(t.i32, [null, RAGGED])]) embed(ids: RaggedTensor): RaggedTensor {
+    const ints = ids.values.data as Int32Array;
+    const values = Float32Array.from({ length: ints.length * 4 }, (_, i) => ints[i >> 2]);
+    return new RaggedTensor(t.f32, [ids.rowCount, RAGGED, 4], ids.offsets, new Tensor(t.f32, [ints.length, 4], values));
+  }
+  @Export(t.f64, [t.ragged(t.f32, [null, RAGGED])]) total(x: RaggedTensor): number {
+    let sum = 0;
+    for (const value of x.values.data as Float32Array) sum += value;
+    return sum;
+  }
+  @Export(t.ragged(t.f32, [null, RAGGED]), [t.i32, t.i32]) make(rows: number, length: number): RaggedTensor {
+    const offsets = Array.from({ length: rows + 1 }, (_, i) => i * length);
+    return new RaggedTensor(t.f32, [rows, RAGGED], [offsets], new Tensor(t.f32, [rows * length], Float32Array.from({ length: rows * length }, (_, i) => i)));
+  }
+  @Export(t.ragged(t.i32, [null, RAGGED]), [t.ragged(t.i32, [null, RAGGED])]) echo(x: RaggedTensor): RaggedTensor {
+    return x;
+  }
+  @Export(t.string, [t.ragged(t.i32)]) describe(x: RaggedTensor): string {
+    return x.toString() + " " + x.offsets.map((o) => Array.from(o).join(",")).join(";");
+  }
+}
+
 const warehouse = new Warehouse();
 warehouse.registerManager(new AllowAll() as never, true);
 warehouse.registerAuthenticationProvider(new Accounts());
@@ -263,6 +310,7 @@ await warehouse.put("sys/large", new Large());
 await warehouse.put("sys/leaser", new Leaser());
 await warehouse.put("sys/calls", new Calls());
 await warehouse.put("sys/quantizer", new Quantizer());
+await warehouse.put("sys/tokenizer", new Tokenizer());
 await warehouse.open();
 // Two resources that refer to each other.
 greeter.partner = other;

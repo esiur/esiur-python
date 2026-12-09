@@ -38,8 +38,10 @@ from hosted_types import (
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
 from esiur.data import (
+    RAGGED,
     QuantizedTensor,
     QuantizedTensorError,
+    RaggedTensor,
     Tensor,
     TensorHead,
     TensorRegion,
@@ -848,6 +850,242 @@ async def test_the_dotnet_client_exchanges_fp8_tensors_and_quantized_records_wit
             "ESIUR-DOTNET-QUANTIZED-LEASED-OK",
             "ESIUR-DOTNET-QUANTIZED-OK",
         ], report
+    finally:
+        await server.close()
+        await warehouse.close()
+
+
+# ---- ragged tensors with esiur-dotnet (docs/tensor-ragged.md) ----------------------------------
+#
+# sys/ragged of the node is interop/RaggedProbe.cs: Tokens, a region-writable
+# Ragged<Float32>[*,~] of rows of 2, 3 and 1 entries, element i being i; Large, a region-writable
+# Ragged<Float32>[*,~,256] of rows of 10, 0, 20 and 10 entries (40 KiB, above the allocation
+# limit of these clients); Total(x), the sum of the elements; and Make(rows), rows of
+# 0, 10 and 20 entries in turn. A client with SetProperty permission may write them.
+
+WIDTH = 256
+
+
+def ragged_counting(lengths: list[int], width: int | None = None) -> RaggedTensor:
+    """RaggedLive.Counting of RaggedProbe.cs: rows of ``lengths`` entries, ``width`` elements
+    to an entry; element ``i`` is ``i``."""
+    offsets = [0]
+    for length in lengths:
+        offsets.append(offsets[-1] + length)
+    last = offsets[-1]
+    tail = () if width is None else (width,)
+    values = Tensor.from_values(
+        t.f32, (last, *tail), [float(i) for i in range(last * (width or 1))]
+    )
+    return RaggedTensor(t.f32, (len(lengths), RAGGED, *tail), [offsets], values)
+
+
+def offsets_of(value: RaggedTensor) -> list[list[int]]:
+    return [list(value.offset_values(i)) for i in range(len(value.offset_lists))]
+
+
+async def ragged_client(address: str, **settings: Any) -> EpConnection:
+    """The client of interop/tensor-ragged.test.ts: 16 KiB in one value, arguments above 1024
+    bytes leased."""
+    parser = ParserConfiguration(maximum_allocation_size=ALLOCATION_LIMIT)
+    return await EpConnection.connect(
+        address, parser=parser, **({"inline_tensor_limit": 1024} | settings)
+    )
+
+
+async def test_ragged_properties_of_a_dotnet_node(dotnet_node: str) -> None:
+    async with await ragged_client(dotnet_node) as client:
+        probe = await client.get("sys/ragged")
+        large_type = probe.typedef.find_property("Large").value_type  # type: ignore[union-attr]
+        assert str(large_type) == f"Ragged<Float32>[*,~,{WIDTH}]"
+        tokens = probe.Tokens
+        assert isinstance(tokens, RaggedTensor)
+        assert str(tokens) == "Ragged<Float32>[3,~]"
+        assert offsets_of(tokens) == [[0, 2, 5, 6]]
+
+        # Above this client's allocation limit: a ragged head with its offsets.
+        assert probe.Large is None
+        assert probe.tensor_state("Large") is TensorState.UNLOADED
+        head = probe.get_tensor_head("Large")
+        assert isinstance(head, TensorHead) and head.ragged is not None
+        assert head.shape == (40, WIDTH)
+        assert head.describe_with_values() == (
+            f"Ragged<Float32>[4,~,{WIDTH}] with values Tensor<Float32>[40,{WIDTH}]"
+        )
+        assert list(head.ragged.offset_values(0)) == [0, 10, 10, 30, 40]
+
+        large = ragged_counting([10, 0, 20, 10], WIDTH)
+        # Rows of the head: one region of its values tensor.
+        rows = await asyncio.wait_for(probe.get_rows("Large", 0, 2), 20)
+        assert str(rows) == f"Ragged<Float32>[2,~,{WIDTH}]"
+        assert rows == large.slice_rows(0, 2)
+        assert await asyncio.wait_for(probe.get_rows("Large", 3, 1), 20) == large.slice_rows(3, 1)
+        assert str(await probe.get_rows("Large", 4, 0)) == f"Ragged<Float32>[0,~,{WIDTH}]"
+
+        loaded = await asyncio.wait_for(probe.load_tensor("Large"), 20)
+        assert isinstance(loaded, RaggedTensor) and loaded == large
+        assert probe.tensor_state("Large") is TensorState.LOADED
+
+
+async def test_rows_written_to_a_dotnet_node(dotnet_node: str) -> None:
+    async with await ragged_client(dotnet_node) as client:
+        probe = await client.get("sys/ragged")
+        before = probe.Tokens.values_tensor.values()
+        revision = await asyncio.wait_for(probe.set_rows("Tokens", 1, [[20, 21, 22], [23]]), 10)
+        await eventually(lambda: probe.age("Tokens") >= revision)
+        assert probe.Tokens.values_tensor.values() == [before[0], before[1], 20, 21, 22, 23]
+        assert offsets_of(probe.Tokens) == [[0, 2, 5, 6]]
+        with pytest.raises(ValueError) as lengths:
+            await probe.set_rows("Tokens", 1, [[1], [2]])
+        assert str(lengths.value) == (
+            "Item [0] has 1 entries where the offsets of `Tokens` give 3; SetRows keeps the row "
+            "lengths."
+        )
+        # A region of the values tensor, sent back as a region update.
+        await asyncio.wait_for(
+            probe.set_region("Tokens", (0,), Tensor.from_values(t.f32, (2,), [0, 1])), 10
+        )
+        await eventually(lambda: probe.Tokens.values_tensor.values()[:2] == [0, 1])
+        # The node refuses a ragged value as the value of a region.
+        index = probe.typedef.find_property("Tokens").index  # type: ignore[union-attr]
+        with pytest.raises(AsyncException) as refused:
+            await asyncio.wait_for(
+                client.set_property_region(probe.instance_id, index, None, (0,), ragged_counting([1])),
+                10,
+            )
+        assert refused.value.type == ErrorType.MANAGEMENT
+        assert refused.value.code == ExceptionCode.PARSE_ERROR
+
+
+async def test_ragged_arguments_and_results_with_a_dotnet_node(dotnet_node: str) -> None:
+    async with await ragged_client(dotnet_node) as client:
+        probe = await client.get("sys/ragged")
+        assert await asyncio.wait_for(probe.Total(ragged_counting([2, 3, 1])), 10) == 15
+        # The values are above the inline limit: leased, the offsets inline.
+        large = ragged_counting([10, 0, 20, 10], WIDTH)
+        expected = float(sum(large.values_tensor.values()))
+        assert await asyncio.wait_for(probe.Total(large), 20) == expected
+        # Above this client's allocation limit, the node leases the result, which is loaded.
+        made = await asyncio.wait_for(probe.Make(3), 20)
+        assert isinstance(made, RaggedTensor)
+        assert str(made) == f"Ragged<Float32>[3,~,{WIDTH}]"
+        assert offsets_of(made) == [[0, 0, 10, 30]]
+        assert made.values_tensor.shape == (30, WIDTH)
+        # Under the handle API: the head with its offsets, regions of the values tensor.
+        handle = await asyncio.wait_for(probe.call_leased("Make", 3), 20)
+        assert isinstance(handle, TensorLease) and handle.head.ragged is not None
+        assert str(handle.head) == f"Ragged<Float32>[3,~,{WIDTH}]"
+        region = await asyncio.wait_for(handle.get_region((10, 0), (1, 2)), 20)
+        assert values_of(region) == [float(10 * WIDTH), float(10 * WIDTH + 1)]
+        handle.release()
+        await eventually(lambda: client.leases.owned_count == client.leases.held_count == 0)
+
+
+async def test_a_ragged_property_unfit_for_a_dotnet_client_and_its_rows(dotnet_node: str) -> None:
+    """docs/tensor-type.md, "Slow subscribers", on the esiur-dotnet node: a whole value whose
+    offsets pass one client's limits leaves the property unfit for that client; the regions
+    after it are not sent to it, so the copy it holds is not resynchronized and the resource
+    keeps its attachment. GetRows then cannot have the node's revision."""
+    writer = await ragged_client(dotnet_node)
+    # Takes a row of Large in one value, and not offsets of more than 3071 rows.
+    small = await EpConnection.connect(
+        dotnet_node, parser=ParserConfiguration(maximum_allocation_size=12 * 1024)
+    )
+    probe: Any = None
+    try:
+        probe = await writer.get("sys/ragged")
+        watched = await small.get("sys/ragged")
+        lost: list[Any] = []
+        small.on_resource_lost = lambda resource, error: lost.append((resource, error))
+        held = watched.age("Large")
+        assert watched.tensor_state("Large") is TensorState.UNLOADED
+        # A first row of 10 entries and 3072 empty ones: offsets of 12292 bytes.
+        many = ragged_counting([10] + [0] * 3072, WIDTH)
+        await asyncio.wait_for(probe.set("Large", many), 20)
+        await eventually(lambda: probe.age("Large") > held)
+        await asyncio.wait_for(
+            probe.set_region("Large", (0, 0), Tensor.from_values(t.f32, (1, 1), [-1])), 10
+        )
+        await eventually(lambda: probe.age("Large") > held + 1)
+        written = probe.age("Large")
+        # The resource keeps its attachment: a region of another property still arrives.
+        await asyncio.wait_for(
+            probe.set_region("Tokens", (0,), Tensor.from_values(t.f32, (1,), [-5])), 10
+        )
+        await eventually(lambda: watched.Tokens.values_tensor.values()[0] == -5)
+        assert watched.age("Large") == held
+        assert not watched._unsynchronized and not watched._resynchronizing
+        assert watched.attached and not lost
+
+        with pytest.raises(RuntimeError) as unread:
+            await asyncio.wait_for(watched.get_rows("Large", 0, 1), 20)
+        assert str(unread.value) == (
+            f"The rows of `Large` cannot be read: the node has revision {written} of the "
+            f"property and this proxy holds revision {held}."
+        )
+        # The node gave up the attachment for the whole state and refused it again (rule 6).
+        assert not watched.attached
+        assert len(lost) == 1 and lost[0][0] is watched
+        assert lost[0][1].code == ExceptionCode.PARSER_LIMIT_EXCEEDED
+    finally:
+        # The node keeps its state: the next test finds the values it started with.
+        if probe is not None:
+            await asyncio.wait_for(probe.set("Large", ragged_counting([10, 0, 20, 10], WIDTH)), 20)
+            await asyncio.wait_for(probe.set("Tokens", ragged_counting([2, 3, 1])), 10)
+        small.close()
+        writer.close()
+        await small.wait_closed()
+        await writer.wait_closed()
+
+
+class RaggedNode(Resource):
+    """What interop/RaggedClient.cs expects at ``sys/ragged``: the surface of RaggedProbe.cs
+    under the names of the esiur-ts node."""
+
+    tokens = Property(
+        t.ragged(t.f32, (None, RAGGED)),
+        default_factory=lambda: ragged_counting([2, 3, 1]),
+        region_writable=True,
+    )
+    large = Property(
+        t.ragged(t.f32, (None, RAGGED, WIDTH)),
+        default_factory=lambda: ragged_counting([10, 0, 20, 10], WIDTH),
+        region_writable=True,
+    )
+
+    @function(t.f64, [t.ragged(t.f32)])
+    def total(self, x: RaggedTensor) -> float:
+        return float(sum(x.values_tensor.values()))
+
+    @function(t.ragged(t.f32, (None, RAGGED, WIDTH)), [t.i32])
+    def make(self, rows: int) -> RaggedTensor:
+        return ragged_counting([i % 3 * 10 for i in range(rows)], WIDTH)
+
+
+async def test_the_dotnet_client_uses_the_ragged_tensors_of_a_python_node() -> None:
+    warehouse = Warehouse()
+    warehouse.register_permissions(AllowAll())
+    await warehouse.put("sys", MemoryStore())
+    node = RaggedNode()
+    await warehouse.put("sys/ragged", node)
+    await warehouse.open()
+    # The node leases results above 1024 bytes; the client takes 16 KiB in one value.
+    server = await EpServer.listen(warehouse, port=0, inline_tensor_limit=1024)
+    try:
+        stdout, report = await run_dotnet_client(server.port, "ragged")
+        printed = [
+            line.strip().split()[0]
+            for line in stdout.splitlines()
+            if line.startswith("ESIUR-DOTNET-RAGGED-")
+        ]
+        assert printed == [
+            "ESIUR-DOTNET-RAGGED-PROPERTIES-OK",
+            "ESIUR-DOTNET-RAGGED-ROWS-OK",
+            "ESIUR-DOTNET-RAGGED-CALLS-OK",
+            "ESIUR-DOTNET-RAGGED-OK",
+        ], report
+        assert node.tokens.values_tensor.values() == [0, 1, 10, 11, 12, 13]
+        assert offsets_of(node.tokens) == [[0, 2, 5, 6]]
     finally:
         await server.close()
         await warehouse.close()

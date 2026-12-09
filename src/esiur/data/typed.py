@@ -17,10 +17,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .tru import (
+    RAGGED,
     Tru,
     TruComposite,
     TruIdentifier,
     TruPrimitive,
+    TruRagged,
     TruTensor,
     TruTypeDef,
     tuple_identifier,
@@ -90,11 +92,23 @@ class _Types:
         return TruTensor(element, None if shape is None else tuple(shape))  # type: ignore[arg-type]
 
     @staticmethod
+    def ragged(
+        element: Tru, shape: Sequence[int | str | None] | None = None
+    ) -> TruRagged:
+        """A ragged tensor of ``element`` (docs/tensor-ragged.md). ``shape`` has one entry per
+        dimension: a size, :data:`RAGGED` (``"~"``) for a ragged dimension, ``None`` for a free
+        size: ``t.ragged(t.i32, (None, RAGGED, 768))`` is ``Ragged<Int32>[*,~,768]``. Without a
+        shape the declaration accepts any rank."""
+        return TruRagged(element, None if shape is None else tuple(shape))  # type: ignore[arg-type]
+
+    @staticmethod
     def nullable(type_: Tru) -> Tru:
         return type_.to_nullable()
 
 
 t = _Types()
+
+__all__ = ["RAGGED", "TypedList", "TypedMap", "TypedTuple", "t"]
 
 
 @dataclass(frozen=True, slots=True)

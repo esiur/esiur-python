@@ -40,6 +40,7 @@ from .codec import (
 )
 from .guard import ParserError, RemoteParserLimitError, ensure_collection_count
 from .lease_ref import NOWHERE, LeasePosition, LeaseRef
+from .ragged import RaggedTensor, ragged_region_value_message
 from .registry import TypeRegistry
 from .tdu import ParsedTdu, TduClass
 from .tdu import TduIdentifier as Id
@@ -140,8 +141,13 @@ class LeaseErrors:
 
     @staticmethod
     def lease_region(lease_id: int, head: TensorHead, offset: Any, size: Any) -> str:
-        """``GetLeaseRegion`` with a region the leased tensor does not have."""
-        return f"Lease {lease_id} is {head} and {describe_missing_region(offset, size)}."
+        """``GetLeaseRegion`` with a region the leased tensor does not have; a leased ragged
+        value is named with its values tensor, whose regions are read
+        (docs/tensor-ragged.md, "Leases")."""
+        return (
+            f"Lease {lease_id} is {head.describe_with_values()} and "
+            f"{describe_missing_region(offset, size)}."
+        )
 
 
 @dataclass(slots=True)
@@ -612,6 +618,82 @@ def choose_leases(
     return leased
 
 
+class LeasePlan(NamedTuple):
+    """What :func:`plan_leases` decides for the values of a message."""
+
+    #: For each value, whether it is leased.
+    leased: list[bool]
+    #: Whether the message cannot be sent: offsets of ragged values that no packet carries
+    #: (rule 6 of docs/tensor-ragged.md, "Leases").
+    refused: bool
+
+
+def plan_leases(
+    byte_lengths: Sequence[int],
+    offset_bytes: Sequence[int] | None,
+    *,
+    maximum_allocation_size: int,
+    maximum_packet_size: int,
+    inline_tensor_limit: int,
+    already_inline: int = 0,
+) -> LeasePlan:
+    """:func:`choose_leases` for a message that may hold ragged values
+    (docs/tensor-ragged.md, "Leases"). ``offset_bytes`` gives the bytes of each value's
+    offsets (0 for a tensor; ``None`` when every value is a tensor), which travel inline with
+    its head when it is leased.
+
+    Rules 1 to 3 count the elements and the offsets of a value together; a value without
+    elements is never leased and its offsets count as inline. When rule 2 leases a value, its
+    offsets stay in the message. Rule 6: the message is refused when the offsets of one value
+    pass the peer's ``maximum_allocation_size`` or half its ``maximum_packet_size``, or when,
+    every value with elements leased, the offsets still pass half the packet limit.
+    ``already_inline`` takes part in rule 2 as in :func:`choose_leases`, not in rule 6."""
+    allocation = maximum_allocation_size
+    packet = maximum_packet_size
+    half = packet // 2
+    leased = [False] * len(byte_lengths)
+
+    def offsets_of(index: int) -> int:
+        return offset_bytes[index] if offset_bytes is not None else 0
+
+    # Rule 6, its first half: offsets that no packet carries.
+    offsets_total = 0
+    for index in range(len(byte_lengths)):
+        offsets = offsets_of(index)
+        offsets_total += offsets
+        if (allocation > 0 and offsets > allocation) or (packet > 0 and offsets > half):
+            return LeasePlan(leased, True)
+
+    inline: list[tuple[int, int]] = []
+    total = already_inline
+    for index, elements in enumerate(byte_lengths):
+        offsets = offsets_of(index)
+        if not elements > 0:
+            total += offsets
+            continue
+        size = elements + offsets
+        if (allocation > 0 and size > allocation) or (
+            inline_tensor_limit > 0 and size > inline_tensor_limit
+        ):
+            leased[index] = True
+            total += offsets
+            continue
+        inline.append((index, size))
+        total += size
+
+    if packet <= 0 or total <= half:
+        return LeasePlan(leased, False)
+    # Largest first; among equals the earlier, as a stable sort leaves them.
+    for index, size in sorted(inline, key=lambda entry: -entry[1]):
+        leased[index] = True
+        total -= size - offsets_of(index)
+        if total <= half:
+            return LeasePlan(leased, False)
+    # Rule 6, its second half: everything with elements is leased and the offsets still pass
+    # half the packet.
+    return LeasePlan(leased, offsets_total > half)
+
+
 # ---- region reads: GetPropertyRegion and GetLeaseRegion ---------------------------------------
 
 
@@ -703,7 +785,11 @@ def read_region_reply(value: Any) -> RegionReply:
     """Read the decoded reply of a region read. A head as the ``Value`` never gets here: the
     general parser refuses it ("Room for F, Q2 and I").
 
-    Raises :class:`CallValueError` when it is not ``[Age, Tensor]``."""
+    Raises :class:`CallValueError` when it is not ``[Age, Tensor]``; a ragged value as the
+    ``Value`` with ``The value of a region is a tensor, not Ragged<Int32>[2,~].``
+    (docs/tensor-ragged.md, "Heads")."""
+    if isinstance(value, list) and len(value) >= 2 and isinstance(value[1], RaggedTensor):
+        raise CallValueError(ragged_region_value_message(value[1]))
     region = as_tensor(value[1]) if isinstance(value, list) and len(value) >= 2 else None
     if region is None:
         raise CallValueError("The reply to a region read carried no tensor.")
@@ -777,6 +863,7 @@ __all__ = [
     "LeaseEndedValue",
     "LeaseErrors",
     "LeaseParity",
+    "LeasePlan",
     "LeasePosition",
     "LeaseRef",
     "LeaseRegionRequest",
@@ -792,6 +879,7 @@ __all__ = [
     "is_leased_answerable",
     "lease_parity",
     "parity_of",
+    "plan_leases",
     "read_call_request",
     "read_lease_ended",
     "read_lease_region_request",

@@ -16,6 +16,7 @@ from typing import Any
 
 from esiur.data import ParserError, TypeDefKind, TypedTuple, TypeRegistry
 from esiur.data.lease_ref import LeaseRef
+from esiur.data.ragged import RaggedTensor
 from esiur.data.tensor import is_tensor
 from esiur.data.tru import TUPLE_IDENTIFIERS, Tru, TruComposite, TruTypeDef
 from esiur.data.wellknown import well_known_by_id, well_known_definition_of
@@ -24,8 +25,10 @@ from .leases import TensorLease
 
 
 def is_leasable(value: Any) -> bool:
-    """A tensor (a :class:`~esiur.data.Tensor` or an ``ndarray``) or a :class:`TensorLease`."""
-    return isinstance(value, TensorLease) or is_tensor(value)
+    """A tensor (a :class:`~esiur.data.Tensor` or an ``ndarray``), a ragged value, whose values
+    tensor is leased with its offsets in the head (docs/tensor-ragged.md, "Leases"), or a
+    :class:`TensorLease`."""
+    return isinstance(value, TensorLease | RaggedTensor) or is_tensor(value)
 
 
 @dataclass(eq=False)

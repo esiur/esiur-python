@@ -20,6 +20,7 @@ from .gvwie import (
 from .lease_ref import LeasePosition, LeaseRef
 from .leases import CallValueError, LeaseErrors
 from .quantized import QuantizedPacking, QuantizedTensor, QuantizedTensorError, quantize_linear
+from .ragged import RaggedHead, RaggedTensor
 from .registry import TypeDefConstant, TypeDefinition, TypeDefProperty, TypeRegistry
 from .signature import name64, signature_mode, signature_of
 from .structure import IndexedStructure, member, to_indexed_map
@@ -42,8 +43,8 @@ from .tensor import (
 )
 from .tensor_chunks import chunk_bytes, plan_box_chunks, plan_chunks
 from .tensor_head import TensorHead
-from .tru import Tru, TruComposite, TruIdentifier, TruPrimitive, TruTensor, TruTypeDef
-from .typed import TypedList, TypedMap, TypedTuple, t
+from .tru import Tru, TruComposite, TruIdentifier, TruPrimitive, TruRagged, TruTensor, TruTypeDef
+from .typed import RAGGED, TypedList, TypedMap, TypedTuple, t
 from .typedefinfo import (
     ArgumentDefFlags,
     ArgumentDefInfo,
@@ -81,15 +82,15 @@ from .widths import (
 
 __all__ = [
     "GROUP_INT16", "GROUP_INT32", "GROUP_INT64", "GROUP_UINT16", "GROUP_UINT32",
-    "GROUP_UINT64", "QUANTIZED_TENSOR_TYPEDEF_ID", "ArgumentDefFlags", "ArgumentDefInfo", "CallValueError", "Char16", "ConstantDefFlags",
+    "GROUP_UINT64", "QUANTIZED_TENSOR_TYPEDEF_ID", "RAGGED", "ArgumentDefFlags", "ArgumentDefInfo", "CallValueError", "Char16", "ConstantDefFlags",
     "ConstantDefInfo", "EventDefFlags", "EventDefInfo", "Float32", "FunctionDefFlags",
     "FunctionDefInfo", "GroupCodec", "IndexedStructure", "Int8", "Int16", "Int32", "Int64",
     "Int128", "LeaseErrors", "LeasePosition", "LeaseRef", "MemberDefInfo", "NotModified", "OperationEffects", "OrderingControl",
     "ParsedTdu", "ParserError", "ParserLimitError", "PropertyDefFlags", "PropertyDefInfo",
-    "QuantizedPacking", "QuantizedTensor", "QuantizedTensorError",
+    "QuantizedPacking", "QuantizedTensor", "QuantizedTensorError", "RaggedHead", "RaggedTensor",
     "RemoteParserLimitError", "ResourceId", "ResourceLink", "StreamMode", "TduClass", "TduIdentifier", "Tensor",
     "TensorDeclarationError", "TensorHead", "TensorRegion", "Tru", "TruComposite", "TruIdentifier",
-    "TruPrimitive", "TruTensor", "TruTypeDef", "TypeDefConstant",
+    "TruPrimitive", "TruRagged", "TruTensor", "TruTypeDef", "TypeDefConstant",
     "TypeDefInfo", "TypeDefKind", "TypeDefProperty", "TypeDefinition", "TypeRegistry",
     "TypedList", "TypedMap", "TypedTuple", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128",
     "UndecodableValue",

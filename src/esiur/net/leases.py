@@ -40,8 +40,9 @@ from esiur.data.leases import (
     read_lease_region_request,
     read_region_reply,
 )
+from esiur.data.ragged import RaggedTensor, decoded_value, ragged_of_head, region_target
 from esiur.data.tdu import ParsedTdu
-from esiur.data.tensor import Tensor, TensorRegion, as_tensor, region_fits, tensor_value
+from esiur.data.tensor import Tensor, TensorRegion, as_tensor, region_fits
 from esiur.data.tensor_chunks import Chunk, count_box_chunks, iter_box_chunks
 from esiur.data.tensor_head import TensorHead
 from esiur.data.widths import UInt64
@@ -111,13 +112,13 @@ def _resolved(value: Any) -> asyncio.Future[Any]:
     return future
 
 
-def _handed(source: asyncio.Future[Tensor]) -> asyncio.Future[Any]:
+def _handed(source: asyncio.Future[Any]) -> asyncio.Future[Any]:
     """What a load gives the application: the tensor as a decoded one is handed over (an
-    ``ndarray`` under the NumPy mapping). Cancelling it leaves the load it waits for running,
-    since another reader may share that load."""
+    ``ndarray`` under the NumPy mapping), a ragged value as it is. Cancelling it leaves the load
+    it waits for running, since another reader may share that load."""
     out: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
 
-    def done(finished: asyncio.Future[Tensor]) -> None:
+    def done(finished: asyncio.Future[Any]) -> None:
         if finished.cancelled():
             if not out.done():
                 out.cancel()
@@ -128,7 +129,7 @@ def _handed(source: asyncio.Future[Tensor]) -> asyncio.Future[Any]:
         if error is not None:
             out.set_exception(error)
         else:
-            out.set_result(tensor_value(finished.result()))
+            out.set_result(decoded_value(finished.result()))
 
     if source.done():
         done(source)
@@ -153,7 +154,8 @@ class _LeaseSession:
 class _OwnedLease:
     id: int
     head: TensorHead
-    #: The leased tensor, as it is served.
+    #: The leased tensor, as it is served: the values tensor of a ragged value, whose regions
+    #: are read (docs/tensor-ragged.md, "Leases").
     tensor: Tensor
     #: The call an argument lease belongs to; ``None`` for a result lease, which has an idle
     #: deadline.
@@ -198,7 +200,8 @@ class _HeldRecord:
     owner: ConnectionLeases
     state: Literal["live", "released", "ended"] = "live"
     end_code: int | None = None
-    loaded: Tensor | None = None
+    #: The whole value once loaded: a tensor, or a ragged value for a ragged head.
+    loaded: Tensor | RaggedTensor | None = None
     loading: _Transfer | None = None
     pins: int = 0
     release_pending: bool = False
@@ -213,10 +216,13 @@ class _Transfer:
     offset: tuple[int, ...]
     size: tuple[int, ...]
     total_bytes: int
-    future: asyncio.Future[Tensor]
+    future: asyncio.Future[Any]
     #: The read window of the session the transfer started in.
     window: asyncio.Semaphore
     finished: bool = False
+    #: A load of the whole value: it resolves with the ragged value of a ragged head, and with
+    #: the tensor otherwise; a region read resolves with the tensor of its box.
+    whole: bool = False
     #: Reads sent and not answered, by callback id, with their stall timer.
     outstanding: dict[int, asyncio.TimerHandle | None] = field(default_factory=dict)
     #: Chunks not answered yet.
@@ -254,7 +260,9 @@ class TensorLease:
 
     @property
     def head(self) -> TensorHead:
-        """The element type and the shape of the leased tensor."""
+        """The element type and the shape of the leased tensor. For a leased ragged value, the
+        head of its values tensor, with its ragged descriptor and offsets in ``head.ragged``:
+        regions are of the values tensor and :meth:`load` gives the ragged value."""
         return self._record.head
 
     @property
@@ -475,17 +483,28 @@ class ConnectionLeases:
         served: list[Tensor] = []
         heads: list[TensorHead] = []
         originals: list[Any] = []
+        lengths: list[int] = []
         size = 0
         for position, source in enumerate(sources):
-            tensor = tensors[position] if tensors is not None else as_tensor(source)
-            if tensor is None:
-                raise TypeError("A lease serves a tensor.")
-            head = TensorHead.of(tensor)
+            if isinstance(source, RaggedTensor):
+                # Its values tensor is served; a result lease counts its content length, offsets
+                # included (docs/tensor-ragged.md, "Leases").
+                tensor = source.values_tensor
+                head = TensorHead.of(source)
+                length = source.content_length
+            else:
+                converted = tensors[position] if tensors is not None else as_tensor(source)
+                if converted is None:
+                    raise TypeError("A lease serves a tensor.")
+                tensor = converted
+                head = TensorHead.of(tensor)
+                length = head.byte_length
             served.append(tensor)
             heads.append(head)
             originals.append(source)
+            lengths.append(length)
             if idle:
-                size += head.byte_length
+                size += length
         counted = len(served) if idle else 0
 
         maximum_bytes = connection.maximum_leased_bytes
@@ -518,21 +537,34 @@ class ConnectionLeases:
         # gave, so a return to owner gives an ``ndarray`` for an ``ndarray`` with or without
         # ``lease_copies``: one over the copy's elements.
         if connection.lease_copies:
-            served = [tensor.copy() for tensor in served]
+            # A ragged value is copied whole, offsets and elements, and serves the values of
+            # its copy.
+            copies = [
+                original.copy() if isinstance(original, RaggedTensor) else tensor.copy()
+                for tensor, original in zip(served, originals, strict=True)
+            ]
+            served = [
+                copied.values_tensor if isinstance(copied, RaggedTensor) else copied
+                for copied in copies
+            ]
             originals = [
-                copied if isinstance(original, Tensor) else copied.to_numpy()
-                for copied, original in zip(served, originals, strict=True)
+                copied
+                if isinstance(copied, RaggedTensor) or isinstance(original, Tensor)
+                else copied.to_numpy()
+                for copied, original in zip(copies, originals, strict=True)
             ]
 
         registered: list[_OwnedLease] = []
         try:
-            for tensor, head, original in zip(served, heads, originals, strict=True):
+            for tensor, head, original, length in zip(
+                served, heads, originals, lengths, strict=True
+            ):
                 lease = _OwnedLease(
                     id=self._allocate_id(),
                     head=head,
                     tensor=tensor,
                     call=call,
-                    bytes=head.byte_length if idle else 0,
+                    bytes=length if idle else 0,
                     counted=idle,
                     source=original,
                 )
@@ -1028,8 +1060,9 @@ class ConnectionLeases:
 
     def _load(
         self, record: _HeldRecord, on_progress: Callable[[int, int], Any] | None = None
-    ) -> asyncio.Future[Tensor]:
-        """:meth:`TensorLease.load`, giving the library's tensor."""
+    ) -> asyncio.Future[Any]:
+        """:meth:`TensorLease.load`, giving the library's tensor, or the ragged value of a
+        ragged head."""
         # A dead handle fails, loaded or not (docs/tensor-arguments.md, "Sender: head or
         # inline", rule 4).
         refused = self._refusal(record) if record.session.ended else None
@@ -1050,9 +1083,10 @@ class ConnectionLeases:
         started = self._begin(record, (0,) * record.head.rank, record.head.shape)
         if isinstance(started, AsyncException):
             return _failed(started)
+        started.whole = True
         record.loading = started
 
-        def finished(future: asyncio.Future[Tensor]) -> None:
+        def finished(future: asyncio.Future[Any]) -> None:
             if not future.cancelled() and future.exception() is None:
                 record.loaded = future.result()
             if record.loading is started:
@@ -1079,7 +1113,9 @@ class ConnectionLeases:
                 )
             )
         if record.loaded is not None:
-            return _resolved(record.loaded.copy_region(offset, size))
+            loaded = region_target(record.loaded)
+            assert loaded is not None
+            return _resolved(loaded.copy_region(offset, size))
         refused = self._refusal(record)
         if refused is not None:
             return _failed(refused)
@@ -1118,7 +1154,7 @@ class ConnectionLeases:
             )
         if self._window is None:
             self._window = asyncio.Semaphore(max(int(self.connection.lease_read_window or 1), 1))
-        future: asyncio.Future[Tensor] = asyncio.get_running_loop().create_future()
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         # Whoever waits reports a failure; one nobody awaits must not warn.
         future.add_done_callback(lambda f: f.cancelled() or f.exception())
         return _Transfer(record, offset, size, total, future, self._window)
@@ -1274,7 +1310,12 @@ class ConnectionLeases:
             transfer.finished = True
             record.transfers.discard(transfer)
             if not transfer.future.done():
-                transfer.future.set_result(transfer.buffer)
+                ragged = record.head.ragged
+                transfer.future.set_result(
+                    ragged_of_head(ragged, transfer.buffer)
+                    if transfer.whole and ragged is not None and transfer.buffer is not None
+                    else transfer.buffer
+                )
 
     def _fail(self, transfer: _Transfer, error: AsyncException) -> None:
         """Fail a transfer: its outstanding reads leave the pending table and free their window
@@ -1375,7 +1416,7 @@ class ConnectionLeases:
 
     async def load_arguments(
         self, handles: Sequence[TensorLease], extra_bytes: int = 0
-    ) -> tuple[list[Tensor], LeaseAdmission]:
+    ) -> tuple[list[Any], LeaseAdmission]:
         """Load the leased arguments of a call this side runs: admitted against
         ``maximum_argument_load`` first, then loaded within the read window. The admission is
         the caller's to release when the call ends; the handles end with it
@@ -1397,7 +1438,7 @@ class ConnectionLeases:
 
     async def load_result(
         self, handles: Sequence[TensorLease], extra_bytes: int = 0
-    ) -> list[Tensor]:
+    ) -> list[Any]:
         """Load the leased tensors of a result (docs/tensor-arguments.md, "Caller", step 4):
         above ``maximum_result_load`` together nothing is read, every lease is released and the
         load fails with the Management error ``PARSER_LIMIT_EXCEEDED``. Each lease is released
@@ -1413,14 +1454,14 @@ class ConnectionLeases:
             )
         return await self._load_each(handles, release=True)
 
-    async def _load_each(self, handles: Sequence[TensorLease], *, release: bool) -> list[Tensor]:
+    async def _load_each(self, handles: Sequence[TensorLease], *, release: bool) -> list[Any]:
         if not handles:
             return []
-        result: asyncio.Future[list[Tensor]] = asyncio.get_running_loop().create_future()
-        tensors: list[Tensor | None] = [None] * len(handles)
+        result: asyncio.Future[list[Any]] = asyncio.get_running_loop().create_future()
+        tensors: list[Any] = [None] * len(handles)
         remaining = len(handles)
 
-        def loaded(index: int, handle: TensorLease, done: asyncio.Future[Tensor]) -> None:
+        def loaded(index: int, handle: TensorLease, done: asyncio.Future[Any]) -> None:
             nonlocal remaining
             failure: BaseException | None = (
                 _transfer_failed(f"The load of lease {handle.lease_id} was stopped.")

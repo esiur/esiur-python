@@ -69,6 +69,7 @@ from .gvwie import (
     GroupCodec,
 )
 from .lease_ref import LeaseRef
+from .ragged import RaggedTensor, parse_ragged_content
 from .registry import TypeDefinition, TypeRegistry
 from .structure import IndexedStructure, to_indexed_map
 from .tdu import ParsedTdu, TduClass, compose_tdu, framed_header
@@ -80,6 +81,7 @@ from .tru import (
     Tru,
     TruComposite,
     TruIdentifier,
+    TruRagged,
     TruTensor,
     TruTypeDef,
     can_use_type_of_target,
@@ -437,8 +439,16 @@ def _holds_members(tdu: _Tdu) -> bool:
 
 
 def _compose_head(head: TensorHead) -> _Tdu:
-    """The descriptor of the tensor and no elements."""
-    tdu = _make(Id.TYPED, b"", head.descriptor)
+    """The descriptor of the tensor and no elements; for a ragged head, the ragged descriptor
+    and the offsets (docs/tensor-ragged.md, "Heads"), which the peer has to be willing to
+    allocate."""
+    if head.ragged is not None:
+        ensure_remote_allocation(
+            head.ragged.content_length, _REMOTE_ALLOCATION.get(), "ragged tensor head"
+        )
+        tdu = _make(Id.TYPED, head.ragged.content_bytes(), head.ragged.descriptor)
+    else:
+        tdu = _make(Id.TYPED, b"", head.descriptor)
     tdu.head = True
     return tdu
 
@@ -455,6 +465,12 @@ def _compose_value(value: Any, depth: int) -> _Tdu:
         return _compose_typed_tuple(value, depth)
     if isinstance(value, Tru):
         return _make(Id.TRU, value.compose())
+    if isinstance(value, RaggedTensor):
+        # Its own descriptor, every size fixed or ragged, then the offsets and the elements as
+        # one block (docs/tensor-ragged.md, "Value"), which the peer has to be willing to
+        # allocate.
+        ensure_remote_allocation(value.content_length, _REMOTE_ALLOCATION.get(), "ragged tensor")
+        return _make(Id.TYPED, value.content_bytes(), value.descriptor)
     tensor = as_tensor(value)
     if tensor is not None:
         # Its own descriptor, every size fixed, then the elements as one block, which the peer
@@ -889,19 +905,30 @@ def _implied_typed(current: ParsedTdu, metadata: Tru) -> None:
 
 
 def _parse_array(
-    tdu: ParsedTdu, depth: int, lim: _Limits, state_index: int | None = None
+    tdu: ParsedTdu,
+    depth: int,
+    lim: _Limits,
+    state_index: int | None = None,
+    allow_ragged: bool = False,
 ) -> list[Any]:
     """The items of a list. ``state_index`` names the one item that is the state of a property
-    and may therefore be a tensor head; everywhere else a head stays a parse error."""
+    and may therefore be a tensor head, and a ragged head where ``allow_ragged`` is true;
+    everywhere else a head stays a parse error."""
     items: list[Any] = []
     offset = tdu.payload_offset
     ends = offset + tdu.payload_length
     previous: ParsedTdu | None = None
     while offset < ends:
         current = _parse_child(tdu.data, offset, ends, lim)
+        # A head is recognized only in its complete typed form, so before a TypeContinuation
+        # takes the type of the item before it.
+        head = (
+            try_read_head(current, allow_ragged, lim.allocation)
+            if len(items) == state_index
+            else None
+        )
         if current.identifier == Id.TYPE_CONTINUATION and previous is not None:
             _inherit(current, previous)
-        head = try_read_head(current) if len(items) == state_index else None
         items.append(head if head is not None else _parse_tdu(current, depth + 1, lim))
         ensure_collection_count(len(items), lim.items)
         offset += current.total_length
@@ -982,7 +1009,7 @@ def _parse_typed_tuple(
     for at, sub_type in enumerate(sub_types):
         current = _parse_child(tdu.data, offset, ends, lim)
         # As for the fields of a record: a head in its complete typed form only.
-        head = try_read_head(current) if on_head is not None else None
+        head = try_read_head(current, True, lim.allocation) if on_head is not None else None
         if on_head is not None and head is not None:
             results.append(on_head(head, at))
         else:
@@ -1022,6 +1049,12 @@ def _parse_typed(tdu: ParsedTdu, depth: int, lim: _Limits) -> Any:
     tru = tdu.metadata
     if isinstance(tru, TruTensor):
         return _parse_tensor(tdu, tru, lim)
+    if isinstance(tru, TruRagged):
+        # docs/tensor-ragged.md, "Validation of a value": one object, bounded by the allocation
+        # limit and not by the collection limit; its offsets are not items.
+        return parse_ragged_content(
+            tru, tdu.data, tdu.payload_offset, tdu.payload_length, lim.allocation
+        )
     if isinstance(tru, TruComposite):
         ident = tru.identifier
         if ident == TruIdentifier.TYPED_LIST:
@@ -1075,7 +1108,7 @@ def _parse_record(
         # A field of a record in a position that leases (docs/tensor-arguments.md) may be a
         # head, in its complete typed form only: it is read before a short form takes another's
         # type.
-        head = try_read_head(current) if on_head is not None else None
+        head = try_read_head(current, True, lim.allocation) if on_head is not None else None
         if on_head is not None and head is not None:
             values.append(on_head(head, at))
         else:
@@ -1206,14 +1239,14 @@ def parse_state_with_length(
     types: TypeRegistry | None = None,
     **limits: int,
 ) -> tuple[Any, int]:
-    """Decode the state of a property at ``offset``: any value, or a tensor without its
-    elements, which is returned as a :class:`~esiur.data.TensorHead`. Returns
+    """Decode the state of a property at ``offset``: any value, or a tensor or a ragged value
+    without its elements, which is returned as a :class:`~esiur.data.TensorHead`. Returns
     ``(value, bytes_consumed)``. A head is read only as the value itself, never inside it."""
     lim = _limits(types, limits)
     tdu = ParsedTdu.parse(data, offset, len(data), lim.payload, lim.metadata_depth)
     if not tdu.valid:
         raise ParserError("Incomplete value.")
-    head = try_read_head(tdu)
+    head = try_read_head(tdu, True, lim.allocation)
     if head is not None:
         return head, tdu.total_length
     return _parse_tdu(tdu, 0, lim), tdu.total_length
@@ -1238,7 +1271,7 @@ def _parse_leased_item(
     Anything else, and everything inside, is decoded as :func:`_parse_tdu` decodes it, which
     never reads a head. A head is recognized only in its complete typed form, so ``current`` is
     looked at before a ``TypeContinuation`` takes the type of ``previous``."""
-    head = try_read_head(current)
+    head = try_read_head(current, True, lim.allocation)
     if head is not None:
         return on_head(head, None)
     if current.identifier == Id.TYPE_CONTINUATION and previous is not None:
@@ -1277,6 +1310,7 @@ def parse_notification(
     *,
     value_index: int,
     allow_head: bool = False,
+    allow_ragged: bool = False,
     types: TypeRegistry | None = None,
     **limits: int,
 ) -> Any:
@@ -1287,7 +1321,10 @@ def parse_notification(
     delimited and then decoded: one that cannot be decoded is returned as an
     :class:`UndecodableValue` instead of failing the whole notification, while a value that
     passes a parser limit still raises :class:`ParserLimitError`. With ``allow_head`` the value
-    is the state of a property and may be a :class:`~esiur.data.TensorHead`. Items after the
+    is the state of a property and may be a :class:`~esiur.data.TensorHead`; a ragged head too
+    with ``allow_ragged``, which is true for a ``PropertyModified`` and false for a
+    ``PropertyRegionModified``, whose value is a region (docs/tensor-ragged.md, "Heads"). Items
+    after the
     value are additions this version does not know: they are not decoded and not returned.
     A value that is not a plain list is decoded as :func:`parse` decodes it."""
     lim = _limits(types, limits)
@@ -1316,9 +1353,10 @@ def parse_notification(
             raise ParserError("Truncated value inside a collection.")
         try:
             current = _parse_child(tdu.data, at, ends, lim)
+            # A head only in its complete typed form, as in _parse_array.
+            head = try_read_head(current, allow_ragged, lim.allocation) if allow_head else None
             if current.identifier == Id.TYPE_CONTINUATION and previous is not None:
                 _inherit(current, previous)
-            head = try_read_head(current) if allow_head else None
             items.append(head if head is not None else _parse_tdu(current, 1, lim))
         except ParserLimitError:
             raise
@@ -1332,16 +1370,19 @@ def parse_with_state(
     offset: int = 0,
     *,
     state_index: int,
+    allow_ragged: bool = True,
     types: TypeRegistry | None = None,
     **limits: int,
 ) -> Any:
     """Decode the list of values of a property notification, whose item ``state_index`` is the
-    state of the property and may be a :class:`~esiur.data.TensorHead`. A value that is not a
-    plain list is decoded as :func:`parse` decodes it."""
+    state of the property and may be a :class:`~esiur.data.TensorHead`; a ragged head only with
+    ``allow_ragged``, which is false for the ``Value`` of a ``PropertyRegionModified``
+    (docs/tensor-ragged.md, "Heads"). A value that is not a plain list is decoded as
+    :func:`parse` decodes it."""
     lim = _limits(types, limits)
     tdu = ParsedTdu.parse(data, offset, len(data), lim.payload, lim.metadata_depth)
     if not tdu.valid:
         raise ParserError("Incomplete value.")
     if tdu.tdu_class == TduClass.DYNAMIC and tdu.identifier == Id.LIST:
-        return _parse_array(tdu, 0, lim, state_index)
+        return _parse_array(tdu, 0, lim, state_index, allow_ragged)
     return _parse_tdu(tdu, 0, lim)

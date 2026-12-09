@@ -51,6 +51,7 @@ from esiur.data.leases import (
     LeaseErrors,
     call_target_count,
     compose_leased_reply,
+    plan_leases,
     read_call_request,
 )
 from esiur.data.quantized import (
@@ -58,7 +59,13 @@ from esiur.data.quantized import (
     validate_quantized_arguments,
     validate_quantized_value,
 )
-from esiur.data.tensor import describe_tensor_mismatch, region_fits, tensor_value
+from esiur.data.ragged import (
+    RaggedTensor,
+    decoded_value,
+    ragged_region_value_message,
+    region_target,
+)
+from esiur.data.tensor import describe_tensor_mismatch, region_fits
 from esiur.data.tensor_head import describe_head_mismatch, tensor_byte_length
 from esiur.data.tru import is_well_known_id
 from esiur.data.wellknown import well_known_info
@@ -143,6 +150,10 @@ class HostedSession:
         self._attached: dict[int, Callable[[], None]] = {}
         #: Instance id -> indexes of the events the peer subscribed to.
         self._events: dict[int, set[int]] = {}
+        #: Instance id -> indexes of the properties that are unfit on this connection: a whole
+        #: value the peer's limits refuse was not sent, so its copy is behind and no region may
+        #: reach it until the next whole value is (docs/tensor-type.md, "Slow subscribers").
+        self._unfit: dict[int, set[int]] = {}
         self._attaching: set[int] = set()
         self._handlers: dict[int, Handler] = {
             EpPacketRequest.ATTACH_RESOURCE: self._attach,
@@ -201,6 +212,7 @@ class HostedSession:
         """The connection ended: stop watching every resource."""
         stops, self._attached = list(self._attached.values()), {}
         self._events.clear()
+        self._unfit.clear()
         for stop in stops:
             stop()
 
@@ -312,38 +324,42 @@ class HostedSession:
     def _apply_heads(self, values: list[Any]) -> None:
         """Decide, for the property values of an attach reply, which tensors travel as heads:
         one that passes the peer's allocation limit or this node's inline limit, and then the
-        largest ones until the tensors left inline are at most half of the peer's packet limit."""
-        allocation = self.connection.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE)
-        packet = self.connection.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE)
-        inline_limit = self.connection.inline_tensor_limit
-        inline: list[tuple[int, int]] = []
-        total = 0
-        for index, value in enumerate(values):
-            size = tensor_byte_length(value)
-            if size == 0:
-                continue
-            if (allocation > 0 and size > allocation) or (inline_limit > 0 and size > inline_limit):
-                values[index] = TensorHead.of(value)
-                continue
-            inline.append((index, size))
-            total += size
-        if not inline or packet <= 0 or total <= packet // 2:
-            return
-        inline.sort(key=lambda entry: -entry[1])
-        for index, size in inline:
-            values[index] = TensorHead.of(values[index])
-            total -= size
-            if total <= packet // 2:
-                break
+        largest ones until the tensors left inline are at most half of the peer's packet limit.
+
+        A ragged value is sized by its content length and keeps its offsets inline as a head;
+        a reply whose offsets do not fit, whatever is a head, fails to compose with
+        :class:`~esiur.data.RemoteParserLimitError` (docs/tensor-ragged.md, "Properties, heads
+        and loading")."""
+        plan = plan_leases(
+            [_element_bytes(value) for value in values],
+            [_offset_bytes(value) for value in values],
+            maximum_allocation_size=self.connection.remote_limit(
+                EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE
+            ),
+            maximum_packet_size=self.connection.remote_limit(
+                EpAuthPacketHeader.MAXIMUM_PACKET_SIZE
+            ),
+            inline_tensor_limit=self.connection.inline_tensor_limit,
+        )
+        if plan.refused:
+            raise RemoteParserLimitError(
+                "The offsets of the ragged property values pass the peer's limits, whatever "
+                "travels as a head."
+            )
+        for index, head in enumerate(plan.leased):
+            if head:
+                values[index] = TensorHead.of(values[index])
 
     def _needs_head(self, tensor: Any, values: list[Any]) -> bool:
         """Whether the peer receives the head of the tensor of a notification and not its
         elements: they pass this node's inline limit or what the peer advertised. ``values``
-        is the notification with the elements, composed only when the packet limit is close."""
-        size = tensor_byte_length(tensor)
-        # A tensor without elements has no head, and always fits.
-        if size == 0:
+        is the notification with the elements, composed only when the packet limit is close.
+        A ragged value is sized by its content length, offsets and elements."""
+        elements = _element_bytes(tensor)
+        # A tensor or a ragged value without elements has no head, and always fits.
+        if elements == 0:
             return False
+        size = elements + _offset_bytes(tensor)
         inline_limit = self.connection.inline_tensor_limit
         if inline_limit > 0 and size > inline_limit:
             return True
@@ -355,13 +371,28 @@ class HostedSession:
             return len(self._compose(values)) > packet
         return False
 
+    def _offsets_fit(self, value: RaggedTensor) -> bool:
+        """Whether the offsets of a ragged value, which travel inline as a head too, fit the
+        peer: at most its allocation limit and half its packet limit. Zero means no limit."""
+        offsets = value.offset_bytes
+        allocation = self.connection.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE)
+        if allocation > 0 and offsets > allocation:
+            return False
+        packet = self.connection.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE)
+        return not (packet > 0 and offsets > packet // 2)
+
     def _watch(self, instance_id: int, resource: Resource) -> None:
         instance = resource.instance
         assert instance is not None
 
         def property_changed(change: PropertyModified) -> None:
             region = change.region
+            unfit = self._unfit.get(instance_id)
             if region is not None:
+                if unfit is not None and change.index in unfit:
+                    # The copy of the peer is behind: a region would not fit it. The property
+                    # stays unfit until its next whole value.
+                    return
                 # Only the part that changed, and the age it builds on.
                 values = region_values(change.base_age, region)
                 heading = notification_values(
@@ -380,7 +411,26 @@ class HostedSession:
                 )
                 return
             value = change.value
-            if as_tensor(value) is not None and self._needs_head(
+            if isinstance(value, RaggedTensor) and not self._offsets_fit(value):
+                # Its offsets travel inline as a head too: the value is not sent and the
+                # property is unfit (docs/tensor-ragged.md, "Properties, heads and loading")
+                # until its next whole value, which is tried again.
+                self._unfit.setdefault(instance_id, set()).add(change.index)
+                logger.warning(
+                    "EP did not send property %d of resource %d: the offsets of %s pass the "
+                    "peer's limits.",
+                    change.index,
+                    instance_id,
+                    value,
+                )
+                return
+            if unfit is not None:
+                unfit.discard(change.index)
+                if not unfit:
+                    self._unfit.pop(instance_id, None)
+            if (
+                as_tensor(value) is not None or isinstance(value, RaggedTensor)
+            ) and self._needs_head(
                 value,
                 notification_values(
                     instance_id, change.cursor, change.recorded_at, change.index, value
@@ -418,6 +468,8 @@ class HostedSession:
         def stop() -> None:
             instance.remove_property_listener(property_changed)
             instance.remove_event_listener(event_raised)
+            # An attach sends every value whole, so what was unfit ends with the attachment.
+            self._unfit.pop(instance_id, None)
 
         self._attached[instance_id] = stop
 
@@ -694,7 +746,7 @@ class HostedSession:
                 return None
             served._admission = admission
             for (ref, _), tensor in zip(loads, tensors, strict=True):
-                bound[ref] = tensor_value(tensor)
+                bound[ref] = decoded_value(tensor)
         if not leases.is_session(session):
             served.end()
             return None
@@ -961,6 +1013,14 @@ class HostedSession:
     async def _set_property_region(self, callback_id: int, tdu: ParsedTdu | None) -> None:
         # resource id, index, base age (or null), offset, elements
         values = self._values(tdu, 5)
+        # A ragged value decodes, and is refused before the region is looked at; nothing
+        # changes (docs/tensor-ragged.md, "Heads").
+        if isinstance(values[4], RaggedTensor):
+            raise _Refusal(
+                ErrorType.MANAGEMENT,
+                ExceptionCode.PARSE_ERROR,
+                ragged_region_value_message(values[4]),
+            )
         resource = self._resource(values[0])
         instance = resource.instance
         assert instance is not None
@@ -1010,7 +1070,7 @@ class HostedSession:
 
         # A region the peer would refuse is not copied first.
         allocation = self.connection.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE)
-        held = as_tensor(instance.value_of(position))
+        held = region_target(instance.value_of(position))
         if allocation > 0 and held is not None and region_fits(held.shape, offset, size):
             wanted = held.element_size
             for extent in size:
@@ -1102,6 +1162,22 @@ def region_values(base_age: int, region: TensorRegion) -> list[Any]:
 
 
 _NO_AGE = (1 << 64) - 1
+
+
+def _element_bytes(value: Any) -> int:
+    """Bytes of the elements of a tensor or of the values tensor of a ragged value; 0 for
+    anything else, a head among them."""
+    return tensor_byte_length(value)
+
+
+def _offset_bytes(value: Any) -> int:
+    """Bytes of the offsets of a ragged value, or of a ragged head, which travel inline; 0 for
+    anything else."""
+    if isinstance(value, RaggedTensor):
+        return value.offset_bytes
+    if isinstance(value, TensorHead) and value.ragged is not None:
+        return value.ragged.content_length
+    return 0
 
 
 def _region_base(value: Any) -> int:

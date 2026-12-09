@@ -72,8 +72,11 @@ class TruIdentifier(enum.IntEnum):
     REMOTE_TYPE64 = 0x47
 
     TYPED_LIST = 0x48
-    #: An element type and a shape; the only composite with bytes after its sub-type.
+    #: An element type and a shape; a composite with bytes after its sub-type.
     TENSOR = 0x49
+    #: A ragged tensor (docs/tensor-ragged.md): an element type and a shape whose ragged
+    #: dimensions are marked; like ``TENSOR``, a composite with bytes after its sub-type.
+    RAGGED = 0x4A
 
     TUPLE2 = 0x50
     TYPED_MAP = 0x51
@@ -117,7 +120,7 @@ def tuple_identifier(count: int) -> TruIdentifier:
 
 
 class Tru:
-    """Base of the three Tru shapes. Instances are immutable and hashable."""
+    """Base of the Tru shapes. Instances are immutable and hashable."""
 
     __slots__ = ()
 
@@ -327,14 +330,138 @@ class TruTensor(Tru):
         return f"Tensor<{tensor_element_name(self.element)}>{shape}" + ("?" if self.nullable else "")
 
 
+#: The marker of a ragged dimension, in a declaration and in the shape of a value alike
+#: (docs/tensor-ragged.md). ``None`` is a free size, in a declaration only.
+RAGGED = "~"
+#: Wire value of a ragged dimension; fixed sizes of a ragged descriptor go up to ``0xFFFFFFFD``.
+_RAGGED_SIZE = 0xFFFF_FFFE
+#: Lowest rank a ragged tensor can have: the rows and one ragged dimension.
+MINIMUM_RAGGED_RANK = 2
+
+
+@dataclass(frozen=True, slots=True)
+class TruRagged(Tru):
+    """The Tru of a ragged tensor (docs/tensor-ragged.md, "Type descriptor"): an element type
+    and a shape whose ragged dimensions have no size.
+
+    ``sizes`` has one entry per dimension: a size, :data:`RAGGED` (``"~"``) for a ragged
+    dimension, or ``None`` for a free size; ``sizes=None`` is a declaration that accepts any
+    rank. Dimension 0 is never ragged, and at least one dimension is. The descriptor of a value
+    has every size fixed or ragged."""
+
+    element: int
+    sizes: tuple[int | str | None, ...] | None = None
+    nullable: bool = False
+
+    def __post_init__(self) -> None:
+        element = self.element
+        if isinstance(element, Tru):
+            if not isinstance(element, TruPrimitive):
+                raise ValueError(f"{element} is not a tensor element type.")  # noqa: TRY004
+            if element.nullable:
+                raise ValueError("A tensor element type cannot be nullable.")
+            element = element.identifier
+        if tensor_element_size(element) == 0:
+            raise ValueError(f"{_name(element)} is not a tensor element type.")
+        object.__setattr__(self, "element", int(element))
+        if self.sizes is None:
+            return
+        sizes = tuple(self.sizes)
+        if not MINIMUM_RAGGED_RANK <= len(sizes) <= MAXIMUM_TENSOR_RANK:
+            raise ValueError(f"Ragged tensor rank {len(sizes)} is outside 2 to 8.")
+        for size in sizes:
+            if size is None or size == RAGGED:
+                continue
+            if isinstance(size, bool) or not isinstance(size, int) or not 0 <= size < _RAGGED_SIZE:
+                raise ValueError(f"Invalid ragged tensor size {size!r}.")
+        if sizes[0] == RAGGED:
+            raise ValueError("Dimension 0 of a ragged tensor cannot be ragged.")
+        if RAGGED not in sizes:
+            raise ValueError("A ragged tensor has at least one ragged dimension.")
+        object.__setattr__(self, "sizes", sizes)
+
+    @property
+    def identifier(self) -> int:  # type: ignore[override]
+        return TruIdentifier.RAGGED
+
+    @property
+    def rank(self) -> int | None:
+        """Number of dimensions, or ``None`` when the declaration accepts any rank."""
+        return None if self.sizes is None else len(self.sizes)
+
+    @property
+    def element_size(self) -> int:
+        return tensor_element_size(self.element)
+
+    @property
+    def is_fixed(self) -> bool:
+        """True when the rank is known and every size is fixed or ragged, as in the descriptor
+        of a value."""
+        return self.sizes is not None and all(size is not None for size in self.sizes)
+
+    @property
+    def ragged_dimensions(self) -> tuple[int, ...]:
+        """The ragged dimensions, in order."""
+        return tuple(i for i, size in enumerate(self.sizes or ()) if size == RAGGED)
+
+    def compose(self) -> bytes:
+        if self.sizes is None:
+            return bytes([self._header, self.element, _ANY_RANK])
+        return bytes([self._header, self.element, len(self.sizes)]) + b"".join(
+            (
+                _FREE_SIZE if size is None else _RAGGED_SIZE if size == RAGGED else int(size)
+            ).to_bytes(4, "little")
+            for size in self.sizes
+        )
+
+    def match(self, other: Tru) -> bool:
+        """Exact structural comparison: a ragged dimension equals only a ragged one and a free
+        size only a free one. Whether a declaration admits a value is :meth:`accepts`."""
+        return (
+            isinstance(other, TruRagged)
+            and other.element == self.element
+            and other.sizes == self.sizes
+        )
+
+    def accepts(self, value: Tru) -> bool:
+        """Whether this declaration accepts a value with the descriptor ``value``: equal element
+        types, a free or equal rank, every dimension ragged in both or in neither, and every
+        declared size free or equal to the value's. A ragged declaration accepts no tensor."""
+        if not isinstance(value, TruRagged) or value.element != self.element:
+            return False
+        if self.sizes is None:
+            return True
+        if value.sizes is None or len(value.sizes) != len(self.sizes):
+            return False
+        for mine, theirs in zip(self.sizes, value.sizes, strict=True):
+            if (mine == RAGGED) != (theirs == RAGGED):
+                return False
+            if mine is not None and mine != theirs:
+                return False
+        return True
+
+    def __str__(self) -> str:
+        shape = (
+            ""
+            if self.sizes is None
+            else "[" + ",".join("*" if size is None else str(size) for size in self.sizes) + "]"
+        )
+        suffix = "?" if self.nullable else ""
+        return f"Ragged<{tensor_element_name(self.element)}>{shape}{suffix}"
+
+
 def can_use_type_of_target(declared: Tru, value: Tru) -> bool:
     """Whether a container may leave out a value's descriptor and write it as ``TypeOfTarget``.
 
     For every type but a tensor the declared descriptor is the whole type. A tensor's shape
     lives in the value's descriptor, so the declaration can stand in for it only when it has
-    every size fixed and equals the value's."""
+    every size fixed and equals the value's. The same holds for a ragged tensor, whose ragged
+    dimensions are ragged in both; its offsets are in its content (docs/tensor-ragged.md,
+    "Inside other values")."""
     if isinstance(declared, TruTensor) or isinstance(value, TruTensor):
         return isinstance(declared, TruTensor) and declared.is_fixed and declared.match(value)
+    if isinstance(declared, TruRagged) or isinstance(value, TruRagged):
+        return isinstance(declared, TruRagged) and declared.is_fixed and declared.match(value)
     return declared.match(value)
 
 
@@ -471,6 +598,45 @@ def _parse_tensor(
     return TruTensor(element, tuple(sizes), nullable), 3 + rank * 4
 
 
+def _parse_ragged(
+    data: bytes | memoryview, start: int, ends: int, nullable: bool, depth: int, maximum_depth: int
+) -> tuple[Tru, int]:
+    """A ragged tensor Tru whose header is at ``start``, with the checks of
+    docs/tensor-ragged.md ("Type descriptor") in their order."""
+    # The element is a sub-type, one level below the ragged tensor.
+    ensure_type_metadata_depth(depth + 1, maximum_depth)
+    # 1. The header, the element and the rank.
+    if ends - start < 3:
+        raise ParserError("Truncated ragged tensor type descriptor.")
+    # 2 and 3: the checks of the tensor parser, with its messages.
+    element = data[start + 1]
+    if element & 0x80:
+        raise ParserError("A tensor element type cannot be nullable.")
+    if tensor_element_size(element) == 0:
+        raise ParserError(f"TRU 0x{element:x} is not a tensor element type.")
+    # 4. Any rank: complete, no size follows.
+    rank = data[start + 2]
+    if rank == _ANY_RANK:
+        return TruRagged(element, None, nullable), 3
+    # 5. A rank outside 2 to 8.
+    if not MINIMUM_RAGGED_RANK <= rank <= MAXIMUM_TENSOR_RANK:
+        raise ParserError(f"Ragged tensor rank {rank} is outside 2 to 8.")
+    # 6. The sizes.
+    if ends - (start + 3) < rank * 4:
+        raise ParserError("Truncated ragged tensor type descriptor.")
+    sizes: list[int | str | None] = []
+    for i in range(rank):
+        at = start + 3 + i * 4
+        size = int.from_bytes(data[at : at + 4], "little")
+        sizes.append(None if size == _FREE_SIZE else RAGGED if size == _RAGGED_SIZE else size)
+    # 7 and 8: the structure.
+    if sizes[0] == RAGGED:
+        raise ParserError("Dimension 0 of a ragged tensor cannot be ragged.")
+    if RAGGED not in sizes:
+        raise ParserError("A ragged tensor has at least one ragged dimension.")
+    return TruRagged(element, tuple(sizes), nullable), 3 + rank * 4
+
+
 def _name(identifier: int) -> str:
     if identifier in ELEMENT_ONLY_TYPES:
         return TENSOR_ELEMENTS[identifier][0]
@@ -500,6 +666,8 @@ def _parse(
     # A tensor has bytes after its sub-type, so it is read before the general composite rule.
     if identifier == TruIdentifier.TENSOR:
         return _parse_tensor(data, start, ends, nullable, depth, maximum_depth)
+    if identifier == TruIdentifier.RAGGED:
+        return _parse_ragged(data, start, ends, nullable, depth, maximum_depth)
 
     sub_count = (header >> 3) & 0x7
     if sub_count == 0:

@@ -34,12 +34,15 @@ from esiur.data import (
     ParserLimitError,
     QuantizedTensor,
     QuantizedTensorError,
+    RaggedHead,
+    RaggedTensor,
     Tensor,
     TensorHead,
     TensorRegion,
     Tru,
     TruIdentifier,
     TruPrimitive,
+    TruRagged,
     TruTensor,
     TruTypeDef,
     TypedList,
@@ -53,6 +56,7 @@ from esiur.data import (
     float8_e5m2_value,
     name64,
     parse,
+    parse_notification,
     parse_state_with_length,
     parse_with_length,
     parse_with_state,
@@ -123,10 +127,53 @@ def given(tensor: Tensor, mapping: str) -> Any:
     return tensor.to_numpy() if as_ndarray(tensor.element, mapping) else tensor
 
 
+def is_ragged(entry: dict[str, Any]) -> bool:
+    """Whether an entry of a section that holds tensors is a ragged value (docs/tensor-ragged.md):
+    its shape marks a ragged dimension with ``"~"``, and it gives the offsets."""
+    return "offsets" in entry
+
+
+def ragged_of(entry: dict[str, Any], data: str, element: str | None = None) -> RaggedTensor:
+    """The ragged value of an entry: its element (by name, or by ``dtype``), shape, offsets and
+    elements."""
+    identifier = ELEMENTS[element] if element is not None else DTYPES[entry["dtype"]]
+    return RaggedTensor.from_bytes(
+        identifier, entry["shape"], entry["offsets"], bytearray.fromhex(data)
+    )
+
+
+def ragged_head_of(entry: dict[str, Any]) -> TensorHead:
+    """The head of the ragged value of an entry: the head of its values tensor, with its offsets."""
+    descriptor = TruRagged(DTYPES[entry["dtype"]], tuple(entry["shape"]))
+    offsets = [
+        Tensor.from_values(TruIdentifier.UINT32, (len(listed),), listed)
+        for listed in entry["offsets"]
+    ]
+    last = max(descriptor.ragged_dimensions)
+    values_shape = (entry["offsets"][-1][-1], *entry["shape"][last + 1 :])
+    return TensorHead(descriptor.element, values_shape, RaggedHead(descriptor, offsets))
+
+
+def same_ragged(value: Any, expected: RaggedTensor, mapping: str) -> None:
+    """A decoded ragged value, checked against the one expected and against what the mapping
+    promises for its parts (docs/tensor-ragged.md, "Python")."""
+    assert isinstance(value, RaggedTensor)
+    assert value == expected
+    assert value.descriptor == expected.descriptor
+    if mapping == "numpy":
+        import numpy
+
+        assert all(isinstance(o, numpy.ndarray) for o in value.offsets)
+        assert all(o.dtype == numpy.dtype("<u4") and not o.flags.writeable for o in value.offsets)
+    else:
+        assert all(isinstance(o, Tensor) for o in value.offsets)
+    decoded(value.values, mapping)
+
+
 def test_the_fixture_is_the_one_this_library_speaks() -> None:
     assert FIXTURE["fixtureVersion"] == 1
     assert FIXTURE["protocolVersion"] == 2
-    assert sum(len(v) for v in FIXTURE.values() if isinstance(v, list)) == 1019
+    assert sum(len(v) for v in FIXTURE.values() if isinstance(v, list)) == 1146
     # The element types of the fixture are those of this library.
     assert set(ELEMENTS) == {entry["element"] for entry in FIXTURE["tensors"]}
     assert len(ELEMENTS) == ELEMENT_COUNT
@@ -188,6 +235,19 @@ def test_float_maps(entry: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize("entry", named("tensorLists"))
 def test_lists_of_tensors(entry: dict[str, Any], mapping: str) -> None:
+    if any(is_ragged(item) for item in entry["items"]):
+        # Ragged values in a list declared Ragged<E>: written in full, the second one as a
+        # continuation of the first when their descriptors are equal (docs/tensor-ragged.md,
+        # "Inside other values").
+        raggeds = [ragged_of(item, item["dataHex"], item["element"]) for item in entry["items"]]
+        ragged_declared = t.ragged(TruPrimitive(ELEMENTS[entry["element"]]))
+        wire = bytes.fromhex(entry["hex"])
+        assert compose(TypedList(ragged_declared, raggeds)) == wire
+        read = parse(wire)
+        assert len(read) == len(raggeds)
+        for value, expected in zip(read, raggeds, strict=True):
+            same_ragged(value, expected, mapping)
+        return
     items = [
         Tensor(ELEMENTS[item["element"]], item["shape"], bytes.fromhex(item["dataHex"]))
         for item in entry["items"]
@@ -283,6 +343,19 @@ def test_rejects(entry: dict[str, Any]) -> None:
 @pytest.mark.parametrize("entry", named("regions"))
 def test_regions(entry: dict[str, Any]) -> None:
     element = DTYPES[entry["dtype"]]
+    if is_ragged(entry):
+        # A region of a ragged value is a region of its values tensor; the offsets never
+        # change (docs/tensor-ragged.md, "Region updates and region writes").
+        ragged = ragged_of(entry, entry["whole"])
+        region = ragged.copy_region(entry["offset"], entry["size"])
+        assert bytes(region.data) == bytes.fromhex(entry["region"])
+        patch = Tensor(element, entry["size"], bytes.fromhex(entry["patch"]))
+        before = [list(ragged.offset_values(i)) for i in range(len(entry["offsets"]))]
+        ragged.assign_region(TensorRegion(tuple(entry["offset"]), patch))
+        assert bytes(ragged.values_tensor.data) == bytes.fromhex(entry["after"])
+        assert before == entry["offsets"]
+        assert [list(ragged.offset_values(i)) for i in range(len(before))] == before
+        return
     whole = Tensor(element, entry["shape"], bytearray.fromhex(entry["whole"]))
     region = whole.copy_region(entry["offset"], entry["size"])
     assert region.shape == tuple(entry["size"])
@@ -295,6 +368,17 @@ def test_regions(entry: dict[str, Any]) -> None:
 @pytest.mark.parametrize("entry", named("regionRejects"))
 def test_regions_a_tensor_does_not_have(entry: dict[str, Any]) -> None:
     element = DTYPES[entry["dtype"]]
+    if is_ragged(entry):
+        last = entry["offsets"][-1][-1]
+        tail = [size for size in entry["shape"][entry["shape"].index("~") + 1 :]]
+        values = TruTensor(element, (last, *tail)).content_length
+        ragged = RaggedTensor.from_bytes(
+            element, entry["shape"], entry["offsets"], bytearray(values)
+        )
+        with pytest.raises(ValueError) as refused:
+            ragged.copy_region(entry["offset"], entry["size"])
+        assert str(refused.value) == entry["message"]
+        return
     length = TruTensor(element, tuple(entry["shape"])).content_length
     whole = Tensor(element, entry["shape"], bytearray(length))
     with pytest.raises(ValueError) as refused:
@@ -302,7 +386,32 @@ def test_regions_a_tensor_does_not_have(entry: dict[str, Any]) -> None:
     assert str(refused.value) == entry["message"]
 
 
-@pytest.mark.parametrize("entry", named("notifications"))
+@pytest.mark.parametrize("entry", [e for e in named("notifications") if is_ragged(e.values[0])])
+def test_ragged_notifications(entry: dict[str, Any], mapping: str) -> None:
+    """A whole ragged value as the value of a PropertyModified (docs/tensor-ragged.md,
+    "Properties, heads and loading"), all rows empty included."""
+    assert entry["action"] == EpPacketNotification.PROPERTY_MODIFIED
+    value = ragged_of(entry, entry["data"])
+    cursor = ResourceCursor.from_wire(bytes.fromhex(entry["generation"]), int(entry["revision"]))
+    recorded_at = dt.datetime.fromisoformat(entry["recordedAt"].replace("Z", "+00:00"))
+    values = notification_values(entry["resourceId"], cursor, recorded_at, entry["index"], value)
+    wire = bytes.fromhex(entry["packet"])
+    assert EpPacket.compose_notification(entry["action"], compose(values)) == wire
+    packet = EpPacket()
+    assert packet.parse(wire, 0, len(wire)) == len(wire)
+    assert packet.tdu is not None
+    for back in (
+        parse(packet.tdu.tdu_bytes),
+        parse_with_state(packet.tdu.tdu_bytes, state_index=5),
+        parse_notification(packet.tdu.tdu_bytes, value_index=5, allow_head=True, allow_ragged=True),
+    ):
+        assert back[4] == entry["index"]
+        same_ragged(back[5], value, mapping)
+
+
+@pytest.mark.parametrize(
+    "entry", [e for e in named("notifications") if not is_ragged(e.values[0])]
+)
 def test_notifications(entry: dict[str, Any], mapping: str) -> None:
     tensor = Tensor(DTYPES[entry["dtype"]], entry["shape"], bytes.fromhex(entry["data"]))
     cursor = ResourceCursor.from_wire(bytes.fromhex(entry["generation"]), int(entry["revision"]))
@@ -371,12 +480,22 @@ def test_the_fixture_covers_every_case_of_heads_and_regions() -> None:
 
 
 def _head_of(entry: dict[str, Any]) -> TensorHead:
+    if is_ragged(entry):
+        return ragged_head_of(entry)
     return TensorHead(DTYPES[entry["dtype"]], entry["shape"])
 
 
-def _expect_head(value: Any, dtype: str, shape: list[int]) -> None:
+def _expect_head(value: Any, dtype: str, shape: list[Any], offsets: Any = None) -> None:
     assert isinstance(value, TensorHead)
-    assert (dtype_name(value.element), list(value.shape)) == (dtype, shape)
+    if offsets is None:
+        assert value.ragged is None
+        assert (dtype_name(value.element), list(value.shape)) == (dtype, shape)
+        return
+    # The head of a ragged value: its values tensor, with the ragged descriptor and offsets.
+    assert value.ragged is not None
+    assert (dtype_name(value.element), list(value.ragged.descriptor.sizes or ())) == (dtype, shape)
+    assert [list(value.ragged.offset_values(i)) for i in range(len(offsets))] == offsets
+    assert value.shape[0] == offsets[-1][-1]
 
 
 @pytest.mark.parametrize(
@@ -391,7 +510,8 @@ def test_heads_as_the_state_of_a_property(entry: dict[str, Any]) -> None:
     data = bytes.fromhex(entry["hex"])
     read, used = parse_state_with_length(data)
     assert used == len(data)
-    _expect_head(read, entry["dtype"], entry["shape"])
+    _expect_head(read, entry["dtype"], entry["shape"], entry.get("offsets"))
+    assert read == head
 
     # Anywhere else they are a tensor whose content is missing: a parse error, never a limit.
     with pytest.raises(ParserError) as refused:
@@ -430,7 +550,8 @@ def test_heads_in_notifications(entry: dict[str, Any]) -> None:
     assert packet.parse(wire, 0, len(wire)) == len(wire)
     assert packet.tdu is not None
     state_index = 7 if region else 5
-    back = parse_with_state(packet.tdu.tdu_bytes, state_index=state_index)
+    # A ragged head is the state of a PropertyModified, never the value of a region.
+    back = parse_with_state(packet.tdu.tdu_bytes, state_index=state_index, allow_ragged=not region)
     assert len(back) == state_index + 1
     assert back[0] == entry["resourceId"]
     assert ResourceCursor.from_wire(back[1], back[2]) == cursor
@@ -439,7 +560,7 @@ def test_heads_in_notifications(entry: dict[str, Any]) -> None:
     if region:
         assert back[5] == int(entry["base"])
         assert back[6] == entry["offset"]
-    _expect_head(back[state_index], entry["dtype"], entry["shape"])
+    _expect_head(back[state_index], entry["dtype"], entry["shape"], entry.get("offsets"))
     with pytest.raises(ParserError) as refused:
         parse(packet.tdu.tdu_bytes)
     assert not isinstance(refused.value, ParserLimitError)
@@ -520,9 +641,16 @@ def test_heads_where_a_value_is_expected(entry: dict[str, Any]) -> None:
         assert alone is None or isinstance(alone, TensorHead)
         assert isinstance(alone, TensorHead) == (entry["name"] == "as-a-value")
     else:
+        # Index 7 is the value of a PropertyRegionModified, where a ragged head is not read.
         with pytest.raises(ParserError) as notified:
-            parse_with_state(data, state_index=entry["stateIndex"])
+            parse_with_state(
+                data, state_index=entry["stateIndex"], allow_ragged=entry["stateIndex"] != 7
+            )
         assert not isinstance(notified.value, ParserLimitError)
+    if entry["name"].startswith("ragged-"):
+        with pytest.raises(ParserError) as refused_ragged:
+            parse(data)
+        assert str(refused_ragged.value) == entry["reason"]
 
 
 # ---- quantized tensors (docs/tensor-quantized.md) ---------------------------------------------
@@ -538,6 +666,9 @@ def quantized_record(fields: dict[str, Any], mapping: str = "tensor") -> Quantiz
     def tensor(value: dict[str, Any] | None) -> Any:
         if value is None:
             return None
+        if is_ragged(value):
+            # A ragged value, which rule 1 refuses (docs/tensor-ragged.md, "Quantized tensors").
+            return ragged_of(value, value["data"])
         whole = Tensor(DTYPES[value["dtype"]], value["shape"], bytes.fromhex(value["data"]))
         return given(whole, mapping)
 
@@ -558,7 +689,16 @@ def describe_quantized(value: Any, mapping: str) -> dict[str, Any]:
     described: dict[str, Any] = {}
     for name in QUANTIZED_FIELDS:
         field = getattr(value, name)
-        if name in QUANTIZED_TENSOR_FIELDS and field is not None:
+        if isinstance(field, RaggedTensor):
+            field = {
+                "dtype": dtype_name(field.element),
+                "shape": list(field.shape),
+                "offsets": [
+                    list(field.offset_values(i)) for i in range(len(field.offset_lists))
+                ],
+                "data": bytes(field.values_tensor.to_bytes()).hex(),
+            }
+        elif name in QUANTIZED_TENSOR_FIELDS and field is not None:
             received = decoded(field, mapping)
             field = {
                 "dtype": dtype_name(received.element),
@@ -868,3 +1008,289 @@ def test_quantized_fields_has_the_entries_of_the_document() -> None:
     ]
     for entry in FIXTURE["quantizedFields"]:
         assert list(entry) == ["name", "hex", "message", "dequantized"]
+
+
+# ---- ragged tensors (docs/tensor-ragged.md) ----------------------------------------------------
+#
+# Python checks raggedDescriptors, ragged, raggedRejects and raggedAccepts, and the ragged entries
+# of the existing sections; raggedJson and raggedCasting are .NET and TypeScript only (this
+# library has no JSON form and ports no casting).
+
+
+def test_the_ragged_sections_are_those_of_the_document() -> None:
+    sizes = {
+        section: len(FIXTURE[section])
+        for section in (
+            "raggedDescriptors",
+            "ragged",
+            "raggedRejects",
+            "raggedAccepts",
+            "raggedJson",
+            "raggedCasting",
+        )
+    }
+    assert sizes == {
+        "raggedDescriptors": 10,
+        "ragged": 26,
+        "raggedRejects": 24,
+        "raggedAccepts": 11,
+        "raggedJson": 20,
+        "raggedCasting": 10,
+    }
+    # Every element type has a ragged vector.
+    assert {entry["element"] for entry in FIXTURE["ragged"]} == set(ELEMENTS)
+
+
+def _ragged_sizes(shape: list[Any] | None) -> tuple[int | str | None, ...] | None:
+    return None if shape is None else tuple(shape)
+
+
+@pytest.mark.parametrize("entry", named("raggedDescriptors"))
+def test_ragged_descriptors(entry: dict[str, Any]) -> None:
+    element = ELEMENTS[entry["element"]]
+    descriptor = TruRagged(element, _ragged_sizes(entry["shape"]), entry["nullable"])
+    wire = bytes.fromhex(entry["hex"])
+    assert descriptor.compose() == wire
+    assert str(descriptor) == entry["text"]
+    assert Tru.parse(wire) == (descriptor, len(wire))
+    assert parse(compose(descriptor)) == descriptor
+    if not entry["nullable"]:
+        declared = t.ragged(TruPrimitive(ELEMENTS[entry["element"]]), _ragged_sizes(entry["shape"]))
+        assert declared == descriptor
+
+
+@pytest.mark.parametrize("entry", named("ragged"))
+def test_ragged_values(entry: dict[str, Any], mapping: str) -> None:
+    value = ragged_of(entry, entry["dataHex"], entry["element"])
+    wire = bytes.fromhex(entry["hex"])
+    assert compose(value) == wire
+    same_ragged(parse(wire), value, mapping)
+    # The stored form is the same bytes, and only those.
+    assert value.compose() == wire
+    assert RaggedTensor.parse(wire) == value
+    with pytest.raises(ValueError, match="not a stored tensor"):
+        Tensor.parse(wire)
+    # A tensor declaration takes no ragged value.
+    assert value.descriptor.is_fixed
+    assert [list(value.offset_values(i)) for i in range(len(entry["offsets"]))] == entry["offsets"]
+
+
+def _python_rows(value: RaggedTensor) -> Any:
+    """The rows of a value as nested lists of bytes, to compare row structure."""
+
+    def plain(node: Any) -> Any:
+        if isinstance(node, list):
+            return [plain(item) for item in node]
+        tensor = as_tensor(node)
+        assert tensor is not None
+        return (tensor.shape, bytes(tensor.to_bytes()))
+
+    return plain(value.rows())
+
+
+@pytest.mark.parametrize("entry", named("ragged"))
+def test_ragged_rows_and_from_rows(entry: dict[str, Any], mapping: str) -> None:
+    """The list conversions against the vectors (docs/tensor-ragged.md, "Python"): rows() gives
+    views of the values, and from_rows builds the same value from them."""
+    value = ragged_of(entry, entry["dataHex"], entry["element"])
+    element = ELEMENTS[entry["element"]]
+    rows = value.rows()
+    assert len(rows) == entry["shape"][0]
+    declared_shape = (None, *entry["shape"][1:])
+    again = RaggedTensor.from_rows(rows, element, declared_shape)
+    assert again == value
+    if entry["shape"].count("~") == 1 and entry["shape"][1] == "~":
+        # One ragged dimension: the shape is found from the rows.
+        assert RaggedTensor.from_rows(rows, element) == value
+        if rows:
+            assert RaggedTensor.from_rows(rows) == value
+    assert _python_rows(again) == _python_rows(value)
+
+
+@pytest.mark.parametrize("entry", named("ragged"))
+def test_ragged_padded_both_ways(entry: dict[str, Any]) -> None:
+    numpy = pytest.importorskip("numpy")
+    value = ragged_of(entry, entry["dataHex"], entry["element"])
+    element = ELEMENTS[entry["element"]]
+    if entry["shape"].count("~") != 1 or entry["shape"][1] != "~":
+        with pytest.raises(ValueError) as refused:
+            value.to_padded()
+        count = entry["shape"].count("~")
+        assert str(refused.value) == (
+            f"{value} has {count} ragged dimension{'' if count == 1 else 's'}; to_padded holds "
+            "one, at dimension 1."
+        )
+        return
+    if element in ML_DTYPES_ELEMENTS and not HAS_ML_DTYPES:
+        with pytest.raises(ImportError) as missing:
+            value.to_padded()
+        name = TENSOR_ELEMENTS[element][0]
+        assert str(missing.value) == (
+            f"RaggedTensor.to_padded of {name} needs ml_dtypes (pip install esiur[ml])."
+        )
+        return
+    lengths = numpy.diff(numpy.asarray(entry["offsets"][0], dtype=numpy.int64))
+    for side in ("right", "left"):
+        array, mask = value.to_padded(side=side)
+        assert array.shape[:2] == (entry["shape"][0], int(lengths.max()) if len(lengths) else 0)
+        assert mask.dtype == numpy.bool_
+        assert (mask.sum(axis=1) == lengths).all()
+        assert RaggedTensor.from_padded(array, mask=mask, side=side) == value
+        assert RaggedTensor.from_padded(array, lengths=lengths, side=side) == value
+        assert RaggedTensor.from_padded(array, mask=mask.astype(numpy.int64), side=side) == value
+
+
+@pytest.mark.parametrize("entry", named("raggedRejects"))
+def test_ragged_rejects(entry: dict[str, Any]) -> None:
+    wire = bytes.fromhex(entry["hex"])
+    with pytest.raises(ParserError) as refused:
+        if entry["kind"] == "descriptor":
+            Tru.parse(wire)
+        else:
+            parse(wire)
+    assert str(refused.value) == entry["message"]
+    # A refusal of the bytes, never a parser limit.
+    assert not isinstance(refused.value, ParserLimitError)
+    if entry["kind"] == "value":
+        with pytest.raises(ValueError, match="not a stored ragged tensor"):
+            RaggedTensor.parse(wire)
+
+
+@pytest.mark.parametrize("entry", named("raggedAccepts"))
+def test_ragged_accepts(entry: dict[str, Any]) -> None:
+    from esiur.data.tensor import describe_tensor_mismatch
+
+    declared, _ = Tru.parse(bytes.fromhex(entry["declared"]))
+    value = parse(bytes.fromhex(entry["value"]))
+    assert describe_tensor_mismatch(declared, value) == entry["message"]
+    assert (entry["message"] is None) == entry["accepted"]
+    if isinstance(declared, TruRagged | TruTensor) and isinstance(value, RaggedTensor):
+        assert declared.accepts(value.descriptor) == entry["accepted"]
+
+
+def test_the_ragged_entries_of_the_existing_sections() -> None:
+    def ragged_names(section: str) -> set[str]:
+        return {entry["name"] for entry in FIXTURE[section] if entry["name"].startswith("ragged-")}
+
+    assert ragged_names("tensorLists") == {"ragged-continuation", "ragged-different-shapes"}
+    assert ragged_names("regions") == {"ragged-values-region"}
+    assert ragged_names("regionRejects") == {"ragged-one-past-the-edge"}
+    assert ragged_names("heads") == {"ragged-float32-head", "ragged-head-property-modified"}
+    assert ragged_names("regionReads") == {
+        "ragged-rows-read",
+        "ragged-value-as-a-region-that-was-read",
+    }
+    assert ragged_names("regionWrites") == {
+        "ragged-rows-write",
+        "ragged-wrong-element-write",
+        "ragged-value-as-a-written-region",
+    }
+    assert {e["name"] for e in FIXTURE["notifications"] if is_ragged(e)} == {
+        "whole-ragged-int32",
+        "whole-ragged-all-rows-empty",
+    }
+    assert sum("offsetBytes" in entry for entry in FIXTURE["leaseChoices"]) == 4
+    assert any(entry["name"] == "values-ragged" for entry in FIXTURE["quantizedRejects"])
+
+
+@pytest.mark.parametrize(
+    "entry", [e for e in named("regionReads") if e.values[0]["name"].startswith("ragged-")]
+)
+def test_ragged_region_reads(entry: dict[str, Any], mapping: str) -> None:
+    """GetRows turns rows into one region of the values tensor; a ragged value as the Value of
+    a region reply is refused (docs/tensor-ragged.md, "Heads", "Region updates and region
+    writes")."""
+    from esiur.data import CallValueError, UInt16, UInt32
+    from esiur.data.leases import read_region_reply, region_request_tail
+    from esiur.data.ragged import ragged_rows_region
+
+    element = DTYPES[entry["dtype"]]
+    request = compose(
+        [
+            UInt32(entry["resourceId"]),
+            UInt16(entry["index"]),
+            *region_request_tail(entry["offset"], entry["size"]),
+        ]
+    )
+    assert request.hex() == entry["request"]
+    reply = parse(bytes.fromhex(entry["reply"]))
+    if "message" in entry:
+        with pytest.raises(CallValueError) as refused:
+            read_region_reply(reply)
+        assert str(refused.value) == entry["message"]
+        return
+    rows = entry["rows"]
+    offset, size, rebased = ragged_rows_region(
+        entry["shape"], entry["offsets"], rows["first"], rows["count"]
+    )
+    assert (list(offset), list(size)) == (entry["offset"], entry["size"])
+    answered = read_region_reply(reply)
+    assert answered.age == int(entry["age"])
+    assert bytes(answered.value.to_bytes()).hex() == entry["region"]
+    batch = RaggedTensor(element, (rows["count"], *entry["shape"][1:]), rebased, answered.value)
+    whole = ragged_of(entry, entry["whole"])
+    assert batch == whole.slice_rows(rows["first"], rows["count"])
+
+
+@pytest.mark.parametrize(
+    "entry", [e for e in named("regionWrites") if e.values[0]["name"].startswith("ragged-")]
+)
+def test_ragged_region_writes(entry: dict[str, Any]) -> None:
+    from esiur.data import TypedList, UInt16, UInt32
+    from esiur.data.ragged import ragged_rows_region
+
+    request = parse(bytes.fromhex(entry["request"]))
+    assert request[:2] == [entry["resourceId"], entry["index"]]
+    whole = ragged_of(entry, entry["whole"])
+    if "rows" not in entry:
+        if "patchDtype" in entry:
+            # A region of another element type: the message names the values tensor.
+            patch = as_tensor(request[4])
+            assert patch is not None and patch.element == DTYPES[entry["patchDtype"]]
+            assert bytes(patch.to_bytes()).hex() == entry["patch"]
+            assert patch.element != whole.element
+            with pytest.raises(TypeError):
+                whole.assign_region(TensorRegion(tuple(entry["offset"]), patch))
+            message = (
+                f"Property `Tokens` is {whole.describe_with_values()} and cannot take a region "
+                f"of Tensor<{TENSOR_ELEMENTS[patch.element][0]}>."
+            )
+            assert message == entry["message"]
+        else:
+            # A ragged value as the written region: refused before the region is looked at.
+            assert isinstance(request[4], RaggedTensor)
+            from esiur.data.ragged import ragged_region_value_message
+
+            assert ragged_region_value_message(request[4]) == entry["message"]
+        return
+    rows = entry["rows"]
+    offset, size, _ = ragged_rows_region(
+        entry["shape"], entry["offsets"], rows["first"], rows["count"]
+    )
+    assert (list(offset), list(size)) == (entry["offset"], entry["size"])
+    patch = Tensor(DTYPES[entry["dtype"]], entry["size"], bytes.fromhex(entry["patch"]))
+    composed = compose(
+        [
+            UInt32(entry["resourceId"]),
+            UInt16(entry["index"]),
+            UInt64(int(entry["base"])),
+            TypedList(t.u32, list(offset)),
+            patch,
+        ]
+    )
+    assert composed.hex() == entry["request"]
+    whole.assign_region(TensorRegion(tuple(offset), patch))
+    assert bytes(whole.values_tensor.data).hex() == entry["after"]
+    # The notification of the write: the region of the values tensor and the age it builds on.
+    cursor = ResourceCursor.from_wire(bytes.fromhex(entry["generation"]), int(entry["revision"]))
+    recorded_at = dt.datetime.fromisoformat(entry["recordedAt"].replace("Z", "+00:00"))
+    values = notification_values(
+        entry["resourceId"],
+        cursor,
+        recorded_at,
+        entry["index"],
+        *region_values(int(entry["age"]), TensorRegion(tuple(offset), patch)),
+    )
+    assert EpPacket.compose_notification(
+        EpPacketNotification.PROPERTY_REGION_MODIFIED, compose(values)
+    ).hex() == entry["notification"]

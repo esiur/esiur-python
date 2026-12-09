@@ -62,10 +62,10 @@ from esiur.data.leases import (
     LeasedReplyRead,
     LeaseErrors,
     LeaseParity,
-    choose_leases,
     compose_call_request,
     is_leased_answerable,
     lease_parity,
+    plan_leases,
     read_leased_reply,
 )
 from esiur.data.quantized import (
@@ -73,7 +73,13 @@ from esiur.data.quantized import (
     validate_quantized_arguments,
     validate_quantized_value,
 )
-from esiur.data.tensor import tensor_byte_length, tensor_value
+from esiur.data.ragged import (
+    RaggedTensor,
+    decoded_value,
+    ragged_region_value_message,
+    region_target,
+)
+from esiur.data.tensor import tensor_byte_length
 from esiur.data.tensor_head import TensorHead, describe_head_mismatch
 from esiur.data.tru import Tru, is_well_known_id
 from esiur.resource import Resource, ResourceCursor, TypeDef, Warehouse
@@ -289,6 +295,12 @@ class EpConnection:
         #: Called as ``(instance_id, event_index, error)`` for each event skipped for this
         #: connection.
         self.on_event_refused: Callable[[int, int, Exception], Any] | None = None
+        #: Called as ``(resource, error)`` when the node gave up the attachment of a proxy to
+        #: send its whole state and then refused to attach it again (a ragged value whose
+        #: offsets pass this side's limits, for one, by rule 6 of docs/tensor-ragged.md,
+        #: "Limits"). The proxy is no longer attached: it receives no notification, its
+        #: :attr:`~EpResource.attached` is false, and :meth:`attach` makes a new one.
+        self.on_resource_lost: Callable[[EpResource, Exception], Any] | None = None
 
         self._socket: ISocket | None = None
         self._buffer = bytearray()
@@ -999,7 +1011,7 @@ class EpConnection:
         """Decide, for the values of a message in positions 5 to 8, which tensors are leased
         (docs/tensor-arguments.md, "Sender: head or inline"): a handle of this session is
         returned to its owner, and a tensor is leased by the rule of
-        :func:`~esiur.data.leases.choose_leases`. The leases are registered here, before the
+        :func:`~esiur.data.leases.plan_leases`. The leases are registered here, before the
         message is queued: argument leases of ``call``, or result leases without it.
 
         Returns the values with a :class:`~esiur.data.LeaseRef` where a head goes, the ids
@@ -1009,13 +1021,16 @@ class EpConnection:
         positions = [lease_positions(value, self.registry) for value in values]
         # An array is not converted to choose: a tensor that goes inline is composed from what
         # the code gave, and one that is leased is converted once, below.
-        tensors: list[tuple[LeaseSlot, Any, int]] = []
+        tensors: list[tuple[LeaseSlot, Any, int, int]] = []
         returned: list[TensorLease] = []
+        # The offsets of the ragged values returned to their owner, which travel with their
+        # heads (docs/tensor-ragged.md, "Leases").
+        handle_offsets: list[int] = []
         for position in positions:
             for slot in position.slots:
                 value = slot.value
                 if not isinstance(value, TensorLease):
-                    tensors.append((slot, value, tensor_byte_length(value)))
+                    tensors.append((slot, value, *_lease_sizes(value)))
                     continue
                 if value.is_dead:
                     raise _closed_handle(value)
@@ -1027,6 +1042,8 @@ class EpConnection:
                     # A return to owner: the owner's own id, and no element moves.
                     slot.replacement = LeaseRef(value.lease_id, value.head)
                     returned.append(value)
+                    ragged = value.head.ragged
+                    handle_offsets.append(ragged.content_length if ragged is not None else 0)
                     continue
                 # A handle released or ended here, or one of another connection: its loaded copy.
                 loaded = value._record.loaded
@@ -1035,20 +1052,29 @@ class EpConnection:
                     raise _lease_transfer_failed(
                         f"Lease {value.lease_id} is {state} and was not loaded; it cannot be sent."
                     )
-                tensors.append((slot, loaded, len(loaded.data)))
+                tensors.append((slot, loaded, *_lease_sizes(loaded)))
 
-        leased = choose_leases(
-            [length for _, _, length in tensors],
+        # A ragged value is sized by its content length; its offsets stay inline when it is
+        # leased (docs/tensor-ragged.md, "Leases").
+        plan = plan_leases(
+            [length for _, _, length, _ in tensors] + [0] * len(handle_offsets),
+            [offsets for _, _, _, offsets in tensors] + handle_offsets,
             maximum_allocation_size=self.remote_limit(EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE),
             maximum_packet_size=self.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE),
             inline_tensor_limit=self.inline_tensor_limit,
         )
+        # Sender rule 6: the offsets do not fit, leased or not.
+        if plan.refused:
+            raise RemoteParserLimitError(
+                "The offsets of the ragged values of the message pass the peer's limits, "
+                "whatever is leased."
+            )
         sources: list[Any] = []
         converted: list[Tensor] = []
         targets: list[LeaseSlot] = []
-        for (slot, source, _), lease in zip(tensors, leased, strict=True):
+        for (slot, source, _, _), lease in zip(tensors, plan.leased, strict=False):
             if lease:
-                tensor = as_tensor(source)
+                tensor = region_target(source)
                 assert tensor is not None
                 sources.append(source)
                 converted.append(tensor)
@@ -1300,6 +1326,9 @@ class EpConnection:
             tdu.tdu_bytes,
             value_index=_VALUE_INDEX[action],
             allow_head=action in _STATE_NOTIFICATIONS,
+            # The value of a PropertyRegionModified is a region of a values tensor, never a
+            # ragged head (docs/tensor-ragged.md, "Heads").
+            allow_ragged=action == EpPacketNotification.PROPERTY_MODIFIED,
             types=self.registry,
             **self.parser.parse_limits(),
         )
@@ -1680,7 +1709,7 @@ class EpConnection:
             self._settle_error(pending, AsyncException.from_error(error))
             return
         for (ref, _), tensor in zip(held, tensors, strict=True):
-            values[ref] = tensor_value(tensor)
+            values[ref] = decoded_value(tensor)
         self._settle_value(pending, replace_lease_refs(read.value, values.__getitem__))
 
     def _settle_value(self, pending: _Pending, value: Any) -> None:
@@ -1929,6 +1958,7 @@ class EpConnection:
                     "EP could not resynchronize resource %d: %s", resource.instance_id, error
                 )
                 resource._resume_loads()
+                resource._resynchronization_ended(False)
 
         self._spawn(run())
 
@@ -1937,9 +1967,17 @@ class EpConnection:
         # attach. The proxy stays the attached one meanwhile.
         instance_id = resource.instance_id
         await self.send_request(EpPacketRequest.DETACH_RESOURCE, instance_id)
-        reply = await self.send_request(
-            EpPacketRequest.ATTACH_RESOURCE, instance_id, resolve_resources=False
-        )
+        try:
+            reply = await self.send_request(
+                EpPacketRequest.ATTACH_RESOURCE, instance_id, resolve_resources=False
+            )
+        except AsyncException as error:
+            # The node no longer holds the attachment and refused a new one: the proxy would
+            # wait for notifications that never come, so it is given up and the application
+            # told.
+            if not self._closed.is_set():
+                self._lose_resource(resource, error)
+            raise
         if not isinstance(reply, list) or len(reply) < 5:
             raise _malformed("AttachResource did not return the resource's description.")
         cursor = _cursor(reply[1], reply[2])
@@ -1951,6 +1989,18 @@ class EpConnection:
             else []
         )
         resource._merge_resynchronization(state, cursor)
+
+    def _lose_resource(self, resource: EpResource, error: Exception) -> None:
+        """A proxy the node no longer holds an attachment for."""
+        logger.warning(
+            "EP lost the attachment of resource %d: the node refused to attach it again: %s",
+            resource.instance_id,
+            error,
+        )
+        if self._attached.get(resource.instance_id) is resource:
+            del self._attached[resource.instance_id]
+        resource._lost(error)
+        _notify(self.on_resource_lost, resource, error)
 
     async def _typedef_of(self, instance_id: int, type_id: int) -> TypeDef:
         """The definition of an attached resource's type: by the id the peer reported, and
@@ -2062,6 +2112,11 @@ class EpConnection:
                 return
             values = result if isinstance(result, list) else []
             age = values[0] if values else None
+            if len(values) > 1 and isinstance(values[1], RaggedTensor):
+                # A ragged value decodes, and is refused before the region is looked at
+                # (docs/tensor-ragged.md, "Heads").
+                failed(_malformed(ragged_region_value_message(values[1])))
+                return
             region = as_tensor(values[1]) if len(values) > 1 else None
             if isinstance(age, bool) or not isinstance(age, int):
                 failed(_malformed("The reply to a region read carried no age."))
@@ -2916,6 +2971,14 @@ def _quantized_refusal(value: Any) -> AsyncException | None:
 
 def _lease_transfer_failed(message: str) -> AsyncException:
     return AsyncException(ErrorType.MANAGEMENT, ExceptionCode.TRANSFER_FAILED, message)
+
+
+def _lease_sizes(value: Any) -> tuple[int, int]:
+    """The element bytes and the offset bytes of a value that may be leased: a tensor (no
+    offsets) or a ragged value."""
+    if isinstance(value, RaggedTensor):
+        return len(value.values_tensor.data), value.offset_bytes
+    return tensor_byte_length(value), 0
 
 
 def _closed_handle(handle: TensorLease) -> AsyncException:

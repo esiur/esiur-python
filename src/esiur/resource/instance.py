@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
-from esiur.data import Tensor, TensorRegion, as_tensor
+from esiur.data import Tensor, TensorRegion
 from esiur.data.quantized import validate_quantized_value
+from esiur.data.ragged import describe_held, region_target
 from esiur.data.tensor import _numpy, describe_missing_region, region_fits
 from esiur.data.tru import tensor_element_name
 
@@ -168,12 +169,14 @@ class Instance:
             raise AttributeError(f"{self.type.name} has no property '{name}'.")
         property_ = self.type.properties[index]
         whole = self.value_of(index)
-        tensor = as_tensor(whole)
+        # A region of a ragged property is a region of its values tensor
+        # (docs/tensor-ragged.md, "Region updates and region writes").
+        tensor = region_target(whole)
         if tensor is None:
             raise ValueError(f"Property `{property_.name}` holds no tensor to take a region of.")
         if not region_fits(tensor.shape, offset, size):
             raise ValueError(
-                f"Property `{property_.name}` is {tensor} and "
+                f"Property `{property_.name}` is {describe_held(whole)} and "
                 f"{describe_missing_region(offset, size)}."
             )
         # Copied once, so nothing downstream keeps a reference into the live tensor.
@@ -216,17 +219,17 @@ class Instance:
         if not getattr(property_, "region_writable", False):
             raise ValueError(f"Property `{name}` does not accept region writes.")
         whole = self.value_of(index)
-        tensor = as_tensor(whole)
+        tensor = region_target(whole)
         if tensor is None:
             raise ValueError(f"Property `{name}` holds no tensor to take a region of.")
         if tensor.element != elements.element:
             raise ValueError(
-                f"Property `{name}` is {tensor} and cannot take a region of "
+                f"Property `{name}` is {describe_held(whole)} and cannot take a region of "
                 f"Tensor<{tensor_element_name(elements.element)}>."
             )
         if not region_fits(tensor.shape, offset, elements.shape):
             raise ValueError(
-                f"Property `{name}` is {tensor} and "
+                f"Property `{name}` is {describe_held(whole)} and "
                 f"{describe_missing_region(offset, elements.shape)}."
             )
         current = self._ages[index]
@@ -252,12 +255,14 @@ class Instance:
         that moment. A reply the caller sends before it yields to the event loop is therefore
         in order with the notifications of the property."""
         name = self.type.properties[index].name
-        tensor = as_tensor(self.value_of(index))
+        whole = self.value_of(index)
+        tensor = region_target(whole)
         if tensor is None:
             raise ValueError(f"Property `{name}` holds no tensor to take a region of.")
         if not region_fits(tensor.shape, offset, size):
             raise ValueError(
-                f"Property `{name}` is {tensor} and {describe_missing_region(offset, size)}."
+                f"Property `{name}` is {describe_held(whole)} and "
+                f"{describe_missing_region(offset, size)}."
             )
         return self._ages[index], tensor.copy_region(offset, size)
 

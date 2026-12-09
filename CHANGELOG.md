@@ -97,6 +97,20 @@
   `quantize_linear(x, scale, ...)`, `QuantizeLinear` in NumPy with the division in binary64.
 - **Breaking for previews.** An earlier preview such as 0.2.0b1 rejects a tensor of `0x1A` or
   `0x1B` and cannot decode TypeDef `0xFFFFFFFFFFFFFF01`.
+- **Ragged tensors** (workstream C of `docs/ml-roadmap.md`; `docs/tensor-ragged.md` of
+  esiur-dotnet). `RaggedTensor` holds rows of different lengths as a values tensor and one offset
+  list per ragged dimension, sent as a `Typed` TDU of the new descriptor `TruRagged` (TRU `0x4A`);
+  `t.ragged(element, shape)` declares one, with `RAGGED` (`"~"`) for a ragged size. It converts
+  from rows (`from_rows`), padded arrays (`from_padded` / `to_padded`) and `torch.nested`
+  (`from_torch_nested` / `to_torch_nested`), and rows are views of the values (`rows`,
+  `slice_rows`). A ragged property travels inline or as a head that carries its offsets, is
+  loaded like a tensor, and is updated by regions of its values tensor; `EpResource.get_rows` and
+  `set_rows` read and write rows by number. Ragged arguments and results are leased like tensors.
+  A whole value whose offsets pass a peer's limits is not sent and leaves the property *unfit* on
+  that connection: its regions are skipped until its next whole value, so the resource keeps
+  updating. When the node gives up a proxy's attachment to resynchronize it and then refuses to
+  attach it again (such a value, by rule 6), `EpResource.attached` becomes false and the new
+  `EpConnection.on_resource_lost(resource, error)` is called; `attach` makes a new proxy.
 - **Array protocols on `Tensor`** (workstream D of `docs/ml-roadmap.md` of esiur-dotnet; no wire
   change). `numpy.asarray(t)`, `numpy.from_dlpack(t)`, `torch.from_dlpack(t)` and `memoryview(t)`
   take a `Tensor` directly, without the NumPy mapping, and copy nothing:

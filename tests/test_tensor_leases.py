@@ -32,6 +32,8 @@ from esiur.data import (
     ParserLimitError,
     QuantizedTensor,
     QuantizedTensorError,
+    RaggedHead,
+    RaggedTensor,
     Tensor,
     TensorHead,
     Tru,
@@ -64,6 +66,7 @@ from esiur.data.leases import (
     is_leased_answerable,
     lease_parity,
     parity_of,
+    plan_leases,
     read_call_request,
     read_lease_ended,
     read_lease_region_request,
@@ -72,7 +75,7 @@ from esiur.data.leases import (
 )
 from esiur.data.tensor import dtype_name
 from esiur.data.tensor_chunks import count_box_chunks, iter_box_chunks
-from esiur.data.tru import TENSOR_ELEMENTS, TruIdentifier, is_well_known_id
+from esiur.data.tru import TENSOR_ELEMENTS, TruIdentifier, TruRagged, is_well_known_id
 from esiur.data.wellknown import well_known_by_id, well_known_definition_of
 from esiur.net import EpConnection, ParserConfiguration
 from esiur.net.packets import (
@@ -156,7 +159,33 @@ def record_class(type_def_id: str) -> type:
 
 
 def head_of(value: dict[str, Any]) -> TensorHead:
+    if "offsets" in value:
+        # The head of a ragged value: its values tensor, with its descriptor and offsets
+        # (docs/tensor-ragged.md, "Leases").
+        descriptor = TruRagged(DTYPES[value["dtype"]], tuple(value["shape"]))
+        offsets = [
+            Tensor.from_values(TruIdentifier.UINT32, (len(listed),), listed)
+            for listed in value["offsets"]
+        ]
+        last = max(descriptor.ragged_dimensions)
+        values_shape = (value["offsets"][-1][-1], *value["shape"][last + 1 :])
+        return TensorHead(descriptor.element, values_shape, RaggedHead(descriptor, offsets))
     return TensorHead(DTYPES[value["dtype"]], value["shape"])
+
+
+def head_fields(head: TensorHead) -> dict[str, Any]:
+    """A head as the lease sections write it: the value's dtype and shape, and the offsets of a
+    ragged head."""
+    if head.ragged is None:
+        return {"dtype": DTYPE_NAMES[head.element], "shape": list(head.shape)}
+    return {
+        "dtype": DTYPE_NAMES[head.element],
+        "shape": list(head.ragged.descriptor.sizes or ()),
+        "offsets": [
+            list(head.ragged.offset_values(i))
+            for i in range(len(head.ragged.descriptor.ragged_dimensions))
+        ],
+    }
 
 
 def argument(value: dict[str, Any]) -> Any:
@@ -189,10 +218,7 @@ def argument(value: dict[str, Any]) -> Any:
 def describe(value: Any) -> Any:
     """A value a receiver read, as the lease sections write it; a tuple by its elements alone."""
     if isinstance(value, LeaseRef):
-        return {
-            "lease": value.lease_id,
-            "head": {"dtype": DTYPE_NAMES[value.head.element], "shape": list(value.head.shape)},
-        }
+        return {"lease": value.lease_id, "head": head_fields(value.head)}
     built_in = well_known_definition_of(value)
     if built_in is not None:
         fields = [
@@ -252,8 +278,7 @@ def describe_lease(lease: LeaseRef) -> dict[str, Any]:
         "argument": lease.position.argument,
         "member": lease.position.member,
         "returned": lease.returned,
-        "dtype": DTYPE_NAMES[lease.head.element],
-        "shape": list(lease.head.shape),
+        **head_fields(lease.head),
     }
 
 
@@ -625,7 +650,14 @@ def test_lease_reads_and_ends(entry: dict[str, Any]) -> None:
     if entry["reply"] is None:
         return
 
-    whole = Tensor(DTYPES[entry["dtype"]], entry["shape"], bytes.fromhex(entry["whole"]))
+    whole: Tensor | RaggedTensor = (
+        # A lease of a ragged value is read as regions of its values tensor.
+        RaggedTensor.from_bytes(
+            DTYPES[entry["dtype"]], entry["shape"], entry["offsets"], bytes.fromhex(entry["whole"])
+        )
+        if "offsets" in entry
+        else Tensor(DTYPES[entry["dtype"]], entry["shape"], bytes.fromhex(entry["whole"]))
+    )
     region = whole.copy_region(entry["offset"], entry["size"])
     reply = EpPacket.compose_reply(
         EpPacketReply.COMPLETED, entry["callbackId"], compose_region_reply(0, region)
@@ -641,6 +673,21 @@ def test_lease_reads_and_ends(entry: dict[str, Any]) -> None:
 @pytest.mark.parametrize("entry", named("leaseChoices"))
 def test_lease_choices(entry: dict[str, Any]) -> None:
     limits = entry["limits"]
+    # The rule with ragged values (docs/tensor-ragged.md, "Leases"): their offset bytes, and
+    # rule 6's refusal.
+    plan = plan_leases(
+        entry["byteLengths"],
+        entry.get("offsetBytes"),
+        maximum_allocation_size=limits["maximumAllocationSize"],
+        maximum_packet_size=limits["maximumPacketSize"],
+        inline_tensor_limit=limits["inlineTensorLimit"],
+        already_inline=limits["alreadyInline"],
+    )
+    assert plan.refused == entry.get("refused", False)
+    if not plan.refused or "refused" not in entry:
+        assert plan.leased == entry["leased"]
+    if "offsetBytes" in entry:
+        return
     assert (
         choose_leases(
             entry["byteLengths"],

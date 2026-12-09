@@ -21,6 +21,13 @@ side's limits) reads as ``None`` and is *unloaded*::
     weights = await layer.load_tensor("weights")                  # the whole; stays loaded
     layer.unload_tensor("weights")
     revision = await layer.set_region("weights", (3, 0), row)     # write a part
+
+A ragged property (docs/tensor-ragged.md) is the same with its values tensor in place of the
+tensor: regions are of the values tensor, a head carries the offsets, and a load gives the
+:class:`~esiur.data.RaggedTensor`. Rows are read and written by number::
+
+    batch = await model.get_rows("tokens", 1, 2)        # rows 1 and 2, offsets rebased
+    revision = await model.set_rows("tokens", 1, rows)  # the same row lengths, new elements
 """
 
 from __future__ import annotations
@@ -53,6 +60,18 @@ from esiur.data import (
     plan_chunks,
 )
 from esiur.data.quantized import validate_quantized_arguments, validate_quantized_value
+from esiur.data.ragged import (
+    RaggedHead,
+    RaggedListError,
+    RaggedTensor,
+    describe_held,
+    over_values,
+    ragged_from_list,
+    ragged_length_mismatch,
+    ragged_of_head,
+    ragged_rows_region,
+    region_target,
+)
 from esiur.data.tensor import (
     describe_missing_region,
     describe_tensor_mismatch,
@@ -61,7 +80,7 @@ from esiur.data.tensor import (
 )
 from esiur.data.tensor_chunks import Chunk
 from esiur.data.tensor_head import describe_head_mismatch
-from esiur.data.tru import tensor_element_name
+from esiur.data.tru import TruRagged, tensor_element_name
 from esiur.resource import ResourceCursor, TypeDef
 
 from .leases import TensorLease
@@ -75,6 +94,9 @@ logger = logging.getLogger("esiur.net")
 Listener = Callable[[Any], Any]
 #: Called while a tensor loads, with the bytes received and the bytes in total.
 ProgressListener = Callable[[int, int], Any]
+#: Reads :meth:`EpResource.get_rows` makes at most (docs/tensor-ragged.md, "Region updates and
+#: region writes").
+_ROWS_READS = 3
 
 
 class TensorState(enum.Enum):
@@ -112,11 +134,31 @@ class _TensorLoad:
     """A tensor that is being filled, or a box of a loaded tensor that is being fetched again.
     A load that was ended is told apart by identity."""
 
-    __slots__ = ("buffer", "done_bytes", "index", "outstanding", "pending", "total_bytes", "whole")
+    __slots__ = (
+        "buffer",
+        "done_bytes",
+        "index",
+        "outstanding",
+        "pending",
+        "ragged",
+        "total_bytes",
+        "whole",
+    )
 
-    def __init__(self, index: int, buffer: Tensor, whole: bool, total_bytes: int = 0) -> None:
+    def __init__(
+        self,
+        index: int,
+        buffer: Tensor,
+        whole: bool,
+        total_bytes: int = 0,
+        ragged: RaggedHead | None = None,
+    ) -> None:
         self.index = index
+        #: The values tensor of a ragged value is filled the same way.
         self.buffer = buffer
+        #: The ragged descriptor and offsets of the head a whole load of a ragged property
+        #: started from; the load gives the ragged value.
+        self.ragged = ragged
         #: False when the buffer is the tensor the property already holds and only boxes of it
         #: are fetched, after a region that was too large to send.
         self.whole = whole
@@ -154,6 +196,9 @@ class EpResource:
         self.cursor = cursor or ResourceCursor.empty()
         self.link = link
         self.hops = hops
+        #: False once the node no longer holds this proxy's attachment (:meth:`detach`, or
+        #: :attr:`EpConnection.on_resource_lost`): it receives no notification any more.
+        self.attached = True
 
         self._values: dict[int, Any] = {}
         self._ages: dict[int, int] = {}
@@ -176,6 +221,13 @@ class EpResource:
         self._loads: dict[int, _TensorLoad] = {}
         self._load_waiters: dict[int, list[_LoadWaiter]] = {}
         self._keep_loaded: set[int] = set()
+        #: For each property, how many whole values and heads it has received: the offsets of
+        #: a ragged property change only with one (docs/tensor-ragged.md, "Properties, heads
+        #: and loading"). Local, never sent; get_rows keys on it.
+        self._offsets_counters: dict[int, int] = {}
+        #: Who waits for the resynchronization in flight: true once merged, false when it
+        #: failed.
+        self._resynchronization_waiters: list[asyncio.Future[bool]] = []
 
     def __repr__(self) -> str:
         return f"<EpResource {self.typedef.name} #{self.instance_id} {self.link!r}>"
@@ -258,6 +310,7 @@ class EpResource:
     async def detach(self) -> None:
         """Stop receiving this resource's notifications."""
         await self.connection.detach(self.instance_id)
+        self.attached = False
 
     def _property(self, name: str) -> PropertyDefInfo:
         property_ = self.typedef.find_property(name)
@@ -394,7 +447,8 @@ class EpResource:
             return TensorState.LOADING
         if index in self._heads:
             return TensorState.UNLOADED
-        return TensorState.LOADED if is_tensor(self._values.get(index)) else None
+        value = self._values.get(index)
+        return TensorState.LOADED if is_tensor(value) or isinstance(value, RaggedTensor) else None
 
     async def load_tensor(self, name: str, on_progress: ProgressListener | None = None) -> Any:
         """Load a tensor property the node sent without its elements, in chunks, and keep it
@@ -408,7 +462,7 @@ class EpResource:
         head = self._heads.get(index)
         if head is None:
             value = self._values.get(index)
-            if is_tensor(value):
+            if is_tensor(value) or isinstance(value, RaggedTensor):
                 return value
             raise RuntimeError(f"Property `{property_.name}` holds no tensor to load.")
 
@@ -434,9 +488,12 @@ class EpResource:
         self._keep_loaded.discard(index)
         self._loads.pop(index, None)
         if index not in self._heads:
-            tensor = as_tensor(self._values.get(index))
+            held = self._values.get(index)
+            tensor = region_target(held)
             if tensor is not None and len(tensor.data) > 0:
-                self._heads[index] = TensorHead.of(tensor)
+                self._heads[index] = TensorHead.of(
+                    held if isinstance(held, RaggedTensor) else tensor
+                )
         changed = index in self._heads and self._values.get(index) is not None
         if changed:
             self._values[index] = None
@@ -453,13 +510,22 @@ class EpResource:
         offset, size = tuple(offset), tuple(size)
         head = self._heads.get(index)
         load = self._loads.get(index)
-        held = as_tensor(self._values.get(index)) if head is None and load is None else None
+        value = self._values.get(index)
+        held = region_target(value) if head is None and load is None else None
         known: Tensor | TensorHead | None = held or head or (load.buffer if load else None)
         if known is None:
             raise ValueError(f"Property `{property_.name}` holds no tensor to take a region of.")
         if not region_fits(known.shape, offset, size):
+            # A ragged property is named with its values tensor, whose regions are read.
+            described = (
+                head.describe_with_values()
+                if head is not None
+                else describe_held(value)
+                if held is not None
+                else str(known)
+            )
             raise ValueError(
-                f"Property `{property_.name}` is {known} and "
+                f"Property `{property_.name}` is {described} and "
                 f"{describe_missing_region(offset, size)}."
             )
         if held is not None:
@@ -504,11 +570,22 @@ class EpResource:
 
         # What can be checked here is checked before anything is sent, with the node's messages.
         head = self._heads.get(index)
-        held = as_tensor(self._values.get(index)) if head is None else None
-        declared = property_.value_type if isinstance(property_.value_type, TruTensor) else None
+        current = self._values.get(index)
+        held = region_target(current) if head is None else None
+        declared = (
+            property_.value_type
+            if isinstance(property_.value_type, TruTensor | TruRagged)
+            else None
+        )
         known: Tensor | TensorHead | None = held or head
         element = known.element if known is not None else (declared.element if declared else None)
-        description = str(known) if known is not None else _declared_text(declared)
+        description = (
+            head.describe_with_values()
+            if head is not None
+            else describe_held(current)
+            if held is not None
+            else _declared_text(declared)
+        )
         if element is not None and element != elements.element:
             raise ValueError(
                 f"Property `{property_.name}` is {description} and cannot take a region of "
@@ -522,6 +599,178 @@ class EpResource:
         return await self.connection.set_property_region(
             self.instance_id, index, base_age, offset, elements
         )
+
+    # ---- rows of a ragged property ---------------------------------------------------------
+
+    async def get_rows(self, name: str, first: int, count: int) -> RaggedTensor:
+        """Rows ``first`` to ``first + count`` of a ragged property as a ragged value of their
+        own, with the offsets rebased to 0 (docs/tensor-ragged.md, "Region updates and region
+        writes"): the run of the values tensor they take, computed from the offsets this proxy
+        holds and read with one region read. A loaded property is answered from the copy.
+
+        A region carries no offsets, so the run is tied to the offsets it came from: when a
+        whole value or a head of the property arrives while the read is in flight, the run is
+        computed again and read again, and when the reply is at another revision than the
+        proxy holds, the whole state is fetched first. At most three reads are made.
+
+        Raises ``ValueError`` for rows that do not exist, ``TypeError`` for a property that is
+        not ragged, and ``RuntimeError`` when the rows changed under every read or the proxy
+        cannot hold the revision the node read."""
+        for changes in range(_ROWS_READS):
+            property_ = self._property(name)
+            index = property_.index
+            shape, offsets, element, loaded = self._rows_of(property_)
+            _check_rows(property_.name, int(shape[0]), first, count, "GetRows cannot read")
+            if loaded is not None:
+                return loaded.slice_rows(first, count)
+            offset, size, rebased = ragged_rows_region(shape, offsets, first, count)
+            rows_shape = (count, *shape[1:])
+            if count == 0 or size[0] == 0:
+                return RaggedTensor(element, rows_shape, rebased, Tensor(element, size, b""))
+
+            counter = self._offsets_counters.get(index, 0)
+            try:
+                age, region = await self._read_region(index, offset, size)
+            except Exception:
+                # A run of old offsets may lie outside the values tensor the node now has.
+                if self._offsets_counters.get(index, 0) == counter:
+                    raise
+                continue
+            if self._offsets_counters.get(index, 0) != counter:
+                continue
+            if index in self._unsynchronized or age != self._ages.get(index, 0):
+                # A whole value or a head this proxy missed: the offsets may have changed
+                # without the counter.
+                if changes + 1 < _ROWS_READS and await self._resynchronize_property(index, age):
+                    continue
+                raise RuntimeError(
+                    f"The rows of `{property_.name}` cannot be read: the node has revision "
+                    f"{age} of the property and this proxy holds revision "
+                    f"{self._ages.get(index, 0)}."
+                )
+            return RaggedTensor(element, rows_shape, rebased, region)
+        raise RuntimeError(
+            f"The rows of `{self._property(name).name}` changed {_ROWS_READS} times while they "
+            "were read."
+        )
+
+    async def set_rows(self, name: str, first: int, rows: Any) -> int:
+        """Write rows ``first`` onwards of a ragged property, keeping their lengths: ``rows``
+        is a :class:`~esiur.data.RaggedTensor` or nested lists, converted by rule 2r of
+        docs/tensor-ragged.md ("Casting") against the property with its first size the number of
+        rows given. Their elements are written as a region of the values tensor, with
+        ``base_age`` the revision this proxy holds, so a change it has not seen yet makes the
+        write fail with ``REVISION_CONFLICT`` instead of landing in other rows. Returns the
+        revision the write was given.
+
+        Raises ``ValueError`` for rows that do not exist and for rows whose lengths differ from
+        the held ones, and ``TypeError`` for a property that is not ragged and for rows that do
+        not convert."""
+        property_ = self._property(name)
+        index = property_.index
+        shape, offsets, element, _ = self._rows_of(property_)
+        if isinstance(rows, RaggedTensor):
+            count = rows.row_count
+        elif isinstance(rows, list | tuple):
+            count = len(rows)
+        else:
+            raise TypeError(
+                "SetRows writes a list of rows or a ragged value; it was given "
+                f"{type(rows).__name__}."
+            )
+        _check_rows(property_.name, int(shape[0]), first, count, "SetRows cannot write")
+
+        sizes = (count, *shape[1:])
+        expected = TruRagged(element, sizes)
+        if isinstance(rows, RaggedTensor):
+            given = rows
+        else:
+            try:
+                given = ragged_from_list(expected, list(rows))
+            except RaggedListError as error:
+                raise TypeError(
+                    f"The rows of `{property_.name}` cannot be written: {error}."
+                ) from None
+        if given.element != element or given.shape != sizes:
+            raise TypeError(
+                f"The rows of `{property_.name}` from row {first} are {expected}; SetRows was "
+                f"given {given}."
+            )
+
+        offset, _, rebased = ragged_rows_region(shape, offsets, first, count)
+        mismatch = ragged_length_mismatch(
+            sizes,
+            rebased,
+            [list(given.offset_values(i)) for i in range(len(given.offset_lists))],
+        )
+        if mismatch is not None:
+            path, have, want = mismatch
+            raise ValueError(
+                f"Item [{','.join(str(i) for i in path)}] has {have} entries where the offsets "
+                f"of `{property_.name}` give {want}; SetRows keeps the row lengths."
+            )
+        return await self.set_region(
+            name, offset, given.values_tensor, base_age=self._ages.get(index, 0)
+        )
+
+    def _rows_of(
+        self, property_: PropertyDefInfo
+    ) -> tuple[tuple[int | str, ...], tuple[Tensor, ...], int, RaggedTensor | None]:
+        """The shape, the offsets and the element of a ragged property, from the head, the
+        loading head or the loaded copy, and the copy when it is loaded."""
+        index = property_.index
+        head = self._heads.get(index)
+        value = self._values.get(index)
+        if head is not None and head.ragged is not None:
+            descriptor = head.ragged.descriptor
+            return (
+                tuple(descriptor.sizes or ()),  # type: ignore[arg-type]
+                head.ragged._lists,
+                head.element,
+                None,
+            )
+        if head is None and isinstance(value, RaggedTensor):
+            loaded = None if index in self._loads else value
+            return value.shape, value.offset_lists, value.element, loaded
+        declared = property_.value_type
+        tensor = as_tensor(value) if head is None else None
+        description = (
+            str(head)
+            if head is not None
+            else str(tensor)
+            if tensor is not None
+            else str(declared)
+            if declared is not None
+            else None
+        )
+        if description is None or (
+            head is None and tensor is None and isinstance(declared, TruRagged)
+        ):
+            raise TypeError(f"Property `{property_.name}` holds no ragged value to take rows of.")
+        raise TypeError(f"Property `{property_.name}` is {description} and has no rows.")
+
+    def _read_region(
+        self, index: int, offset: Sequence[int], size: Sequence[int]
+    ) -> asyncio.Future[tuple[int, Tensor]]:
+        """One region read of a property: its age and its elements."""
+        future: asyncio.Future[tuple[int, Tensor]] = _new_future()
+
+        def completed(age: int, region: Tensor) -> None:
+            if not future.done():
+                future.set_result((age, region))
+
+        def failed(error: Exception) -> None:
+            if not future.done():
+                future.set_exception(error)
+
+        self.connection.get_property_region(
+            self.instance_id, index, offset, size, completed, failed
+        )
+        return future
+
+    def _offsets_changed(self, index: int) -> None:
+        """One more whole value or head of the property: its offsets may have changed."""
+        self._offsets_counters[index] = self._offsets_counters.get(index, 0) + 1
 
     def _wanted(self, index: int, head: TensorHead) -> bool:
         if index in self._keep_loaded or index in self._load_waiters:
@@ -539,7 +788,9 @@ class EpResource:
                 f"{head} needs {head.byte_length} bytes, which could not be allocated; "
                 "read it with get_region."
             ) from error
-        load = _TensorLoad(index, buffer, whole=True, total_bytes=head.byte_length)
+        load = _TensorLoad(
+            index, buffer, whole=True, total_bytes=head.byte_length, ragged=head.ragged
+        )
         load.pending.extend(
             plan_chunks(head.shape, buffer.element_size, self.connection.chunk_bytes)
         )
@@ -657,7 +908,13 @@ class EpResource:
         if load.whole:
             self._heads.pop(index, None)
         # A new object over the same elements, so code that compares references sees a change.
-        value = tensor_value(load.buffer if load.whole else load.buffer.with_same_buffer())
+        value: Any
+        if not load.whole:
+            value = over_values(self._values.get(index), load.buffer.with_same_buffer())
+        elif load.ragged is not None:
+            value = ragged_of_head(load.ragged, load.buffer)
+        else:
+            value = tensor_value(load.buffer)
         self._values[index] = value
         waiters = self._load_waiters.pop(index, [])
         self._dispatch(index)
@@ -671,13 +928,15 @@ class EpResource:
         starts a new load when the tensor is wanted. Returns the head, if the value is one, and
         the load that was started, which the caller pumps."""
         self._loads.pop(index, None)
+        # A whole value or a head: the only way the offsets of a ragged property change.
+        self._offsets_changed(index)
         if not isinstance(value, TensorHead):
             self._heads.pop(index, None)
             self._values[index] = value
             for waiter in self._load_waiters.pop(index, []):
                 if waiter.future.done():
                     continue
-                if is_tensor(value):
+                if is_tensor(value) or isinstance(value, RaggedTensor):
                     waiter.future.set_result(value)
                 else:
                     waiter.future.set_exception(
@@ -735,12 +994,18 @@ class EpResource:
         for index in list(self._load_waiters):
             self._fail_waiters(index, error)
 
+    def _lost(self, error: Exception) -> None:
+        """The node gave up this proxy's attachment and refused a new one."""
+        self.attached = False
+        self._connection_lost(error)
+
     # ---- fed by the connection ------------------------------------------------------------
 
     def _set_snapshot(
         self, index: int, age: int, date: dt.datetime | None, value: Any
     ) -> None:
         """Seed a value from an attach reply: it is state, not a change, so nothing is raised."""
+        self._offsets_changed(index)
         if isinstance(value, TensorHead):
             # A tensor the node sent without its elements reads as None until it is loaded.
             self._heads[index] = value
@@ -812,14 +1077,29 @@ class EpResource:
         if index in self._unsynchronized:
             self._request_resynchronization(index, cursor.revision)
             return
+        # A ragged value as the Value of a region is refused before the region is looked at,
+        # and the copy, which has missed a revision, is taken whole (docs/tensor-ragged.md,
+        # "Heads").
+        if isinstance(value, RaggedTensor):
+            logger.warning(
+                "EP discarded a region update of `%s`: property `%s`: The value of a region is "
+                "a tensor, not %s.",
+                self.typedef.name,
+                declared.name,
+                value,
+            )
+            self._request_resynchronization(index, cursor.revision)
+            return
 
         head = self._heads.get(index)
         load = self._loads.get(index)
+        held = self._values.get(index)
         current: Tensor | None
         if load is not None:
             current = load.buffer
         else:
-            current = as_tensor(self._values.get(index)) if head is None else None
+            # The values tensor of a ragged value takes the region.
+            current = region_target(held) if head is None else None
         known: Tensor | TensorHead | None = current or head
         elements = as_tensor(value)
         # A region that was too large to send: its shape, and no elements.
@@ -862,7 +1142,8 @@ class EpResource:
             # A received tensor is a view over its packet: the first region gives the proxy
             # elements of its own.
             current = current.copy()
-            self._values[index] = tensor_value(current)
+            held = over_values(held, current)
+            self._values[index] = held
 
         if current is not None and region is not None:
             current.assign_region(region)
@@ -882,7 +1163,7 @@ class EpResource:
 
         if current is not None and load is None:
             # A new object over the same elements, so code that compares references sees a change.
-            self._values[index] = tensor_value(current.with_same_buffer())
+            self._values[index] = over_values(held, current.with_same_buffer())
         self._apply_property(
             index, cursor, date, region=region, region_offset=start, head=region_head
         )
@@ -939,10 +1220,28 @@ class EpResource:
         newest = self._unsynchronized.get(index)
         if newest is None or discarded_revision > newest:
             self._unsynchronized[index] = discarded_revision
-        if self._resynchronizing:
+        # A proxy the node no longer holds has nothing to resynchronize with.
+        if self._resynchronizing or not self.attached:
             return
         self._resynchronizing = True
         self.connection._start_resynchronization(self)
+
+    def _resynchronization_ended(self, merged: bool) -> None:
+        """Tell who waits for the resynchronization in flight whether it was merged."""
+        waiters, self._resynchronization_waiters = self._resynchronization_waiters, []
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_result(merged)
+
+    async def _resynchronize_property(self, index: int, revision: int) -> bool:
+        """Ask for the whole state of a property this proxy has missed a revision of, and wait
+        for it: true once merged, false when it cannot be had."""
+        self._request_resynchronization(index, revision)
+        if not self._resynchronizing:
+            return False
+        waiter: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self._resynchronization_waiters.append(waiter)
+        return await waiter
 
     def _merge_resynchronization(
         self,
@@ -994,6 +1293,7 @@ class EpResource:
         self._resynchronizing = False
         # Loads waited for the new attachment, the ones just started included.
         self._resume_loads()
+        self._resynchronization_ended(True)
 
         # The node dropped the event subscriptions with the old attachment.
         subscribed, self._subscribed = self._subscribed, set()
@@ -1056,7 +1356,23 @@ def _describe_mismatch(declared: PropertyDefInfo, value: Any) -> str | None:
     return describe_tensor_mismatch(declared.value_type, value)
 
 
-def _declared_text(declared: TruTensor | None) -> str | None:
+def _check_rows(name: str, row_count: int, first: Any, count: Any, doing: str) -> None:
+    """Refuse rows that do not exist, before anything is sent."""
+    if (
+        isinstance(first, bool)
+        or isinstance(count, bool)
+        or not isinstance(first, int)
+        or not isinstance(count, int)
+        or first < 0
+        or count < 0
+        or first > row_count - count
+    ):
+        raise ValueError(
+            f"Property `{name}` has {row_count} rows; {doing} {count} rows from row {first}."
+        )
+
+
+def _declared_text(declared: TruTensor | TruRagged | None) -> str | None:
     if declared is None:
         return None
     text = str(declared)

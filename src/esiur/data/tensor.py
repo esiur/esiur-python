@@ -992,11 +992,18 @@ def tensor_value(tensor: Tensor) -> Any:
 def describe_tensor_mismatch(declared: Tru | None, value: Any) -> str | None:
     """Why a declared type does not accept a tensor, as the end of a sentence that starts with
     the member: ``is declared Tensor<Float32>[*,4] and cannot hold Tensor<Float32>[2,3].``
-    ``None`` when the tensor is accepted, and when the declaration or the value is not a tensor."""
-    if not isinstance(declared, TruTensor):
+    ``None`` when the tensor is accepted, and when the declaration or the value is not a tensor.
+    A ragged declaration or value is described the same way:
+    ``is declared Ragged<Int32>[*,~] and cannot hold Tensor<Int32>[2,3].``"""
+    from .ragged import value_descriptor
+    from .tru import TruRagged
+
+    if not isinstance(declared, TruTensor | TruRagged):
         return None
-    # The descriptor alone: an array that is not contiguous is not copied to check it.
-    descriptor = tensor_descriptor(value)
+    # The descriptor alone: an array that is not contiguous is not copied to check it. A ragged
+    # declaration accepts no tensor and a tensor declaration no ragged value
+    # (docs/tensor-ragged.md, "Type descriptor").
+    descriptor = value_descriptor(value)
     if descriptor is None or declared.accepts(descriptor):
         return None
     text = str(declared)
