@@ -632,35 +632,60 @@ class EpConnection:
             self.close()
 
     def _drain(self) -> None:
-        # Work on an immutable snapshot, so a packet's TDU stays valid while it is handled.
-        message = bytes(self._buffer)
-        offset, ends = 0, len(message)
-        limit = self.parser.maximum_packet_size
+        """Handle every whole frame (packet, or encrypted record) at the front of the buffer.
+
+        The length of the next frame is read from the buffer itself, without copying it; a frame
+        is copied out, once, only when all of it has arrived. Each frame is handled from its own
+        immutable snapshot, so a packet's TDU, and every tensor received as a view over it, stays
+        valid after the buffer moves on. A packet of 8 MiB that arrives in 64 KiB reads is copied
+        once, not on every read."""
+        buffer = self._buffer
+        offset = 0
         try:
-            while offset < ends and self.is_connected:
-                if self._decrypt_inbound:
-                    consumed = self._receive_record(message, offset, ends)
-                    if consumed <= 0:
-                        break
-                    offset += consumed
-                elif not self._authenticated:
-                    consumed = self._auth_packet.parse(
-                        message, offset, ends, maximum_payload_length=limit
-                    )
-                    if consumed < 0:
-                        break
-                    offset += consumed
-                    self._handle_auth_packet(self._auth_packet)
-                else:
-                    consumed = self._packet.parse(
-                        message, offset, ends, maximum_payload_length=limit
-                    )
-                    if consumed < 0:
-                        break
-                    offset += consumed
-                    self._dispatch(self._packet)
+            while offset < len(buffer) and self.is_connected:
+                # The kind of frame is decided per frame: a packet can turn encryption on.
+                with memoryview(buffer) as view:
+                    length = self._frame_length(view, offset, len(view))
+                if length <= 0:
+                    break
+                frame = _snapshot(buffer, offset, offset + length)
+                offset += length
+                self._handle_frame(frame)
         finally:
-            del self._buffer[:offset]
+            del buffer[:offset]
+
+    def _frame_length(self, data: memoryview, offset: int, ends: int) -> int:
+        """The length of the frame at ``offset`` when all of it is in ``data[:ends]``; ``0`` or
+        less while more bytes are needed. Reads the frame's header and its value's length only;
+        a malformed or oversized declaration raises ``ParserError`` as handling it would."""
+        if self._decrypt_inbound:
+            if ends - offset < _RECORD_HEADER_SIZE:
+                return 0
+            length: int = struct.unpack_from(">I", data, offset)[0]
+            limit = self.parser.maximum_encrypted_record_size
+            if limit and length > limit:
+                raise ParserLimitError(f"An encrypted record of {length} bytes exceeds {limit}.")
+            total = _RECORD_HEADER_SIZE + length
+            return total if ends - offset >= total else 0
+        # Measuring does not decode the value; the frame is parsed again from its snapshot.
+        packet: EpAuthPacket | EpPacket = (
+            self._auth_packet if not self._authenticated else self._packet
+        )
+        limit = self.parser.maximum_packet_size
+        return packet.parse(data, offset, ends, maximum_payload_length=limit)
+
+    def _handle_frame(self, frame: bytes) -> None:
+        """Handle one whole frame, from the snapshot it owns."""
+        ends = len(frame)
+        limit = self.parser.maximum_packet_size
+        if self._decrypt_inbound:
+            self._receive_record(frame, 0, ends)
+        elif not self._authenticated:
+            self._auth_packet.parse(frame, 0, ends, maximum_payload_length=limit)
+            self._handle_auth_packet(self._auth_packet)
+        else:
+            self._packet.parse(frame, 0, ends, maximum_payload_length=limit)
+            self._dispatch(self._packet)
 
     # ---- sending --------------------------------------------------------------------------
 
@@ -2738,6 +2763,13 @@ def _has_remote_reference(value: Any) -> bool:
 
 
 _RECORD_HEADER_SIZE = 4
+
+
+def _snapshot(buffer: bytearray, start: int, end: int) -> bytes:
+    """An immutable copy of ``buffer[start:end]``: one copy (slicing the bytearray first would
+    make two). Received tensors are views over it, so it is never written."""
+    with memoryview(buffer) as view:
+        return bytes(view[start:end])
 
 #: Where the value is in the values of a resource notification. The items before it are
 #: frozen; a later version adds items after it.

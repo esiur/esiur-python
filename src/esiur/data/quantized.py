@@ -42,6 +42,7 @@ from .tensor import (
     tensor_descriptor,
 )
 from .tensor_head import TensorHead
+from .torch_tensors import to_torch
 from .tru import Tru, TruIdentifier, TruTensor, tensor_element_name
 from .widths import Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64
 
@@ -645,13 +646,7 @@ class QuantizedTensor:
             raise ValueError("to_float8: the record holds no FP8 values.")
         torch = importlib.import_module("torch")
         numpy = _require_numpy("to_float8")
-        bits = numpy.frombuffer(values.data, dtype=numpy.uint8).reshape(values.shape)
-        torch_type = (
-            torch.float8_e4m3fn
-            if values.element == TruIdentifier.FLOAT8_E4M3
-            else torch.float8_e5m2
-        )
-        fp8 = torch.from_numpy(numpy.array(bits)).view(torch_type)
+        fp8 = to_torch(values, copy=True)
         scales = numpy.frombuffer(scale.data, dtype="<f4").astype(numpy.float32)
         return fp8, torch.from_numpy(scales.reshape(scale.shape))
 

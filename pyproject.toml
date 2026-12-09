@@ -37,6 +37,9 @@ crypto = ["cryptography>=42"]
 numpy = ["numpy>=1.24"]
 # bfloat16 for NumPy: a BFloat16 tensor becomes an ndarray of ml_dtypes.bfloat16.
 ml = ["ml_dtypes>=0.4"]
+# PyTorch conversions (esiur.data.torch_tensors); torch is imported only when they are called.
+# 2.1 is the first with the FP8 dtypes; torch.uint16/32/64 need 2.3.
+torch = ["torch>=2.1"]
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5", "mypy>=1.10", "websockets>=13", "cryptography>=42", "numpy>=1.24", "ml_dtypes>=0.4"]
 
 [tool.hatch.build.targets.wheel]

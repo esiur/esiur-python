@@ -53,7 +53,7 @@ it before the next is added.
 | `Int8`, `UInt32`, `Float32`, `Int128`, ... | pin a specific width |
 | `TypedList(t.i32, [...])`, `TypedMap(t.string, t.f64, {...})`, `TypedTuple([t.i32, t.string], (...))` | Typed list / map / tuple; decode back to `list` / `dict` / `tuple` |
 | `TypedList(t.f32, [...])`, `TypedList(t.f64, [...])` | Packed: the raw little-endian floats, no per-element header |
-| `Tensor`, `numpy.ndarray` | Tensor (`t.tensor(t.f32, (None, 768))` declares one; `None` is a free dimension). Decodes to a read-only `numpy.ndarray` over the packet when NumPy is installed (`pip install esiur[numpy]`), otherwise to a `Tensor`; `set_numpy_mapping(False)` always gives a `Tensor`. A `BFloat16`, `Float8E4M3` or `Float8E5M2` tensor decodes to an `ndarray` of `ml_dtypes.bfloat16`, `ml_dtypes.float8_e4m3fn` or `ml_dtypes.float8_e5m2` only when `ml_dtypes` is installed too (`pip install esiur[ml]`), and stays a `Tensor` otherwise, never a `uint16` or `uint8` array |
+| `Tensor`, `numpy.ndarray` | Tensor (`t.tensor(t.f32, (None, 768))` declares one; `None` is a free dimension). Decodes to a read-only `numpy.ndarray` over the packet when NumPy is installed (`pip install esiur[numpy]`), otherwise to a `Tensor`; `set_numpy_mapping(False)` always gives a `Tensor`, and `set_writable_tensors(True)` gives each received tensor a writable copy of its own. A `BFloat16`, `Float8E4M3` or `Float8E5M2` tensor decodes to an `ndarray` of `ml_dtypes.bfloat16`, `ml_dtypes.float8_e4m3fn` or `ml_dtypes.float8_e5m2` only when `ml_dtypes` is installed too (`pip install esiur[ml]`), and stays a `Tensor` otherwise, never a `uint16` or `uint8` array |
 | `QuantizedTensor` | The well-known record `Esiur.QuantizedTensor` (TypeDef `0xFFFFFFFFFFFFFF01`, `t.quantized_tensor`): quantized values and their scale, zero point, axis, block size and packing. Built in, so it needs no registry and decodes from any peer |
 | `t.list(t.i32)`, `t.nullable(t.string)`, ... (a `Tru`) | TRU value |
 | `TypeDefInfo`, `PropertyDefInfo`, ... or any `IndexedStructure` dataclass | TypeDef (0x81) / sparse `TypedMap<UInt8, dynamic>`; decode back to the dataclass (`TypeDefInfo`) or a `dict` |
@@ -179,6 +179,24 @@ returned (``Property `weights` is declared Tensor<Float32>[2,3] and cannot hold
 Tensor<Float32>[2,4].``). With NumPy installed a property may hold an `ndarray` directly, and what
 a peer receives is a read-only `ndarray`; a proxy that missed an update notices on the next region
 update, detaches and attaches again, and then holds the current tensor.
+
+### Tensors in NumPy and PyTorch
+
+A `Tensor` hands its elements to other libraries without a copy and without the NumPy mapping:
+`numpy.asarray(t)` (`__array__`, NumPy 2 `dtype` and `copy` semantics), `numpy.from_dlpack(t)` and
+`torch.from_dlpack(t)` (`__dlpack__`, on the CPU, every element type, no NumPy needed), and on
+Python 3.12 and later `memoryview(t)`, a typed view with the tensor's shape (`t.data` is the buffer
+of bytes on 3.10 and 3.11). `BFloat16` and the FP8 types have no buffer format: `memoryview(t)`
+refuses them, and without `ml_dtypes` `numpy.asarray(t)` raises unless a `dtype` is asked for,
+which widens them exactly. With `pip install esiur[torch]`, `esiur.data.torch_tensors.to_torch` and
+`from_torch` convert to and from `torch.Tensor`, `bfloat16` and the FP8 types included.
+
+A received tensor is read-only: it views the packet it arrived in, an immutable snapshot that is
+never copied (each packet is copied once, when the last of it arrives). PyTorch has no read-only
+tensors: `torch.from_numpy` warns about one, and `torch.from_dlpack` ignores the read-only flag of
+DLPack. `set_writable_tensors(True)` gives each received tensor its own buffer (one copy) and
+makes it, and its `ndarray`, writable, which every version of NumPy and PyTorch takes as it is;
+`to_torch` copies a read-only tensor instead of sharing it.
 
 ### Leased arguments and results
 

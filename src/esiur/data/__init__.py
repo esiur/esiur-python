@@ -38,6 +38,7 @@ from .tensor import (
     float8_e5m2_value,
     is_tensor,
     set_numpy_mapping,
+    set_writable_tensors,
 )
 from .tensor_chunks import chunk_bytes, plan_box_chunks, plan_chunks
 from .tensor_head import TensorHead
@@ -95,5 +96,5 @@ __all__ = [
     "as_tensor", "bfloat16_bits", "bfloat16_from_float32_bits", "bfloat16_value", "chunk_bytes", "compose", "compose_tdu",
     "float8_e4m3_bits", "float8_e4m3_value", "float8_e5m2_bits", "float8_e5m2_value",
     "framed_header", "is_tensor", "member", "name64", "parse", "parse_notification", "parse_state_with_length", "parse_with_length", "parse_with_state",
-    "plan_box_chunks", "plan_chunks", "quantize_linear", "set_numpy_mapping", "signature_mode", "signature_of", "t", "to_indexed_map",
+    "plan_box_chunks", "plan_chunks", "quantize_linear", "set_numpy_mapping", "set_writable_tensors", "signature_mode", "signature_of", "t", "to_indexed_map",
 ]

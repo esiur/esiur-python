@@ -97,6 +97,48 @@
   `quantize_linear(x, scale, ...)`, `QuantizeLinear` in NumPy with the division in binary64.
 - **Breaking for previews.** An earlier preview such as 0.2.0b1 rejects a tensor of `0x1A` or
   `0x1B` and cannot decode TypeDef `0xFFFFFFFFFFFFFF01`.
+- **Array protocols on `Tensor`** (workstream D of `docs/ml-roadmap.md` of esiur-dotnet; no wire
+  change). `numpy.asarray(t)`, `numpy.from_dlpack(t)`, `torch.from_dlpack(t)` and `memoryview(t)`
+  take a `Tensor` directly, without the NumPy mapping, and copy nothing:
+  - `__array__(dtype=None, copy=None)` gives the `to_numpy()` view, with NumPy 2 semantics:
+    `copy=False` refuses a conversion with `ValueError`, `copy=True` always copies. `BFloat16`
+    and the FP8 types are arrays of the ml_dtypes types; without ml_dtypes they raise
+    `ImportError` unless a `dtype` is asked for (`numpy.asarray(t, dtype=numpy.float32)` widens
+    them exactly), never `uint16` or `uint8`.
+  - `__dlpack__` / `__dlpack_device__` export on the CPU through `ctypes`, with no NumPy, every
+    element type included: `BFloat16` as `kDLBfloat`, `Float8E4M3` as `kDLFloat8_e4m3fn`,
+    `Float8E5M2` as `kDLFloat8_e5m2`, `Bool` as `kDLBool`. A consumer that asks for DLPack 1.0
+    gets a versioned capsule with the read-only flag where it applies; one that does not gets the
+    legacy capsule, and a read-only tensor is refused with `BufferError` unless `copy=True`.
+  - `__buffer__` (Python 3.12 and later) makes `memoryview(t)` a typed view with the tensor's
+    shape (`"f"`, `(2, 3)`). `BFloat16` and FP8 have no buffer format and raise `BufferError`
+    (NumPy reads a buffer before `__array__`, and their bits would be integers); `t.data` gives
+    their bits, and is the buffer on Python 3.10 and 3.11, which do not call `__buffer__`.
+- **Writable received tensors: `set_writable_tensors(True)`.** A received tensor stays by default
+  a read-only view over the packet, which is an immutable snapshot, with no copy. With the switch
+  on, each received tensor gets its own buffer (one copy of its elements) and is writable, as is
+  its `ndarray`. This is the one answer to read-only received arrays, chosen over relying on the
+  read-only flag of DLPack 1.0: `torch.from_numpy` warns about a read-only array, PyTorch's
+  DLPack import ignores the read-only flag (it would give a writable tensor over the packet), and
+  NumPy refuses to export a read-only array to a DLPack consumer that does not ask for 1.0. A
+  writable tensor goes to every version of NumPy and PyTorch as it is.
+- **`esiur.data.torch_tensors`** (the new extra `pip install esiur[torch]`): `to_torch(value,
+  copy=None)` and `from_torch(tensor, copy=None)` convert a `Tensor` (or an `ndarray`) and a
+  `torch.Tensor` for every element type, `torch.bfloat16`, `torch.float8_e4m3fn` and
+  `torch.float8_e5m2` included. A writable tensor is shared; a read-only one is copied, since
+  PyTorch has no read-only tensors. `torch` is imported by the functions, never with the package.
+  `QuantizedTensor.to_float8()` builds its values with `to_torch`.
+- **Received packets are copied once.** `EpConnection._drain` copied everything buffered on every
+  socket read, so a packet was copied once per read until it was whole. It now reads the length
+  of the next packet (or encrypted record) from the buffer, waits until all of it is there, and
+  copies that packet alone into the immutable snapshot its received tensors view. A tensor
+  returned by a call over loopback TCP (64 KiB reads; `tools/bench_receive.py`, median of 5,
+  Windows 11, Python 3.14):
+
+  | Tensor | Reads | Copied before | Copied after | Call before | Call after |
+  |---|---|---|---|---|---|
+  | 8 MiB | 129 | 524 MiB (65.5 x) | 8 MiB (1 x) | 97 ms | 23 ms |
+  | 64 MiB | 1025 | 32 864 MiB (513.5 x) | 64 MiB (1 x) | 5 488 ms | 183 ms |
 
 ## 0.2.0b1
 

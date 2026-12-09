@@ -21,6 +21,12 @@ or ``ml_dtypes.float8_e5m2`` when ml_dtypes is installed, as a :class:`Tensor` o
 never as ``uint8``. :func:`float8_e4m3_bits` and :func:`float8_e5m2_bits` narrow a number to the
 bits of an element (docs/tensor-quantized.md, "Narrowing"); :func:`float8_e4m3_value` and
 :func:`float8_e5m2_value` widen them back, exactly.
+
+A :class:`Tensor` speaks the array protocols itself, without the NumPy mapping:
+``numpy.asarray(t)`` (``__array__``), ``numpy.from_dlpack(t)`` and ``torch.from_dlpack(t)``
+(``__dlpack__``, no NumPy needed) and, on Python 3.12 and later, ``memoryview(t)``
+(``__buffer__``). A received tensor is read-only; :func:`set_writable_tensors` gives each one its
+own, writable buffer.
 """
 
 from __future__ import annotations
@@ -31,7 +37,7 @@ import struct
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from .tdu import ParsedTdu, TduClass, TduIdentifier, framed_header
 from .tru import (
@@ -96,10 +102,22 @@ _NUMPY_KINDS: dict[tuple[str, int], int] = {
     ("f", 2): TruIdentifier.FLOAT16,
 }
 
+#: Element type -> its buffer format (``Tensor.__buffer__``): the native format of the element,
+#: which is the wire's on a little-endian host. BFloat16 and FP8 have none.
+_BUFFER_FORMATS: dict[int, str] = {
+    element: formats[0]
+    for element, formats in _FORMATS.items()
+    if element
+    not in (TruIdentifier.BFLOAT16, TruIdentifier.FLOAT8_E4M3, TruIdentifier.FLOAT8_E5M2)
+}
+_PYBUF_WRITABLE = 0x1
+
 _NOT_A_STORED_TENSOR = "The bytes are not a stored tensor."
 
 # None: decode to ndarray when NumPy can be imported. True / False: always / never.
 _numpy_mapping: bool | None = None
+# Received tensors get their own, writable copy of their elements.
+_writable_tensors = False
 _numpy_module: Any = None
 _numpy_missing = False
 _ml_dtypes_module: Any = None
@@ -115,6 +133,25 @@ def set_numpy_mapping(enabled: bool | None) -> None:
     if enabled and _numpy() is None:
         raise ImportError("NumPy is not installed (pip install esiur[numpy]).")
     _numpy_mapping = enabled
+
+
+def set_writable_tensors(enabled: bool) -> None:
+    """Choose whether a received tensor is writable. By default (``False``) it is a read-only
+    view over the packet it arrived in, and nothing is copied: the packet is an immutable
+    snapshot, and the view stays valid for as long as it is held. With ``True`` each received
+    tensor gets its own buffer, one copy of its elements, and is writable, as is the
+    ``ndarray`` over it.
+
+    A writable tensor is what PyTorch takes without a warning or a copy: ``torch.from_numpy``
+    warns about a read-only array; PyTorch ignores the read-only flag of DLPack 1.0, so
+    ``torch.from_dlpack`` would give a writable tensor over the packet; and NumPy refuses to
+    export a read-only array to a DLPack consumer that does not ask for version 1.0, as older
+    PyTorch and NumPy 1.x do not. Writing to a received tensor changes this node's copy only.
+
+    Tensors received before the call are not changed; a tensor property of a proxy that a
+    region update copied is writable either way."""
+    global _writable_tensors
+    _writable_tensors = bool(enabled)
 
 
 def _numpy() -> Any:
@@ -623,6 +660,137 @@ class Tensor:
             return numpy.frombuffer(self._data, dtype=numpy.uint8).view(dtype).reshape(self.shape)
         return numpy.frombuffer(self._data, dtype=_FORMATS[self.element][1]).reshape(self.shape)
 
+    # ---- array protocols ----------------------------------------------------------------
+
+    def __array__(self, dtype: Any = None, copy: bool | None = None) -> Any:
+        """``numpy.asarray(t)`` and ``numpy.array(t)``: the :meth:`to_numpy` view, with NumPy 2
+        semantics for ``dtype`` and ``copy``. ``copy=None`` copies only to convert to another
+        ``dtype``; ``copy=False`` refuses to (``ValueError``); ``copy=True`` always gives a
+        new, writable array. The view is read-only when :attr:`data` is, as for a received
+        tensor (see :func:`set_writable_tensors`).
+
+        ``BFloat16``, ``Float8E4M3`` and ``Float8E5M2`` are arrays of the ``ml_dtypes`` type of
+        the same name. Without ml_dtypes they have no NumPy dtype: with no ``dtype`` they raise
+        ``ImportError``, as :meth:`to_numpy` does (never ``uint16`` or ``uint8``, which would
+        read back as integers); with a floating ``dtype``, such as
+        ``numpy.asarray(t, dtype=numpy.float32)``, they are widened exactly (a copy)."""
+        numpy = _numpy()
+        if numpy is None:
+            raise ImportError("NumPy is not installed (pip install esiur[numpy]).")
+        if self.element in _ML_DTYPES.values() and _ml_dtypes() is None:
+            if dtype is None:
+                raise ImportError(
+                    f"A {tensor_element_name(self.element)} tensor needs ml_dtypes to be an "
+                    "ndarray (pip install esiur[ml]); or ask for a dtype, such as "
+                    "numpy.asarray(t, dtype=numpy.float32)."
+                )
+            if copy is False:
+                raise ValueError(
+                    f"A {tensor_element_name(self.element)} tensor cannot be a {dtype} array "
+                    "without a copy."
+                )
+            return self._widened(numpy).astype(dtype, copy=False)
+        array = self.to_numpy()
+        if dtype is not None and numpy.dtype(dtype) != array.dtype:
+            if copy is False:
+                raise ValueError(
+                    f"{self} cannot be a {numpy.dtype(dtype)} array without a copy."
+                )
+            return array.astype(dtype)
+        return array.copy() if copy else array
+
+    def _widened(self, numpy: Any) -> Any:
+        """The elements of a ``BFloat16`` or FP8 tensor as ``float32``, exactly, without
+        ml_dtypes."""
+        if self.element == TruIdentifier.BFLOAT16:
+            bits = numpy.frombuffer(self._data, dtype="<u2").astype(numpy.uint32) << 16
+            return bits.view(numpy.float32).reshape(self.shape)
+        widen = _float8_widener(self.element)
+        table = numpy.array([widen(bits) for bits in range(256)], dtype=numpy.float32)
+        return table[numpy.frombuffer(self._data, dtype=numpy.uint8)].reshape(self.shape)
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        """``(kDLCPU, 0)``: the elements are in host memory."""
+        return (1, 0)
+
+    def __dlpack__(
+        self,
+        *,
+        stream: Any = None,
+        max_version: tuple[int, int] | None = None,
+        dl_device: tuple[int, int] | None = None,
+        copy: bool | None = None,
+    ) -> Any:
+        """A DLPack capsule over the elements, for ``torch.from_dlpack(t)``,
+        ``numpy.from_dlpack(t)`` and any other consumer; NumPy is not needed. Nothing is copied
+        unless ``copy`` is true (or this host is big-endian and an element has more than one
+        byte). Every element type is exported: ``BFloat16`` as ``kDLBfloat``, ``Float8E4M3`` as
+        ``kDLFloat8_e4m3fn``, ``Float8E5M2`` as ``kDLFloat8_e5m2`` and ``Bool`` as ``kDLBool``;
+        a consumer that does not know a type refuses it.
+
+        A consumer that passes ``max_version`` of 1.0 or later gets a versioned capsule
+        (DLPack 1.x), which says when the elements are read-only, as they are for a received
+        tensor. NumPy honours that flag; PyTorch ignores it, so a ``torch`` tensor made from a
+        read-only tensor must not be written to. An older consumer gets the legacy capsule,
+        which cannot say so, and a read-only tensor is then refused with ``BufferError``
+        unless ``copy=True``. :func:`set_writable_tensors` makes received tensors writable,
+        which every consumer takes as it is."""
+        from . import _dlpack
+
+        if stream is not None:
+            raise ValueError("A tensor is on the CPU; DLPack stream must be None.")
+        if dl_device is not None and tuple(dl_device) != (_dlpack.CPU, 0):
+            raise BufferError(f"A tensor is on the CPU; it cannot be exported to {dl_device}.")
+        versioned = max_version is not None and max_version[0] >= 1
+        swap = sys.byteorder == "big" and self.element_size > 1
+        if copy is False and swap:
+            raise BufferError("The elements are little-endian; this host needs a copy.")
+        if copy or swap:
+            source: Any = _dlpack.native_copy(self._data, self.element_size)
+            flags = _dlpack.IS_COPIED
+        else:
+            if self._data.readonly and not versioned:
+                raise BufferError(
+                    f"{self} is read-only, and the consumer asked for a DLPack version that "
+                    "cannot say so. Pass copy=True, or see esiur.data.set_writable_tensors."
+                )
+            source = self._data
+            flags = _dlpack.READ_ONLY if self._data.readonly else 0
+        return _dlpack.capsule(source, self.element, self.shape, versioned, flags)
+
+    def __buffer__(self, flags: int) -> memoryview:
+        """``memoryview(t)`` (Python 3.12 and later): a view of the elements with their format
+        and shape, such as ``"f"`` and ``(2, 3)``; nothing is copied, and it is read-only when
+        :attr:`data` is. Python 3.10 and 3.11 do not call this method: there, :attr:`data`
+        is the buffer (the bytes of the elements), and ``memoryview(t.data).cast("f", t.shape)``
+        is the typed view.
+
+        ``BFloat16`` and the FP8 types have no buffer format, and are refused with
+        ``BufferError``; :attr:`data` gives their bits. Their bits as ``"H"`` or ``"B"`` would
+        be integers to every reader, and NumPy reads a buffer before ``__array__``, so
+        ``numpy.asarray(t)`` would be ``uint16``: refused, it falls back to :meth:`__array__`
+        and gets the ml_dtypes type. A tensor of more than one byte per element is refused on
+        a big-endian host, where its little-endian elements have no native format, and a
+        tensor with a dimension of size 0 and a rank above one, which a memoryview cannot
+        shape."""
+        code = _BUFFER_FORMATS.get(self.element)
+        name = tensor_element_name(self.element)
+        if code is None:
+            raise BufferError(f"{name} has no buffer format; Tensor.data gives its bits.")
+        if sys.byteorder == "big" and self.element_size > 1:
+            raise BufferError(f"{name} elements are little-endian; Tensor.data gives the bytes.")
+        if flags & _PYBUF_WRITABLE and self._data.readonly:
+            raise BufferError(f"{self} is read-only.")
+        data: Any = self._data  # the format is known only at run time
+        if 0 in self.shape:
+            if self.rank > 1:
+                raise BufferError(f"{self} has no elements; a memoryview cannot take its shape.")
+            return cast(memoryview, data.cast(code))
+        return cast(memoryview, data.cast(code, self.shape))
+
+    def __release_buffer__(self, view: memoryview) -> None:
+        view.release()
+
     def copy(self) -> Tensor:
         """A tensor with its own, writable copy of the elements."""
         return Tensor(self.element, self.shape, bytearray(self._data))
@@ -808,7 +976,10 @@ def is_tensor(value: Any) -> bool:
 def tensor_value(tensor: Tensor) -> Any:
     """What a decoded tensor is handed to the application as: an ``ndarray`` under the NumPy
     mapping (see :func:`set_numpy_mapping`), the :class:`Tensor` otherwise. A ``BFloat16`` or
-    FP8 tensor stays a :class:`Tensor` when ``ml_dtypes`` is not installed."""
+    FP8 tensor stays a :class:`Tensor` when ``ml_dtypes`` is not installed. Under
+    :func:`set_writable_tensors` a read-only tensor is copied first."""
+    if _writable_tensors and tensor.data.readonly:
+        tensor = tensor.copy()
     if _numpy_mapping is False:
         return tensor
     if _numpy() is None:
@@ -864,6 +1035,7 @@ __all__ = [
     "is_tensor",
     "region_fits",
     "set_numpy_mapping",
+    "set_writable_tensors",
     "tensor_byte_length",
     "tensor_descriptor",
     "tensor_value",
