@@ -41,7 +41,7 @@ from esiur.data import (
     t,
 )
 from esiur.data import TduIdentifier as Id
-from esiur.data.leases import compose_lease_ended, region_request_tail
+from esiur.data.leases import compose_call_request, compose_lease_ended, region_request_tail
 from esiur.data.tru import is_well_known_id
 from esiur.net import EpConnection, TensorLease
 from esiur.net.packets import (
@@ -281,6 +281,41 @@ async def test_a_python_holder_reads_and_releases_a_lease_an_esiur_ts_node_owns(
         other = client.leases.create_handle(LeaseRef(3, TensorHead(t.f32, (2, 2))), "result")
         assert as_tensor(await other.load()).values() == [0, 1, 2, 3]  # type: ignore[union-attr]
         other.release()
+
+
+async def test_a_call_with_a_deadline(ts_server: dict[str, Any]) -> None:
+    # docs/call-deadline.md
+    async with await EpConnection.connect(url(ts_server)) as client:
+        waiter = await client.get("sys/waiter")
+        started, stopped = await waiter.state()
+        index = waiter.typedef.find_function("wait").index
+
+        async def exceeded(call: Any, milliseconds: int) -> None:
+            with pytest.raises(AsyncException) as late:
+                await asyncio.wait_for(call, 10)
+            assert (late.value.type, late.value.code, late.value.message) == (
+                ErrorType.MANAGEMENT,
+                ExceptionCode.DEADLINE_EXCEEDED,
+                f"The deadline of {milliseconds} ms passed.",
+            )
+
+        def ask(milliseconds: int, deadline: int) -> Any:
+            """A call with no timer here."""
+            request = compose_call_request(
+                [UInt32(waiter.instance_id), UInt16(index)], [milliseconds], deadline=deadline
+            )
+            _, reply = client._send_composed_request(
+                EpPacketRequest.INVOKE_FUNCTION, request.value
+            )
+            return reply
+
+        assert await waiter.call_with("wait", [10], deadline=60) == 10
+        assert await ask(10, 60_000) == 10
+        await exceeded(waiter.call_with("wait", [5000], deadline=0.3), 300)
+        await exceeded(ask(5000, 300), 300)
+        await exceeded(ask(5000, 0), 0)
+        # The function was told at each deadline, and did not run for the one of 0.
+        assert await waiter.state() == [started + 4, stopped + 2]
 
 
 async def test_connecting_to_a_closed_port_fails() -> None:

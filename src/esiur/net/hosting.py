@@ -23,7 +23,7 @@ import asyncio
 import datetime as dt
 import inspect
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
@@ -79,8 +79,9 @@ from esiur.resource import (
 )
 from esiur.security.permissions import ActionType
 
+from .call_deadline import ServedDeadline, deadline_exceeded
 from .call_leases import declared_at, lease_positions, place_of_head, replace_lease_refs
-from .leases import _MAXIMUM_LOADED_BYTES, LeaseAdmission, TensorLease
+from .leases import _MAXIMUM_LOADED_BYTES, LeaseAdmission, TensorLease, _current_task
 from .packets import (
     EpAuthPacketHeader,
     EpPacket,
@@ -95,6 +96,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("esiur.net")
 
 Handler = Callable[[int, ParsedTdu | None], Awaitable[None]]
+CallHandler = Callable[[int, ParsedTdu | None, ServedDeadline], Awaitable[None]]
 
 
 class _Refusal(Exception):
@@ -117,12 +119,28 @@ class _ServedCall:
     """A call this node serves (docs/tensor-arguments.md, "Node"): the lease session it arrived
     on, and what ends with it."""
 
-    __slots__ = ("_admission", "_ended", "_handles", "_leases", "_release_named", "session")
+    __slots__ = (
+        "_admission",
+        "_ended",
+        "_handles",
+        "_leases",
+        "_release_named",
+        "deadline",
+        "session",
+    )
 
-    def __init__(self, session: object, leases: Any, release_named: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        session: object,
+        leases: Any,
+        release_named: Callable[[], None],
+        deadline: ServedDeadline,
+    ) -> None:
         #: The lease session the call arrived on: a call whose session ended is not answered,
         #: and its result is not leased.
         self.session = session
+        #: The deadline of the call, which answers it when it passes.
+        self.deadline = deadline
         self._leases = leases
         self._release_named = release_named
         self._handles: list[TensorLease] = []
@@ -161,46 +179,129 @@ class HostedSession:
             EpPacketRequest.GET_RESOURCE_ID_BY_LINK: self._resource_id_by_link,
             EpPacketRequest.TYPEDEF_BY_ID: self._typedef_by_id,
             EpPacketRequest.TYPEDEF_BY_RESOURCE_ID: self._typedef_by_resource_id,
-            EpPacketRequest.INVOKE_FUNCTION: self._invoke,
-            EpPacketRequest.STATIC_CALL: self._static_call,
             EpPacketRequest.SET_PROPERTY: self._set_property,
             EpPacketRequest.SET_PROPERTY_REGION: self._set_property_region,
             EpPacketRequest.GET_PROPERTY_REGION: self._get_property_region,
             EpPacketRequest.SUBSCRIBE: self._subscribe,
             EpPacketRequest.UNSUBSCRIBE: self._unsubscribe,
         }
+        #: The requests that run a function, which may carry a deadline.
+        self._call_handlers: dict[int, CallHandler] = {
+            EpPacketRequest.INVOKE_FUNCTION: self._invoke,
+            EpPacketRequest.STATIC_CALL: self._static_call,
+        }
 
     # ---- entry points ---------------------------------------------------------------------
 
-    def handler_for(self, action: int) -> Handler | None:
-        return self._handlers.get(action)
+    def serve(
+        self, action: int, callback_id: int, tdu: ParsedTdu | None
+    ) -> Coroutine[Any, Any, None] | None:
+        """What answers a request, to be spawned; ``None`` for one a warehouse does not answer.
+        Called as the request is read off the connection, which starts the clock of a call's
+        deadline (docs/call-deadline.md, "Node")."""
+        call = self._call_handlers.get(action)
+        if call is not None:
+            session = self.connection.leases.session_token
+            deadline = ServedDeadline(
+                lambda milliseconds: self._answer_deadline(session, callback_id, milliseconds)
+            )
+            return self._run_call(call, callback_id, tdu, deadline, session)
+        handler = self._handlers.get(action)
+        return None if handler is None else self._run(handler, callback_id, tdu)
 
-    async def run(self, handler: Handler, callback_id: int, tdu: ParsedTdu | None) -> None:
+    async def _run(self, handler: Handler, callback_id: int, tdu: ParsedTdu | None) -> None:
         """Run a handler and turn whatever goes wrong into the error reply it deserves."""
+        session = self.connection.leases.session_token
         try:
             await handler(callback_id, tdu)
-        except _Refusal as refusal:
-            self.connection.send_error(refusal.kind, callback_id, refusal.code, refusal.message)
-        except AsyncException as error:
+        except asyncio.CancelledError:
+            if not self.connection.leases.is_session(session):
+                raise  # the connection closed
+            self._answer_cancelled(callback_id, "The request was cancelled.")
+        except Exception as error:
+            self._answer_failure(handler, callback_id, error)
+
+    async def _run_call(
+        self,
+        handler: CallHandler,
+        callback_id: int,
+        tdu: ParsedTdu | None,
+        deadline: ServedDeadline,
+        session: object,
+    ) -> None:
+        """:meth:`_run` for a call, whose deadline cancels it: what it waits for, or the
+        function it runs."""
+        is_session = self.connection.leases.is_session
+        task = asyncio.current_task()
+
+        def stop() -> None:
+            # A connection that closed has cancelled it. A call that finds its own deadline
+            # passed returns by itself.
+            if task is not None and task is not _current_task() and is_session(session):
+                task.cancel()
+
+        deadline.when_passed(stop)
+        try:
+            await handler(callback_id, tdu, deadline)
+        except asyncio.CancelledError:
+            # By the close of the connection; by the deadline, which answered the call; or by
+            # something else, such as work the function shared with a call that was cancelled,
+            # and then the call is answered here, with a deadline or without.
+            if not is_session(session):
+                raise
+            if not deadline.check():
+                self._answer_cancelled(callback_id, "The function was cancelled.")
+        except Exception as error:
+            if not deadline.check():
+                self._answer_failure(handler, callback_id, error)
+        finally:
+            deadline.clear()
+
+    def _answer_deadline(self, session: object, callback_id: int, milliseconds: int) -> None:
+        connection = self.connection
+        if not connection.leases.is_session(session):
+            return
+        error = deadline_exceeded(milliseconds)
+        try:
+            connection.send_error(error.type, callback_id, error.code, error.message)
+        except Exception:
+            logger.debug("EP could not answer a call", exc_info=True)
+
+    def _answer_cancelled(self, callback_id: int, message: str) -> None:
+        self.connection.send_error(
+            ErrorType.EXCEPTION,
+            callback_id,
+            ExceptionCode.RUNTIME_EXCEPTION,
+            f"CancelledError: {message}",
+        )
+
+    def _answer_failure(
+        self, handler: Callable[..., Any], callback_id: int, error: Exception
+    ) -> None:
+        # Not raised again to be told apart: this frame, in its traceback, would hold it, and
+        # the cycle would keep the arguments of the call until a garbage collection.
+        if isinstance(error, _Refusal):
+            self.connection.send_error(error.kind, callback_id, error.code, error.message)
+        elif isinstance(error, AsyncException):
             self.connection.send_error(error.type, callback_id, error.code, error.message)
-        except TensorDeclarationError as error:
+        elif isinstance(error, TensorDeclarationError):
             # A tensor the member's declaration does not accept: the message names the member.
             self.connection.send_error(
                 ErrorType.EXCEPTION, callback_id, ExceptionCode.RUNTIME_EXCEPTION, str(error)
             )
-        except ParserLimitError as error:
+        elif isinstance(error, ParserLimitError):
             # A value above this side's limits (an inline argument above the allocation limit,
             # for one), not one that cannot be decoded (docs/tensor-arguments.md, "Exception
             # codes").
             self.connection.send_error(
                 ErrorType.MANAGEMENT, callback_id, ExceptionCode.PARSER_LIMIT_EXCEEDED, str(error)
             )
-        except (ParserError, NotImplementedError) as error:
+        elif isinstance(error, ParserError | NotImplementedError):
             self.connection.send_error(
                 ErrorType.MANAGEMENT, callback_id, ExceptionCode.PARSE_ERROR, str(error)
             )
-        except Exception as error:
-            logger.exception("EP request %s failed", handler.__name__)
+        else:
+            logger.error("EP request %s failed", handler.__name__, exc_info=error)
             self.connection.send_error(
                 ErrorType.EXCEPTION,
                 callback_id,
@@ -566,19 +667,27 @@ class HostedSession:
 
     # ---- calls and writes -----------------------------------------------------------------
 
-    async def _invoke(self, callback_id: int, tdu: ParsedTdu | None) -> None:
+    async def _invoke(
+        self, callback_id: int, tdu: ParsedTdu | None, deadline: ServedDeadline
+    ) -> None:
         # The session the call arrived on: its ids mean nothing in the next one.
         session = self.connection.leases.session_token
-        call = self._call_value(tdu, EpPacketRequest.INVOKE_FUNCTION)
+        call = self._call_value(tdu, EpPacketRequest.INVOKE_FUNCTION, deadline)
+        if deadline.check():
+            return
         resource = self._resource(call.target[0])
         assert resource.instance is not None
         function = self._function(resource.instance.type.functions, call.target[1])
         self._permit(resource, ActionType.EXECUTE, function, ExceptionCode.INVOKE_DENIED)
-        await self._serve_call(callback_id, function, resource, call, session)
+        await self._serve_call(callback_id, function, resource, call, session, deadline)
 
-    async def _static_call(self, callback_id: int, tdu: ParsedTdu | None) -> None:
+    async def _static_call(
+        self, callback_id: int, tdu: ParsedTdu | None, deadline: ServedDeadline
+    ) -> None:
         session = self.connection.leases.session_token
-        call = self._call_value(tdu, EpPacketRequest.STATIC_CALL)
+        call = self._call_value(tdu, EpPacketRequest.STATIC_CALL, deadline)
+        if deadline.check():
+            return
         type_id = self._integer(call.target[0], "type id")
         try:
             hosted = self.warehouse.type_by_id(type_id)
@@ -588,7 +697,7 @@ class HostedSession:
         if not function.static:
             raise _refuse(ExceptionCode.METHOD_NOT_FOUND)
         self._permit(None, ActionType.EXECUTE, function, ExceptionCode.INVOKE_DENIED)
-        await self._serve_call(callback_id, function, None, call, session)
+        await self._serve_call(callback_id, function, None, call, session, deadline)
 
     async def _serve_call(
         self,
@@ -597,14 +706,18 @@ class HostedSession:
         resource: Resource | None,
         call: CallRequestRead,
         session: object,
+        deadline: ServedDeadline,
     ) -> None:
         """Bind a call's arguments, loading its leased ones, run it and answer it
         (docs/tensor-arguments.md, "Node", steps 2 to 7). Its argument handles and admission end
-        after its reply, or when it fails."""
-        bound = await self._bind_call(callback_id, function, call, session)
+        after its reply, or when it fails; a call whose deadline passed while its function ran
+        keeps them until the function returns (docs/call-deadline.md, "Node", step 5)."""
+        bound = await self._bind_call(callback_id, function, call, session, deadline)
         if bound is None:
             return
         arguments, served = bound
+        # What the running function reads from its handles.
+        deadline.when_passed(lambda: self.connection.leases.stop_reads(served._handles))
         try:
             await self._call(callback_id, function, resource, arguments, served)
         finally:
@@ -616,11 +729,13 @@ class HostedSession:
             raise _refuse(ExceptionCode.METHOD_NOT_FOUND)
         return functions[position]
 
-    def _call_value(self, tdu: ParsedTdu | None, action: EpPacketRequest) -> CallRequestRead:
-        """The value of a call request, ``[target..., Arguments, Leases]``
-        (docs/tensor-arguments.md, "Call requests"). One that breaks a rule, or cannot be
-        decoded, is a parse error; an inline value above this side's limits a parser-limit
-        error."""
+    def _call_value(
+        self, tdu: ParsedTdu | None, action: EpPacketRequest, deadline: ServedDeadline
+    ) -> CallRequestRead:
+        """The value of a call request, ``[target..., Arguments, Leases]`` and a ``Deadline``,
+        which starts here (docs/tensor-arguments.md, "Call requests"). One that breaks a rule, or
+        cannot be decoded, is a parse error; an inline value above this side's limits a
+        parser-limit error."""
         if tdu is None:
             raise _refuse(ExceptionCode.PARSE_ERROR, "The request carries no value.")
         connection = self.connection
@@ -630,6 +745,7 @@ class HostedSession:
             call_target_count(action),
             sender_parity=connection.peer_lease_parity,
             types=connection.registry,
+            on_deadline=deadline.start,
             **connection.parser.parse_limits(),
         )
 
@@ -639,6 +755,7 @@ class HostedSession:
         function: Function,
         call: CallRequestRead,
         session: object,
+        deadline: ServedDeadline,
     ) -> tuple[list[Any], _ServedCall] | None:
         """Bind the arguments of a call this node serves, once its managers passed
         (docs/tensor-arguments.md, "Node", steps 2 to 6): returns to owner are resolved; every
@@ -658,15 +775,17 @@ class HostedSession:
         leases = connection.leases
 
         def answer(kind: ErrorType, code: int, message: str) -> None:
-            # A call whose connection closed while it loaded is not answered.
-            if leases.is_session(session):
+            # A call whose connection closed while it loaded is not answered, nor is one again
+            # whose deadline passed.
+            if leases.is_session(session) and not deadline.check():
                 try:
                     connection.send_error(kind, callback_id, code, message)
                 except Exception:
                     logger.debug("EP could not answer a call", exc_info=True)
 
-        # A call whose session ended before it was read is dropped, unanswered.
-        if not leases.is_session(session):
+        # A call whose session ended before it was read is dropped, unanswered, and one whose
+        # deadline passed is answered by that.
+        if not leases.is_session(session) or deadline.check():
             return None
 
         # Returns to owner: this side's own leases, used as they are; they are not idle while
@@ -686,7 +805,7 @@ class HostedSession:
                 return None
             bound[ref] = source
             returned.append(ref.lease_id)
-        served = _ServedCall(session, leases, leases.name_in_call(returned))
+        served = _ServedCall(session, leases, leases.name_in_call(returned), deadline)
 
         def as_handle(ref: LeaseRef) -> bool:
             argument = ref.position.argument
@@ -826,6 +945,9 @@ class HostedSession:
                 raise TensorDeclarationError(
                     f"Argument `{parameter.name}` of `{function.name}` {mismatch}"
                 )
+        # Immediately before it runs (docs/call-deadline.md, "Node", step 2).
+        if served.deadline.check():
+            return
         try:
             if resource is None or function.static:
                 result = function.implementation(*arguments)
@@ -833,6 +955,8 @@ class HostedSession:
                 result = function.implementation(resource, *arguments)
             if inspect.isawaitable(result):
                 result = await result
+            if not self._answers(served):
+                return
             mismatch = describe_tensor_mismatch(function.returns, result)
             if mismatch is not None:
                 raise TensorDeclarationError(f"Return value of `{function.name}` {mismatch}")
@@ -859,7 +983,10 @@ class HostedSession:
     def _answers(self, served: _ServedCall) -> bool:
         """Whether a call can still be answered: its connection is open and in the session the
         call arrived on. A reply in another session would carry an old callback id, and its
-        result leases would outlive their holder."""
+        result leases would outlive their holder. A call whose deadline has passed is answered by
+        that, here if its timer is late (docs/call-deadline.md, "Node", step 4)."""
+        if served.deadline.check():
+            return False
         return bool(self.connection.leases.is_session(served.session))
 
     def _answer_call(
@@ -909,6 +1036,8 @@ class HostedSession:
         value = positions.rebuild() if foreign else result
         if not self._answers(served):
             return
+        # Everything below answers the call, in this turn: its deadline does not any more.
+        served.deadline.clear()
 
         try:
             prepared, registered, returned = connection._prepare_leases([value], call=None)

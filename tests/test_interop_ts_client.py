@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from hosted_types import BROKEN, Calls, Greeter, Quantizer
+from hosted_types import BROKEN, Calls, Greeter, Quantizer, Waiter
 from test_hosting_net import build_warehouse
 
 from esiur.core import ErrorType, ExceptionCode
@@ -185,6 +185,49 @@ async def test_a_ts_client_calls_a_python_node_with_tensors_above_the_limits(
                 await asyncio.sleep(0.02)
             assert connection.leases.owned_count == connection.leases.held_count == 0
             assert connection.leases.admitted_argument_load == 0
+
+            assert process.stdin is not None
+            process.stdin.write(b"go\n")
+            await process.stdin.drain()
+            await read_phase(process, "final")
+            assert await asyncio.wait_for(process.wait(), 30) == 0
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+    await warehouse.close()
+
+
+async def test_a_ts_client_calls_a_python_node_with_deadlines(
+    ts_client_command: Callable[[int], list[str]],
+) -> None:
+    # docs/call-deadline.md
+    warehouse, _, _ = await build_warehouse(AllowAll())
+    waiter = await warehouse.put("sys/waiter", Waiter())
+    async with await EpServer.listen(warehouse, port=0) as server:
+        process = await asyncio.create_subprocess_exec(
+            *ts_client_command(server.port),
+            json.dumps({"deadlines": True}),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            result = (await read_phase(process, "attached"))["deadlines"]
+
+            def exceeded(milliseconds: int) -> dict[str, Any]:
+                return {
+                    "type": ErrorType.MANAGEMENT,
+                    "code": ExceptionCode.DEADLINE_EXCEEDED,
+                    "message": f"The deadline of {milliseconds} ms passed.",
+                }
+
+            assert (result["before"], result["asked"]) == (10, 10)
+            assert result["caller"] == result["node"] == exceeded(300)
+            assert result["passed"] == exceeded(0)
+            # The function was told at each deadline, and did not run for the one of 0.
+            assert waiter.started == 4
+            assert waiter.stopped == 2
 
             assert process.stdin is not None
             process.stdin.write(b"go\n")

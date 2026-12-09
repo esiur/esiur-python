@@ -173,7 +173,7 @@ def same_ragged(value: Any, expected: RaggedTensor, mapping: str) -> None:
 def test_the_fixture_is_the_one_this_library_speaks() -> None:
     assert FIXTURE["fixtureVersion"] == 1
     assert FIXTURE["protocolVersion"] == 2
-    assert sum(len(v) for v in FIXTURE.values() if isinstance(v, list)) == 1146
+    assert sum(len(v) for v in FIXTURE.values() if isinstance(v, list)) == 1166
     # The element types of the fixture are those of this library.
     assert set(ELEMENTS) == {entry["element"] for entry in FIXTURE["tensors"]}
     assert len(ELEMENTS) == ELEMENT_COUNT

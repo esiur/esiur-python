@@ -7,7 +7,8 @@
 // properties and an Esiur.QuantizedTensor property, and a function that takes and returns the record
 // (docs/tensor-quantized.md, "Live exchange"). sys/tokenizer has ragged tensor properties, one of
 // them above the inlineTensorLimit, and functions that take and return ragged tensors
-// (docs/tensor-ragged.md).
+// (docs/tensor-ragged.md). sys/waiter has a function that takes its time, for calls with a deadline
+// (docs/call-deadline.md).
 // Usage: node tools/ts-test-server.mjs [path-to-esiur-ts]
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,6 +31,7 @@ import { PasswordAuthenticationProvider, IdentityPassword, PasswordHash } from "
 import { AesEncryptionProvider } from "${root}/src/security/cryptography/AesEncryptionProvider.ts";
 import { stringToBytes } from "${root}/src/data/DC.ts";
 import { TensorLease } from "${root}/src/protocol/index.ts";
+import type { InvocationContext } from "${root}/src/protocol/CallDeadline.ts";
 import { QuantizedTensor } from "${root}/src/resource/QuantizedTensor.ts";
 import { TruIdentifier } from "${root}/src/data/TruIdentifier.ts";
 import { RaggedTensor } from "${root}/src/data/RaggedTensor.ts";
@@ -211,6 +213,21 @@ class Calls extends Resource {
   }
 }
 
+// wait(ms) gives ms back after that long, for calls with a deadline (docs/call-deadline.md); state()
+// is how many calls of it have started, and how many were told to stop.
+class Waiter extends Resource {
+  started = 0;
+  stopped = 0;
+  @Export(t.i32, [t.i32], { context: true }) wait(ms: number, call: InvocationContext): Promise<number> {
+    this.started++;
+    call.signal.addEventListener("abort", () => this.stopped++);
+    return new Promise((resolve) => setTimeout(resolve, ms, ms));
+  }
+  @Export(t.list(t.i32)) state(): number[] {
+    return [this.started, this.stopped];
+  }
+}
+
 // FP8 tensors and the well-known Esiur.QuantizedTensor (docs/tensor-quantized.md, "Live exchange").
 // negate gives every FP8 value with its sign changed, which is exact, and the scale doubled; other
 // values come back as they came. broken gives a record that breaks rule 2 without checking it, so
@@ -309,6 +326,7 @@ await warehouse.put("sys/model", new Model());
 await warehouse.put("sys/large", new Large());
 await warehouse.put("sys/leaser", new Leaser());
 await warehouse.put("sys/calls", new Calls());
+await warehouse.put("sys/waiter", new Waiter());
 await warehouse.put("sys/quantizer", new Quantizer());
 await warehouse.put("sys/tokenizer", new Tokenizer());
 await warehouse.open();

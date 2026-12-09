@@ -140,6 +140,30 @@ def total(value: Any) -> float:
     return float(sum(array("f", bytes(tensor.to_bytes()))))
 
 
+class Waiter(Resource):
+    """A function that takes its time, for calls with a deadline (esiur-dotnet
+    ``docs/call-deadline.md``): the same surface as ``sys/waiter`` of the esiur-ts test server.
+    ``state`` is how many calls of it have started, and how many were told to stop."""
+
+    def __init__(self) -> None:
+        self.started = 0
+        self.stopped = 0
+
+    @function(t.i32, [t.i32])
+    async def wait(self, milliseconds: int) -> int:
+        self.started += 1
+        try:
+            await asyncio.sleep(milliseconds / 1000)
+        except asyncio.CancelledError:
+            self.stopped += 1
+            raise
+        return milliseconds
+
+    @function(t.list(t.i32))
+    def state(self) -> list[int]:
+        return [self.started, self.stopped]
+
+
 class Calls(Resource):
     """Tensors above the limits as arguments and results (esiur-dotnet
     ``docs/tensor-arguments.md``): the same surface as ``sys/calls`` of the esiur-ts test server.

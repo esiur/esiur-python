@@ -112,6 +112,10 @@ def _resolved(value: Any) -> asyncio.Future[Any]:
     return future
 
 
+def _read_stopped(record: _HeldRecord) -> AsyncException:
+    return _transfer_failed(f"A read of lease {record.id} was stopped: the call has ended.")
+
+
 def _handed(source: asyncio.Future[Any]) -> asyncio.Future[Any]:
     """What a load gives the application: the tensor as a decoded one is handed over (an
     ``ndarray`` under the NumPy mapping), a ragged value as it is. Cancelling it leaves the load
@@ -205,6 +209,9 @@ class _HeldRecord:
     loading: _Transfer | None = None
     pins: int = 0
     release_pending: bool = False
+    #: Set at the deadline of the call the lease is an argument of: what is loaded stays
+    #: readable, and nothing more is read.
+    stopped: bool = False
     transfers: set[_Transfer] = field(default_factory=set)
 
 
@@ -1136,6 +1143,8 @@ class ConnectionLeases:
             return _transfer_failed(f"Lease {record.id} was released.")
         if record.state == "ended":
             return _transfer_failed(f"Lease {record.id} ended ({_code_name(record.end_code)}).")
+        if record.stopped:
+            return _read_stopped(record)
         return None
 
     def _begin(
@@ -1414,6 +1423,16 @@ class ConnectionLeases:
                 entry.timer.cancel()
             entry.future.set_result(self._grant(entry.bytes))
 
+    def _withdraw_admission(self, waiting: asyncio.Future[LeaseAdmission]) -> None:
+        """The call that waited no longer wants its admission: the next in line may fit."""
+        for entry in self._admissions:
+            if entry.future is waiting:
+                self._admissions.remove(entry)
+                if entry.timer is not None:
+                    entry.timer.cancel()
+                break
+        self._admit_waiting()
+
     async def load_arguments(
         self, handles: Sequence[TensorLease], extra_bytes: int = 0
     ) -> tuple[list[Any], LeaseAdmission]:
@@ -1428,6 +1447,8 @@ class ConnectionLeases:
         except asyncio.CancelledError:
             if waiting.done() and not waiting.cancelled() and waiting.exception() is None:
                 waiting.result().release()
+            else:
+                self._withdraw_admission(waiting)
             raise
         try:
             tensors = await self._load_each(handles, release=False)
@@ -1494,6 +1515,16 @@ class ConnectionLeases:
             for handle in handles:
                 self._cancel_load(handle)
             raise
+
+    def stop_reads(self, handles: Sequence[TensorLease]) -> None:
+        """Stop the reads of handles of a call at its deadline, those in flight and any later
+        one, without ending the leases: what they have loaded stays readable
+        (docs/call-deadline.md, "Node", steps 3 and 5)."""
+        for handle in handles:
+            record = handle._record
+            if record.owner is self:
+                record.stopped = True
+                self._fail_transfers(record, _read_stopped(record))
 
     def _cancel_load(self, handle: TensorLease) -> None:
         """Stop the load of a handle that is no longer wanted, without ending the lease."""
