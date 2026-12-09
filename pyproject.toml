@@ -60,7 +60,7 @@ target-version = "py310"
 
 [tool.mypy]
 strict = true
-files = ["src"]
+files = ["src", "examples"]
 
 [tool.ruff.lint]
 ignore = ["PYI034"]
