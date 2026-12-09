@@ -22,6 +22,8 @@
 // With {ragged: true} it reads the ragged tensors of sys/tokenizer, one inline and one as a head, reads
 // and writes rows, calls with ragged values inline and leased, and has a ragged value as a region
 // refused (docs/tensor-ragged.md); it reports them under "ragged".
+// With {deadlines: true} it calls sys/waiter with deadlines, its own and ones that only the node
+// watches (docs/call-deadline.md), and reports the outcomes under "deadlines".
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -45,6 +47,9 @@ import { LeaseRef } from "${root}/src/data/LeaseRef.ts";
 import { TruIdentifier } from "${root}/src/data/TruIdentifier.ts";
 import { QuantizedTensor } from "${root}/src/resource/QuantizedTensor.ts";
 import { TensorLease } from "${root}/src/protocol/index.ts";
+import { composeCallRequest } from "${root}/src/data/Leases.ts";
+import { u16, u32 } from "${root}/src/data/widths.ts";
+import { EpPacketRequest } from "${root}/src/net/packets/EpPacketRequest.ts";
 import { RaggedTensor } from "${root}/src/data/RaggedTensor.ts";
 
 const options = ${JSON.stringify(options)};
@@ -197,6 +202,24 @@ if (options.large) {
 // the node's refusals of heads. This client leases every tensor above 1024 bytes.
 const floatsOf = (rows, columns) => new Tensor(t.f32, [rows, columns], Float32Array.from({ length: rows * columns }, (_, i) => i));
 const total = (tensor) => { let sum = 0; for (const value of tensor.data) sum += value; return sum; };
+if (options.deadlines) {
+  const waiter = await connection.get("sys/waiter");
+  const id = waiter.ResourceInstanceId;
+  const index = waiter.typeDef.getFunctionByName("wait").index;
+  const wait = (ms, deadline) => connection.invokeWith(id, index, [ms], { deadline });
+  // A call with no timer here.
+  const ask = (ms, deadline) => connection.sendComposedRequest(
+    EpPacketRequest.InvokeFunction,
+    composeCallRequest([u32(id), u16(index)], [ms], { senderParity: 0, deadline }).value,
+  ).reply;
+  const result = (out.deadlines = {});
+  result.before = await wait(10, 60000);
+  result.asked = await ask(10, 60000);
+  result.caller = await refused(() => wait(5000, 300));
+  result.node = await refused(() => ask(5000, 300));
+  result.passed = await refused(() => ask(5000, 0));
+  result.state = Array.from(await waiter.state());
+}
 if (options.calls) {
   const calls = await connection.get("sys/calls");
   const index = (name) => calls.typeDef.getFunctionByName(name).index;

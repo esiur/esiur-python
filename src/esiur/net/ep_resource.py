@@ -276,16 +276,25 @@ class EpResource:
         return self._invoke(function.index, args, leased=True)
 
     def call_with(
-        self, name: str, arguments: Mapping[int, Any] | Sequence[Any], *, leased: bool = False
+        self,
+        name: str,
+        arguments: Mapping[int, Any] | Sequence[Any],
+        *,
+        leased: bool = False,
+        deadline: float | None = None,
     ) -> asyncio.Future[Any]:
         """Call an exported function with its arguments as a sequence or as a mapping of
-        argument index to value (the indexed form: optional arguments left out)."""
+        argument index to value (the indexed form: optional arguments left out), and with the
+        options of :meth:`EpConnection.send_call`: ``leased`` for the handle API, and
+        ``deadline`` in seconds."""
         function = self.typedef.find_function(name)
         if function is None:
             raise AttributeError(f"{self.typedef.name} has no function '{name}'.")
         if isinstance(arguments, Mapping):
-            return self._invoke(function.index, (), leased=leased, indexed=arguments)
-        return self._invoke(function.index, tuple(arguments), leased=leased)
+            return self._invoke(
+                function.index, (), leased=leased, indexed=arguments, deadline=deadline
+            )
+        return self._invoke(function.index, tuple(arguments), leased=leased, deadline=deadline)
 
     async def set(self, name: str, value: Any) -> None:
         """Write a property on the peer; the cached value follows once it accepts."""
@@ -325,6 +334,7 @@ class EpResource:
         *,
         leased: bool = False,
         indexed: Mapping[int, Any] | None = None,
+        deadline: float | None = None,
     ) -> asyncio.Future[Any]:
         function = self.typedef.function_by_index(index)
         assert function is not None
@@ -364,6 +374,7 @@ class EpResource:
             leased=leased,
             return_type=function.return_type,
             function_name=function.name,
+            deadline=deadline,
         )
 
     # ---- listeners ------------------------------------------------------------------------
@@ -398,10 +409,13 @@ class EpResource:
         listeners = self._event_listeners.setdefault(event.index, [])
         listeners.append(callback)
         try:
-            await self._reconcile(event.index)
-        except BaseException:
+            await self.connection._complete(self._reconcile(event.index))
+        except BaseException as error:
             if callback in listeners:
                 listeners.remove(callback)
+            if isinstance(error, asyncio.CancelledError) and self.connection.is_connected:
+                # The subscription goes on without its caller, and nobody may listen any more.
+                self.connection._spawn(self._reconcile(event.index))
             raise
 
     async def off_event(self, name: str, callback: Listener) -> None:
@@ -412,11 +426,13 @@ class EpResource:
         listeners = self._event_listeners.get(event.index, [])
         if callback in listeners:
             listeners.remove(callback)
-        await self._reconcile(event.index)
+        await self.connection._complete(self._reconcile(event.index))
 
     async def _reconcile(self, index: int) -> None:
         """Bring the peer's subscription for event ``index`` in line with the listeners. The
-        peer rejects a redundant subscribe or unsubscribe, so the state is tracked here."""
+        peer rejects a redundant subscribe or unsubscribe, so the state is tracked here, and
+        this runs in a task of the connection: a caller that is cancelled must not leave the
+        peer's subscription and what is known of it here apart."""
         event = self.typedef.event_by_index(index)
         if event is None or not (
             self.typedef.is_subscribable(event) or self.typedef.is_historical(event)

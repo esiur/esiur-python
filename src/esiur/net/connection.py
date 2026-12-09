@@ -23,12 +23,13 @@ import asyncio
 import datetime as dt
 import inspect
 import logging
+import math
 import secrets
 import struct
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 from esiur.core import AsyncException, ErrorType, ExceptionCode
@@ -103,6 +104,7 @@ from esiur.security.encryption import (
 from esiur.security.encryption import available as encryption_available
 from esiur.security.modes import AuthenticationMode, EncryptionMode
 
+from .call_deadline import DeadlineTimer, call_deadline, deadline_exceeded, monotonic_now
 from .call_leases import (
     LeaseSlot,
     declared_at,
@@ -134,6 +136,8 @@ from .packets import (
 from .sockets import ISocket, SocketState, TcpSocket, WebSocketSocket
 
 logger = logging.getLogger("esiur.net")
+
+_T = TypeVar("_T")
 
 #: Called for an inbound request when this node does not answer it itself:
 #: ``(connection, action, callback_id, tdu)``. It may be a coroutine function; the reply is
@@ -173,6 +177,18 @@ class _Pending:
 
 
 @dataclass(slots=True, eq=False)
+class _CallDeadline:
+    """The deadline of a call this side sent (docs/call-deadline.md, "Caller")."""
+
+    #: When it passes, by :func:`~esiur.net.call_deadline.monotonic_now`.
+    ends_at: float
+    #: What the request carries.
+    milliseconds: int
+    #: Whether the call waited for handles to load before it is composed.
+    waited: bool = False
+
+
+@dataclass(slots=True, eq=False)
 class _CallState:
     """A call this side sent and has no ending reply to (docs/tensor-arguments.md, "Caller")."""
 
@@ -187,6 +203,10 @@ class _CallState:
     function_name: str | None = None
     #: Handles of this session the call returns to their owner; not released until it ends.
     pinned: list[TensorLease] = field(default_factory=list)
+    #: The deadline of the call, when it has one.
+    deadline: _CallDeadline | None = None
+    #: The handles of a ``Leased`` result the caller has not been given yet.
+    result: list[TensorLease] = field(default_factory=list)
 
 
 class EpConnection:
@@ -816,6 +836,7 @@ class EpConnection:
         leased: bool = False,
         return_type: Tru | None = None,
         function_name: str | None = None,
+        deadline: float | None = None,
     ) -> asyncio.Future[Any]:
         """Send a call request (``InvokeFunction``, ``StaticCall``, ``ProcedureCall``) and
         return a future for its answer, as :meth:`send_request` does (docs/tensor-arguments.md,
@@ -834,9 +855,23 @@ class EpConnection:
         message) and loaded, within ``maximum_result_load``; with ``leased`` the future resolves at
         once with handles in place of the leased tensors, and releasing them is the caller's
         job. Cancelling the future gives the call up: its argument leases end with
-        ``LeaseEnded``, and a ``Leased`` reply that arrives later is released."""
+        ``LeaseEnded``, and a ``Leased`` reply that arrives later is released.
+
+        ``deadline`` is the seconds the call may take, loading a leased result included
+        (docs/call-deadline.md); a fraction of a millisecond is dropped. Then it fails here with
+        ``DEADLINE_EXCEEDED``, whether or not its function ran, and the node, which is told, does
+        not run it any more, or cancels it and drops its result. ``None`` is no deadline; one
+        that is not above 0 fails the call at once."""
+        started = monotonic_now()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
+        try:
+            milliseconds = call_deadline(deadline)
+            if milliseconds == 0:
+                raise deadline_exceeded(0)
+        except (AsyncException, TypeError, ValueError) as error:
+            future.set_exception(AsyncException.from_error(error))
+            return future
         if not self.is_connected:
             future.set_exception(
                 AsyncException(
@@ -866,6 +901,12 @@ class EpConnection:
         self._requests[callback_id] = pending
         # The future cancelled while the request is pending is the caller giving up.
         future.add_done_callback(lambda done: self._give_up_if_cancelled(callback_id, pending))
+        if milliseconds is not None:
+            state.deadline = _CallDeadline(started + milliseconds / 1000, milliseconds)
+            timer = DeadlineTimer(
+                state.deadline.ends_at, lambda: self._call_deadline_passed(callback_id, pending)
+            )
+            future.add_done_callback(lambda done: timer.stop())
 
         # The handles of this session among the arguments are pinned now, not when the call is
         # composed: a release while other handles load waits for the call's end, as it would
@@ -893,6 +934,8 @@ class EpConnection:
         if not foreign:
             self._compose_call(callback_id, pending, target, keys, values)
         else:
+            if state.deadline is not None:
+                state.deadline.waited = True
             self._spawn(
                 self._load_foreign_then_compose(
                     callback_id, pending, target, keys, positions, foreign
@@ -909,6 +952,7 @@ class EpConnection:
         leased: bool = False,
         return_type: Tru | None = None,
         function_name: str | None = None,
+        deadline: float | None = None,
     ) -> asyncio.Future[Any]:
         """Call function ``index`` of the peer's resource ``instance_id`` with the arguments in
         either form (a sequence, or a mapping of argument index to value) and the options of
@@ -920,6 +964,7 @@ class EpConnection:
             leased=leased,
             return_type=return_type,
             function_name=function_name,
+            deadline=deadline,
         )
 
     def invoke_leased(self, instance_id: int, index: int, *args: Any) -> asyncio.Future[Any]:
@@ -981,6 +1026,14 @@ class EpConnection:
         state = pending.call
         assert state is not None
         try:
+            deadline = state.deadline
+            if deadline is not None and deadline.waited:
+                # What is left, never less than there is: the node's clock may run longer than
+                # this side's.
+                left = math.ceil((deadline.ends_at - monotonic_now()) * 1000)
+                if left <= 0:
+                    raise deadline_exceeded(deadline.milliseconds)
+                deadline.milliseconds = min(left, deadline.milliseconds)
             prepared, _, returned = self._prepare_leases(values, call=state.token)
             # What is returned to its owner stays pinned until the call ends; the rest was
             # pinned only while the call waited for its loads.
@@ -1000,6 +1053,7 @@ class EpConnection:
                     EpAuthPacketHeader.MAXIMUM_ALLOCATION_SIZE
                 ),
                 maximum_packet_size=self.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE),
+                deadline=deadline.milliseconds if deadline is not None else None,
             )
             self.send(EpPacket.compose_request(state.action, callback_id, composed.value))
         except Exception as error:
@@ -1103,7 +1157,11 @@ class EpConnection:
         its future while it is pending forgets it, so a late reply is one to an unknown id, and
         ends its argument leases with ``LeaseEnded``, so a node still loading them stops and
         never runs the function."""
-        if not pending.future.cancelled() or self._requests.get(callback_id) is not pending:
+        if pending.future.cancelled():
+            self._give_up_call(callback_id, pending)
+
+    def _give_up_call(self, callback_id: int, pending: _Pending) -> None:
+        if self._requests.get(callback_id) is not pending:
             return
         del self._requests[callback_id]
         state = pending.call
@@ -1112,6 +1170,16 @@ class EpConnection:
         self.leases.end_call_leases(state.token, give_up=True)
         self.leases.unpin_handles(state.pinned)
         state.pinned = []
+
+    def _call_deadline_passed(self, callback_id: int, pending: _Pending) -> None:
+        """The deadline of a call passed before it resolved (docs/call-deadline.md, "Caller"):
+        the caller gives it up, with what it has of a leased result."""
+        state = pending.call
+        if pending.future.done() or state is None or state.deadline is None:
+            return
+        self._settle_error(pending, deadline_exceeded(state.deadline.milliseconds))
+        self._give_up_call(callback_id, pending)
+        self.leases.release_handles(state.result)
 
     def _end_call_state(self, state: _CallState) -> None:
         """The call ended with a reply or a failure: its argument leases end, with no packet."""
@@ -1366,9 +1434,9 @@ class EpConnection:
             self.leases.serve_read(callback_id, tdu)
             return
         if self._hosted is not None:
-            handler = self._hosted.handler_for(action)
-            if handler is not None:
-                self._spawn(self._hosted.run(handler, callback_id, tdu))
+            serving = self._hosted.serve(action, callback_id, tdu)
+            if serving is not None:
+                self._spawn(serving)
                 return
         if self.on_request is not None:
             self._run_request_handler(self.on_request, action, callback_id, tdu)
@@ -1497,6 +1565,40 @@ class EpConnection:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+    def _share(self, work: Coroutine[Any, Any, _T]) -> asyncio.Future[_T]:
+        """Run ``work`` in a task of the connection, which only its close cancels, and then
+        ``HOST_NOT_REACHABLE`` is its outcome. What it gives is waited for with
+        :func:`_outcome_of`, by any number of callers."""
+        loop = asyncio.get_running_loop()
+        outcome: asyncio.Future[_T] = loop.create_future()
+        # Whoever waits reports a failure; one nobody awaits must not warn.
+        outcome.add_done_callback(lambda f: f.cancelled() or f.exception())
+        task = loop.create_task(work)
+        self._tasks.add(task)
+
+        def ended(done: asyncio.Task[_T]) -> None:
+            self._tasks.discard(done)
+            if done.cancelled():
+                outcome.set_exception(
+                    AsyncException(
+                        ErrorType.MANAGEMENT,
+                        ExceptionCode.HOST_NOT_REACHABLE,
+                        "Connection closed.",
+                    )
+                )
+            elif (error := done.exception()) is not None:
+                outcome.set_exception(error)
+            else:
+                outcome.set_result(done.result())
+
+        task.add_done_callback(ended)
+        return outcome
+
+    async def _complete(self, work: Coroutine[Any, Any, _T]) -> _T:
+        """Run ``work``, which must not be cut halfway, to its end: a caller that is cancelled,
+        by the deadline of a call it runs for, stops waiting and the work goes on."""
+        return await _outcome_of(self._share(work))
 
     def _dispatch_reply(self, action: int, callback_id: int, tdu: ParsedTdu | None) -> None:
         pending = self._requests.get(callback_id)
@@ -1651,6 +1753,8 @@ class EpConnection:
             if failure is not None:
                 self._settle_error(pending, failure)
             return
+
+        state.result = handles
 
         # A QuantizedTensor result is checked by its own rules from its heads' descriptors,
         # before anything is read; one that fails releases the result's leases
@@ -1840,24 +1944,18 @@ class EpConnection:
         if existing is not None:
             return existing
         inflight = self._attaching.get(instance_id)
-        if inflight is not None:
-            return await asyncio.shield(inflight)
-        attached: asyncio.Future[EpResource] = asyncio.get_running_loop().create_future()
-        attached.add_done_callback(lambda f: f.cancelled() or f.exception())
-        self._attaching[instance_id] = attached
-        try:
-            resource = await self._attach(instance_id)
-        except BaseException as error:
-            if not attached.done():
-                attached.set_exception(
-                    error if isinstance(error, Exception) else AsyncException.from_error(error)
-                )
-            raise
-        else:
-            attached.set_result(resource)
-            return resource
-        finally:
-            self._attaching.pop(instance_id, None)
+        if inflight is None or inflight.done():
+            # In a task of its own, so that a caller that is cancelled takes nothing from the
+            # others, and the peer's attachment does not outlive what is known of it here.
+            self._needed.pop(instance_id, None)
+            inflight = self._share(self._attach(instance_id))
+            self._attaching[instance_id] = inflight
+            inflight.add_done_callback(lambda done: self._attach_ended(instance_id, done))
+        return await _outcome_of(inflight)
+
+    def _attach_ended(self, instance_id: int, attach: asyncio.Future[EpResource]) -> None:
+        if self._attaching.get(instance_id) is attach:
+            del self._attaching[instance_id]
             self._needed.pop(instance_id, None)
 
     async def _attach(self, instance_id: int) -> EpResource:
@@ -2150,7 +2248,8 @@ class EpConnection:
             UInt64(after.revision),
         )
         if self._notifications is not None and not self._notifications.done():
-            await asyncio.gather(self._notifications, return_exceptions=True)
+            # Not gathered: a caller that is cancelled must not take the notification with it.
+            await asyncio.wait({self._notifications})
         if not isinstance(result, list) or len(result) < 2:
             raise _malformed("Subscribe did not return a cursor.")
         return _cursor(result[0], result[1])
@@ -2161,6 +2260,10 @@ class EpConnection:
 
     async def detach(self, instance_id: int) -> None:
         """Stop receiving a resource's notifications; it keeps living for other peers."""
+        # A detach the peer has made is recorded here whoever still waits for it.
+        await self._complete(self._detach(instance_id))
+
+    async def _detach(self, instance_id: int) -> None:
         await self.send_request(EpPacketRequest.DETACH_RESOURCE, instance_id)
         self._attached.pop(instance_id, None)
 
@@ -2875,6 +2978,13 @@ def _strings(value: Any) -> list[str]:
 
 def _valid_nonce(value: Any) -> bool:
     return isinstance(value, bytes) and 16 <= len(value) <= 64
+
+
+async def _outcome_of(shared: asyncio.Future[_T]) -> _T:
+    """What :meth:`EpConnection._share` runs gives. Cancelling this leaves the work running
+    (``asyncio.shield`` does too, but logs a failure that its caller was cancelled before)."""
+    await asyncio.wait({shared})
+    return shared.result()
 
 
 def _malformed(message: str) -> AsyncException:

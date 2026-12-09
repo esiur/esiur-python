@@ -57,6 +57,9 @@ LeaseParity = Literal[0, 1]
 _MAXIMUM_UINT32 = 0xFFFF_FFFF
 _MAXIMUM_INDEX = 0x7FFF_FFFF
 
+#: The largest ``Deadline`` of a call request, in milliseconds (docs/call-deadline.md, "Wire").
+MAXIMUM_CALL_DEADLINE = 0x7FFF_FFFF
+
 # The call requests (EpPacketRequest), by code: this module is below the packet layer.
 _INVOKE_FUNCTION = 0x00
 _PROCEDURE_CALL = 0x19
@@ -99,6 +102,14 @@ class LeaseErrors:
     NO_HEAD = "A Leased reply holds no head; a result without one is Completed."
     #: The value of a call request or a ``Leased`` reply that is not a list.
     NOT_A_LIST = "The value of a call request or of a Leased reply is a list."
+
+    #: The ``Deadline`` of a call request is no integer in its range (docs/call-deadline.md).
+    DEADLINE = "The deadline must be an integer from 0 to 2147483647."
+
+    @staticmethod
+    def deadline_exceeded(milliseconds: int) -> str:
+        """A call whose deadline passed, by the ``Deadline`` its request carried."""
+        return f"The deadline of {milliseconds} ms passed."
 
     @staticmethod
     def lease_repeated(lease_id: int) -> str:
@@ -166,6 +177,8 @@ class CallRequestRead:
     #: The leased values in the order of their heads in the bytes; ``leases[i].lease_id`` is
     #: ``Leases[i]``.
     leases: list[LeaseRef]
+    #: ``Deadline``: the milliseconds from the arrival of the request; ``None`` for none.
+    deadline: int | None = None
 
 
 @dataclass(slots=True)
@@ -253,6 +266,45 @@ def _read_leases_item(
             raise CallValueError(LeaseErrors.lease_repeated(lease_id))
         own.add(lease_id)
     return ids
+
+
+#: The TDUs a ``Deadline`` is read from: an integer of any width, never a float of its value.
+_INTEGER_TDUS = frozenset(
+    {
+        Id.UINT8,
+        Id.INT8,
+        Id.UINT16,
+        Id.INT16,
+        Id.UINT32,
+        Id.INT32,
+        Id.UINT64,
+        Id.INT64,
+        Id.UINT128,
+        Id.INT128,
+    }
+)
+
+
+def is_call_deadline(value: Any) -> bool:
+    """Whether ``value`` is a ``Deadline`` a request can carry."""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= MAXIMUM_CALL_DEADLINE
+    )
+
+
+def _read_deadline_item(item: ParsedTdu, lim: _Limits) -> int | None:
+    """The value of a ``Deadline`` item, ``None`` for ``Null`` (docs/call-deadline.md,
+    "Wire")."""
+    if item.identifier == Id.NULL:
+        return None
+    if item.identifier not in _INTEGER_TDUS:
+        raise CallValueError(LeaseErrors.DEADLINE)
+    value = int(_parse_tdu(item, 1, lim))
+    if not is_call_deadline(value):
+        raise CallValueError(LeaseErrors.DEADLINE)
+    return value
 
 
 class _HeadCounter:
@@ -375,11 +427,12 @@ def read_call_request(
     *,
     sender_parity: int,
     types: TypeRegistry | None = None,
+    on_deadline: Callable[[int], None] | None = None,
     **limits: int,
 ) -> CallRequestRead:
     """Read the value of a call request ("Call requests"): the list
-    ``[target..., Arguments, Leases]`` at ``offset``, items after ``Leases`` ignored.
-    ``Arguments`` is the positional ``List`` or the ``TypedMap<UInt8, Dynamic>``; each argument
+    ``[target..., Arguments, Leases]`` at ``offset``, then optionally ``Deadline``
+    (docs/call-deadline.md, "Wire"), items after it ignored. ``Arguments`` is the positional ``List`` or the ``TypedMap<UInt8, Dynamic>``; each argument
     may be a head, and so may each field of a record or element of a tuple that is an argument,
     nothing deeper. Every head becomes a :class:`LeaseRef` with the id ``Leases`` names for it in
     byte order.
@@ -387,9 +440,11 @@ def read_call_request(
     ``target_count`` is the number of items before ``Arguments`` (:func:`call_target_count`),
     ``sender_parity`` the parity of the ids the sender of the message allocates
     (:func:`lease_parity`), ``types`` and ``limits`` as :func:`~esiur.data.parse` takes them.
+    ``on_deadline`` is called with the ``Deadline`` of a request that has one, before the
+    arguments are read: reading them may take long, and that time counts.
 
-    Raises :class:`CallValueError` when a rule of the value or of ``Leases`` is broken, and
-    another :class:`~esiur.data.ParserError` when an item cannot be decoded (a head where none may
+    Raises :class:`CallValueError` when a rule of the value, of ``Leases`` or of ``Deadline`` is
+    broken, and another :class:`~esiur.data.ParserError` when an item cannot be decoded (a head where none may
     be among them). Both are parse errors; a :class:`~esiur.data.ParserLimitError` is an inline
     value above a limit."""
     lim = _limits(types, limits)
@@ -401,6 +456,12 @@ def read_call_request(
     ids = _read_leases_item(items[target_count + 1], items[target_count], sender_parity, lim)
     counter = _HeadCounter(ids, sender_parity)
 
+    deadline = None
+    if len(items) > target_count + 2:
+        deadline = _read_deadline_item(items[target_count + 2], lim)
+    if deadline is not None and on_deadline is not None:
+        on_deadline(deadline)
+
     target: list[Any] = []
     for i in range(target_count):
         current = items[i]
@@ -410,7 +471,7 @@ def read_call_request(
 
     form, arguments = _read_arguments(items[target_count], counter, lim)
     counter.check()
-    return CallRequestRead(target, form, arguments, counter.leases)
+    return CallRequestRead(target, form, arguments, counter.leases, deadline)
 
 
 def read_leased_reply(
@@ -515,9 +576,10 @@ def compose_call_request(
     sender_parity: int | None = None,
     maximum_allocation_size: int = 0,
     maximum_packet_size: int = 0,
+    deadline: int | None = None,
 ) -> ComposedLeases:
     """Compose the value of a call request ("Call requests"): ``[target..., Arguments,
-    Leases]``. ``args`` is a sequence (the positional ``List``) or a mapping of argument index to
+    Leases]``, and last ``Deadline``, in milliseconds, for a call that has one. ``args`` is a sequence (the positional ``List``) or a mapping of argument index to
     value (the indexed ``TypedMap<UInt8, Dynamic>``, never the dynamic ``Map``). An argument may
     be a :class:`LeaseRef`, and so may a field of a record or an element of a
     :class:`~esiur.data.TypedTuple` that is an argument; it is written as its head, in the
@@ -529,17 +591,21 @@ def compose_call_request(
     ``maximum_allocation_size`` and ``maximum_packet_size`` bound what is inline (0 is no
     limit), and with ``sender_parity`` an id of the sender named twice is refused here.
 
-    Raises ``ValueError`` for a ``LeaseRef`` deeper than a field or element of an argument, or
-    for an id of ``sender_parity`` named twice; ``TypeError`` for a
+    Raises ``ValueError`` for a ``LeaseRef`` deeper than a field or element of an argument, for
+    an id of ``sender_parity`` named twice, or for a ``deadline`` out of range; ``TypeError`` for a
     :class:`~esiur.data.TensorHead` that is no lease; and
     :class:`~esiur.data.guard.RemoteParserLimitError` when the peer's limits refuse what is
     inline."""
+    if deadline is not None and not is_call_deadline(deadline):
+        raise ValueError(LeaseErrors.DEADLINE)
     with _composing(types, resources, maximum_allocation_size):
         items = [_compose_tdu(item, 1) for item in target]
         with _leased_scope() as leases:
             arguments = _compose_arguments(args)
         _check_composed_ids(leases, sender_parity)
         items += [arguments, _leases_item(leases)]
+        if deadline is not None:
+            items.append(_compose_tdu(UInt32(deadline), 1))
         value = _make(Id.LIST, _join(items, None)).composed
     _ensure_remote_packet(value, maximum_packet_size)
     return ComposedLeases(value, tuple(leases))

@@ -72,6 +72,8 @@ class ExceptionCode(enum.IntEnum):
     #: A leased value could not be read: a read failed, the lease ended, a wrong age, an
     #: unknown return-to-owner id.
     TRANSFER_FAILED = 49
+    #: The deadline of a call passed before its reply (docs/call-deadline.md).
+    DEADLINE_EXCEEDED = 50
 
 
 class AsyncException(Exception):

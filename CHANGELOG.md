@@ -153,6 +153,15 @@
   |---|---|---|---|---|---|
   | 8 MiB | 129 | 524 MiB (65.5 x) | 8 MiB (1 x) | 97 ms | 23 ms |
   | 64 MiB | 1025 | 32 864 MiB (513.5 x) | 64 MiB (1 x) | 5 488 ms | 183 ms |
+- **Call deadlines** (step 3 of workstream I of `docs/ml-roadmap.md`; `docs/call-deadline.md` of
+  esiur-dotnet). `deadline=`, in seconds, on `EpResource.call_with`, `EpConnection.invoke_with` and
+  `EpConnection.send_call` bounds a call, loading its leased result included: then it fails at
+  the caller with the new exception code `DEADLINE_EXCEEDED` (50). The request carries the
+  milliseconds as a new last item, `Deadline`, which an earlier peer ignores. A node does not run
+  a call whose deadline passed while it waited or loaded its arguments; at the deadline it answers
+  the error, cancels an `async` function (which sees `asyncio.CancelledError`) and drops a late
+  result, with no lease. A plain function blocks the event loop and runs to its end. There is no
+  default, and a call without a deadline has the bytes it had.
 
 ## 0.2.0b1
 

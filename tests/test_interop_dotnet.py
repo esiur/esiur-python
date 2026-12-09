@@ -14,13 +14,16 @@ region-writable ``Tensor<Float32>[64,256]`` whose element ``i`` is ``i / 2``, an
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import shutil
 import socket
 import subprocess
 import threading
+import time
 from array import array
 from collections.abc import AsyncIterator, Callable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -45,9 +48,12 @@ from esiur.data import (
     Tensor,
     TensorHead,
     TensorRegion,
+    UInt16,
+    UInt32,
     as_tensor,
     t,
 )
+from esiur.data.leases import compose_call_request
 from esiur.data.tru import is_well_known_id
 from esiur.net import (
     EpConnection,
@@ -57,6 +63,9 @@ from esiur.net import (
     TensorLease,
     TensorState,
 )
+from esiur.net.call_deadline import ServedDeadline, monotonic_now
+from esiur.net.hosting import HostedSession
+from esiur.net.packets import EpPacketRequest
 from esiur.resource import MemoryStore, Property, Resource, Warehouse, function
 from esiur.security import AllowAll
 
@@ -1089,3 +1098,126 @@ async def test_the_dotnet_client_uses_the_ragged_tensors_of_a_python_node() -> N
     finally:
         await server.close()
         await warehouse.close()
+
+
+# ---- call deadlines (docs/call-deadline.md) -----------------------------------------------------
+
+
+def exceeded(error: AsyncException, milliseconds: int) -> None:
+    assert (error.type, error.code) == (ErrorType.MANAGEMENT, ExceptionCode.DEADLINE_EXCEEDED)
+    assert f"The deadline of {milliseconds} ms passed." in error.message
+
+
+async def test_a_python_client_calls_a_dotnet_node_with_deadlines(dotnet_node: str) -> None:
+    async with await EpConnection.connect(dotnet_node) as connection:
+        probe = await connection.get("sys/deadline")
+        # The counters of the node are never reset.
+        started, cancelled = await probe.Started(), await probe.Cancelled()
+
+        async def counted(starts: int, cancels: int) -> None:
+            until = time.monotonic() + 10
+            expected = (started + starts, cancelled + cancels)
+            while (found := (await probe.Started(), await probe.Cancelled())) != expected:
+                assert time.monotonic() < until, f"{found}, not {expected}"
+                await asyncio.sleep(0.02)
+
+        # One that both sides watch.
+        before = time.perf_counter()
+        with pytest.raises(AsyncException) as error:
+            await probe.call_with("Slow", [30_000], deadline=0.6)
+        exceeded(error.value, 600)
+        assert 0.6 <= time.perf_counter() - before < 10
+        await counted(1, 1)
+
+        # One that only the node does, which answers it.
+        slow = probe.typedef.find_function("Slow")
+        assert slow is not None
+
+        def ask(milliseconds: int) -> asyncio.Future[Any]:
+            composed = compose_call_request(
+                [UInt32(probe.instance_id), UInt16(slow.index)],
+                [30_000],
+                sender_parity=connection.lease_parity,
+                deadline=milliseconds,
+            )
+            return connection._send_composed_request(
+                EpPacketRequest.INVOKE_FUNCTION, composed.value
+            )[1]
+
+        with pytest.raises(AsyncException) as error:
+            await asyncio.wait_for(ask(300), 10)
+        exceeded(error.value, 300)
+        await counted(2, 2)
+        # 0 has passed as it arrives: it is answered, and nothing runs.
+        with pytest.raises(AsyncException) as error:
+            await asyncio.wait_for(ask(0), 10)
+        exceeded(error.value, 0)
+
+        # In time.
+        assert await probe.call_with("Slow", [50], deadline=20) == 50
+        assert 0 < await probe.call_with("TimeLeft", [], deadline=60) <= 60_000
+        assert await probe.TimeLeft() == -1
+        await counted(3, 2)
+
+
+class DeadlineNode(Resource):
+    """What DeadlineClient.cs calls, but for its stream."""
+
+    #: The deadline of the call that runs. A Python function is not told of its own.
+    current: ContextVar[ServedDeadline] = ContextVar("current")
+
+    def __init__(self) -> None:
+        self.starts = 0
+        self.cancels = 0
+
+    @function(t.i32, [t.i32])
+    async def slow(self, ms: int) -> int:
+        self.starts += 1
+        try:
+            await asyncio.sleep(ms / 1000)
+        except asyncio.CancelledError:
+            self.cancels += 1
+            raise
+        return ms
+
+    @function(t.i32, [])
+    def timeleft(self) -> int:
+        deadline = self.current.get()
+        return math.ceil((deadline._ends_at - monotonic_now()) * 1000) if deadline.is_set else -1
+
+    @function(t.i32, [])
+    def started(self) -> int:
+        return self.starts
+
+    @function(t.i32, [])
+    def cancelled(self) -> int:
+        return self.cancels
+
+    @function(t.i32, [])
+    def ended(self) -> int:
+        return 0
+
+
+async def test_the_dotnet_client_calls_a_python_node_with_deadlines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call = HostedSession._call
+
+    async def remembering(session: Any, *args: Any) -> None:
+        DeadlineNode.current.set(args[-1].deadline)
+        await call(session, *args)
+
+    monkeypatch.setattr(HostedSession, "_call", remembering)
+    warehouse = Warehouse()
+    warehouse.register_permissions(AllowAll())
+    await warehouse.put("sys", MemoryStore())
+    node = await warehouse.put("sys/deadline", DeadlineNode())
+    await warehouse.open()
+    async with await EpServer.listen(warehouse, port=0) as server:
+        # This library serves no streams: the client skips that step of a node with no `ticks`.
+        stdout, report = await run_dotnet_client(server.port, "deadline")
+    await warehouse.close()
+    assert "ESIUR-DOTNET-DEADLINE-EXCEEDED-OK" in stdout, report
+    assert "ESIUR-DOTNET-DEADLINE-INTIME-OK" in stdout, report
+    assert "ESIUR-DOTNET-DEADLINE-OK" in stdout, report
+    assert (node.starts, node.cancels) == (2, 1)
