@@ -65,7 +65,7 @@ it before the next is added.
 python -m venv .venv
 .venv/Scripts/python -m pip install pytest pytest-asyncio ruff mypy websockets cryptography   # Windows; use .venv/bin on Linux/macOS
 .venv/Scripts/python -m pytest
-.venv/Scripts/python -m ruff check src tests
+.venv/Scripts/python -m ruff check src tests examples
 .venv/Scripts/python -m mypy
 ```
 
@@ -179,6 +179,8 @@ returned (``Property `weights` is declared Tensor<Float32>[2,3] and cannot hold
 Tensor<Float32>[2,4].``). With NumPy installed a property may hold an `ndarray` directly, and what
 a peer receives is a read-only `ndarray`; a proxy that missed an update notices on the next region
 update, detaches and attaches again, and then holds the current tensor.
+
+`examples/infer` is a runnable server and client for a function that takes several tensors.
 
 ### Tensors in NumPy and PyTorch
 
