@@ -27,6 +27,8 @@ BOUNDED_MODULES = frozenset(
         "test_call_cancel",
         "test_call_deadline",
         "test_connection_leases",
+        "test_serving",
+        "test_serving_net",
         "test_tensor_calls",
         "test_tensor_leases",
     }

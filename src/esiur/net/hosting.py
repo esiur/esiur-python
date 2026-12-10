@@ -82,6 +82,7 @@ from esiur.security.permissions import ActionType
 
 from .call_deadline import ServedDeadline
 from .call_leases import declared_at, lease_positions, place_of_head, replace_lease_refs
+from .invocation import _CURRENT_CALL, InvocationContext
 from .leases import _MAXIMUM_LOADED_BYTES, LeaseAdmission, TensorLease, _current_task
 from .packets import (
     EpAuthPacketHeader,
@@ -255,6 +256,8 @@ class HostedSession:
                 task.cancel()
 
         deadline.when_passed(stop)
+        # What current_call() gives the function, and what it awaits in this task.
+        token = _CURRENT_CALL.set(InvocationContext(self.connection, deadline))
         try:
             await handler(callback_id, tdu, deadline)
         except asyncio.CancelledError:
@@ -270,6 +273,7 @@ class HostedSession:
                 self._answer_failure(handler, callback_id, error)
         finally:
             deadline.clear()
+            _CURRENT_CALL.reset(token)
 
     def _answer_ending(self, session: object, callback_id: int, error: AsyncException) -> None:
         """Answer a call its deadline or a cancel ended."""
@@ -1012,6 +1016,14 @@ class HostedSession:
             self._answer_call(
                 served, ErrorType.EXCEPTION, callback_id, ExceptionCode.RUNTIME_EXCEPTION,
                 str(error),
+            )
+            return
+        except AsyncException as error:
+            # An error the function raises keeps its code, and is sent with its message alone
+            # (docs/serving.md, "Decisions for the owner", 2): a Busy (52) reaches the caller
+            # as 52. It is an Execution error whatever its own type.
+            self._answer_call(
+                served, ErrorType.EXCEPTION, callback_id, error.code, error.message
             )
             return
         except Exception as error:

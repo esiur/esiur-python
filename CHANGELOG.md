@@ -226,6 +226,36 @@
   checks `Base`, takes a revision and is notified with a tensor of no elements. `LeaseEnded` from
   a holder ends an argument lease, or a lease the holder is still reading: waiting and later
   reads are answered `LEASE_NOT_FOUND`, and the call goes on.
+- **Serving models: `esiur.serving`** (step 2 of workstream I of `docs/ml-roadmap.md`;
+  `docs/serving.md` of esiur-dotnet; no wire change, no new dependency). `Batcher(model, ...)`
+  runs a model of lists on batches of calls, and `Batcher.for_tensors(model, ...)` joins tensors
+  along dimension 0 and cuts the result back; a function awaits `batcher.run(input,
+  priority=Priority.NORMAL)`. Options: `maximum_batch_size` (32), `maximum_delay` (0 s),
+  `queue_limit` (256), `concurrency` (1), `size`, `key`, `status_interval` (0.5 s), `is_async` and
+  `clock`. A plain model runs on the batcher's own pool of `concurrency` threads, an `async` one on
+  the event loop. A full queue refuses with the new exception code `BUSY` (52, Execution, "The
+  queue is full: 256 calls are waiting."), refusing instead the newest waiting call of the lowest
+  priority when the new one is higher; priorities are strict. `close(timeout)` refuses new calls
+  ("The service is stopping.") and lets the others finish, then fails what is left. A call whose
+  task is cancelled (its deadline, its caller's cancel, its closed connection) leaves the queue or
+  has its result dropped, and the batch runs on until every one of its calls has ended; then an
+  `async` model is cancelled and `batch_cancelled()` turns true for a plain one.
+  `batcher.status` is a `ServingStatus` resource (`queueDepth`, `queueLimit`, `running`,
+  `completed`, `failed`, `refused`, `cancelled`, `latencyP50`, `latencyP95`, `latencyP99`,
+  `batchSize`, read-only), set at most every `status_interval`. `esiur.serving.tensor_batch` has
+  `join`, `split`, `pad` and `to_ragged`. With `for_tensors`, a `key` the node gives is added to
+  the key of the tensors (element type and sizes after the first), a `size` replaces the rows, and
+  a batch of one call is passed to the model and returned without a copy. The texts of the
+  failures, and what each counter counts, are those of the .NET port. `tools/bench_serving.py` measures it and
+  `tools/serving_node.py` is a node for the interop tests of other libraries.
+- **An `AsyncException` a function raises keeps its code**, breaking for callers that relied on
+  the old answer (`docs/serving.md`, decision 2). It is answered as an Execution error with its own
+  code and its message alone; it was `RUNTIME_EXCEPTION` with `"AsyncException: ..."`. Any other
+  exception is answered as before.
+- **`esiur.net.current_call()`** (`docs/serving.md`, decision 6) gives the running function an
+  `InvocationContext`: its `connection` and the seconds left of its deadline (`time_left`, `None`
+  for a call without one). Tasks the function starts inherit it; outside a served call it is
+  `None`.
 
 ## 0.2.0b1
 

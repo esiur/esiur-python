@@ -25,6 +25,8 @@
 // With {deadlines: true} it calls sys/waiter with deadlines, its own and ones that only the node
 // watches (docs/call-deadline.md), and reports the outcomes under "deadlines". With {cancel: true}
 // it cancels calls of sys/waiter (docs/call-deadline.md, "Cancel") and reports them under "cancel".
+// With {serving: true} it calls the batched model of sys/serving and reads sys/serving/status
+// (docs/serving.md), and reports them under "serving".
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -252,6 +254,43 @@ if (options.cancel) {
   result.unknown = await refused(() => connection.sendRequest(EpPacketRequest.TerminateExecution, 99999));
   await sleep(100);
   result.state = Array.from(await waiter.state());
+}
+// With {serving: true} it calls the batched model of sys/serving (tools/serving_node.py; docs/serving.md):
+// it holds the model, fills the queue of 2, is refused Busy (52), lets the two waiting calls run as
+// one batch, reads sys/serving/status, has an error raised in a function keep its code, and stops the
+// batcher; it reports the outcomes under "serving".
+if (options.serving) {
+  const serving = await connection.get("sys/serving");
+  const status = await connection.get("sys/serving/status");
+  const id = serving.ResourceInstanceId;
+  const index = (name) => serving.typeDef.getFunctionByName(name).index;
+  const call = (name, args = []) => connection.invokeWith(id, index(name), args, {});
+  const rowsOf = (count, value) => new Tensor(t.f32, [count, 4], new Float32Array(count * 4).fill(value));
+  const state = async () => Array.from(await call("state"), Number);
+  const until = async (test) => { for (let i = 0; i < 500 && !test(await state()); i++) await sleep(10); };
+  const result = (out.serving = {});
+  result.statusType = status.template.className;
+  result.statusProperties = status.template.properties.map((p) => [p.name, p.valueType.toString(), p.readOnly]);
+  result.queueLimit = status.queueLimit;
+  await call("hold");
+  const first = call("infer", [rowsOf(1, 1)]);
+  await until(([, running]) => running >= 1);
+  const second = call("infer", [rowsOf(2, 2)]);
+  const third = call("infer", [rowsOf(1, 3)]);
+  await until(([waiting]) => waiting >= 2);
+  result.busy = await refused(() => call("infer", [rowsOf(1, 4)]));
+  await call("release");
+  result.results = [tensorOf(await first), tensorOf(await second), tensorOf(await third)];
+  result.batches = Array.from(await call("batches"), Number);
+  result.fail = await refused(() => call("fail", [52, "Try elsewhere."]));
+  for (let i = 0; i < 300 && Number(status.completed) < 3; i++) await sleep(10);
+  result.status = {
+    queueDepth: Number(status.queueDepth), queueLimit: Number(status.queueLimit), running: Number(status.running),
+    completed: Number(status.completed), failed: Number(status.failed), refused: Number(status.refused),
+    cancelled: Number(status.cancelled), batchSize: Number(status.batchSize), latencyP50: Number(status.latencyP50),
+  };
+  await call("stop");
+  result.stopping = await refused(() => call("infer", [rowsOf(1, 5)]));
 }
 if (options.calls) {
   const calls = await connection.get("sys/calls");
