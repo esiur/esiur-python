@@ -12,6 +12,7 @@ esiur-ts ``Warehouse``, minus the remote-connection and rate-control/auditing pa
 from __future__ import annotations
 
 import logging
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -64,10 +65,25 @@ class Warehouse:
         #: Bytes of the result leases the connections of this warehouse may hold together, the
         #: process bound of esiur-dotnet ``docs/tensor-arguments.md`` ("Limits and memory
         #: bounds"). A result lease that would pass it is not created, and the call is answered
-        #: ``PARSER_LIMIT_EXCEEDED``. 0, the default, is no bound.
-        self.maximum_leased_bytes = 0
+        #: ``PARSER_LIMIT_EXCEEDED``. Default 1 GiB (it was 0, unset, until 2026-12-10); 0 is no
+        #: bound.
+        self.maximum_leased_bytes = 1024 * 1024 * 1024
         #: Bytes of the result leases its connections hold now; kept by the connections.
         self.leased_bytes = 0
+        #: Bytes of the leased arguments being loaded or held by the calls in progress on every
+        #: connection of this warehouse together (docs/tensor-arguments.md, "Limits and memory
+        #: bounds", "The process bounds"), beside ``maximum_argument_load`` of each connection: a
+        #: call that alone is above it is answered Management ``PARSER_LIMIT_EXCEEDED`` before
+        #: any read, and one that fits alone but not beside the others waits, first come first
+        #: served, up to its connection's ``lease_stall_timeout``, then Management ``TIMEOUT``.
+        #: Default 1 GiB; 0 is no bound.
+        self.maximum_argument_load = 1024 * 1024 * 1024
+        #: Bytes of argument load its connections' calls in progress hold now; kept by the
+        #: connections.
+        self.argument_load = 0
+        #: Calls their connection admitted that wait for :attr:`maximum_argument_load`, first
+        #: come first served across the connections; kept by the connections.
+        self.argument_waiting: deque[Any] = deque()
 
     # ---- authentication and encryption providers ------------------------------------------
 

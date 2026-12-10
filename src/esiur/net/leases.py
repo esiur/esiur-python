@@ -51,6 +51,8 @@ from esiur.data.widths import UInt64
 from .packets import EpPacket, EpPacketNotification, EpPacketReply, EpPacketRequest
 
 if TYPE_CHECKING:
+    from esiur.resource import Warehouse
+
     from .connection import EpConnection
 
 logger = logging.getLogger("esiur.net")
@@ -392,14 +394,22 @@ class TensorLease:
 
 
 class LeaseAdmission:
-    """Argument bytes admitted against ``maximum_argument_load`` (docs/tensor-arguments.md,
-    "Node", step 4). They stay admitted until the call ends, when :meth:`release` is called."""
+    """Argument bytes admitted against ``maximum_argument_load`` of the connection and of the
+    process (docs/tensor-arguments.md, "Node", step 4). They stay admitted until the call ends,
+    when :meth:`release` is called."""
 
-    __slots__ = ("_owner", "_released", "_session", "bytes")
+    __slots__ = ("_owner", "_process", "_released", "_session", "bytes")
 
-    def __init__(self, owner: ConnectionLeases, session: _LeaseSession, size: int) -> None:
+    def __init__(
+        self,
+        owner: ConnectionLeases,
+        session: _LeaseSession,
+        size: int,
+        process: Warehouse | None = None,
+    ) -> None:
         self._owner = owner
         self._session = session
+        self._process = process
         self._released = False
         #: The bytes admitted.
         self.bytes = size
@@ -409,14 +419,22 @@ class LeaseAdmission:
         if self._released:
             return
         self._released = True
-        self._owner._give_back(self._session, self.bytes)
+        self._owner._give_back(self._session, self.bytes, self._process)
 
 
 @dataclass(eq=False)
 class _WaitingAdmission:
+    """A call waiting for its argument load to be admitted, by its connection and then by the
+    process."""
+
     bytes: int
     future: asyncio.Future[LeaseAdmission]
+    #: The tables of the connection the call arrived on, and its session then.
+    owner: ConnectionLeases
+    session: _LeaseSession
     timer: asyncio.TimerHandle | None = None
+    #: Admitted by its connection, and counted there.
+    counted: bool = False
 
 
 class ConnectionLeases:
@@ -448,7 +466,10 @@ class ConnectionLeases:
         self._window: asyncio.Semaphore | None = None
         self._window_outstanding = 0
         self._admitted_argument_bytes = 0
+        #: Calls waiting for this connection's bound, first come first served.
         self._admissions: deque[_WaitingAdmission] = deque()
+        #: Argument bytes of this session that the process counts.
+        self._process_argument_bytes = 0
 
     # ---- what tests and diagnostics read ----------------------------------------------------
 
@@ -481,6 +502,13 @@ class ConnectionLeases:
     def admitted_argument_load(self) -> int:
         """Argument bytes admitted for the calls in progress."""
         return self._admitted_argument_bytes
+
+    @property
+    def process_argument_load(self) -> int:
+        """Argument bytes the process has admitted for the calls in progress, on every
+        connection of the warehouse; 0 for a connection with no warehouse."""
+        warehouse = self.connection.warehouse
+        return warehouse.argument_load if warehouse is not None else 0
 
     def owns_lease(self, lease_id: int) -> bool:
         """Whether ``lease_id`` is a live lease this side owns."""
@@ -1408,11 +1436,14 @@ class ConnectionLeases:
     # ---- holder: loading the leased values of a call ----------------------------------------
 
     def admit_arguments(self, size: int) -> asyncio.Future[LeaseAdmission]:
-        """Admit argument bytes against ``maximum_argument_load`` (docs/tensor-arguments.md,
-        "Node", step 4): more than the bound alone fails with the Management error
-        ``PARSER_LIMIT_EXCEEDED`` at once; bytes that fit alone but not beside the calls in
-        progress wait, first come first served, and a wait longer than
-        ``lease_stall_timeout`` fails with the Management error ``TIMEOUT``."""
+        """Admit argument bytes against ``maximum_argument_load`` of the connection and of the
+        process, the warehouse's (docs/tensor-arguments.md, "Node", step 4, and "Limits and
+        memory bounds", "The process bounds"): more than either bound alone fails with the
+        Management error ``PARSER_LIMIT_EXCEEDED`` at once; bytes that fit alone but not beside
+        the calls in progress wait, first come first served, for the connection and then for
+        the process, and a wait longer than ``lease_stall_timeout`` in all fails with the
+        Management error ``TIMEOUT``. While a call waits for the process it counts against its
+        connection. A connection with no warehouse has no process bound."""
         maximum = self.connection.maximum_argument_load
         if maximum > 0 and size > maximum:
             return _failed(
@@ -1423,24 +1454,32 @@ class ConnectionLeases:
                     f"maximumArgumentLoad ({maximum}).",
                 )
             )
+        process_maximum = self._process_argument_bound()
+        if process_maximum > 0 and size > process_maximum:
+            return _failed(
+                AsyncException(
+                    ErrorType.MANAGEMENT,
+                    ExceptionCode.PARSER_LIMIT_EXCEEDED,
+                    f"The leased arguments of the call are {size} bytes, above "
+                    f"maximumArgumentLoad of this process ({process_maximum}).",
+                )
+            )
         if self._session.ended:
             return _failed(_transfer_failed("The connection has closed."))
-        if not self._admissions and (
-            maximum <= 0 or self._admitted_argument_bytes + size <= maximum
-        ):
-            return _resolved(self._grant(size))
 
         loop = asyncio.get_running_loop()
-        entry = _WaitingAdmission(size, loop.create_future())
+        entry = _WaitingAdmission(size, loop.create_future(), self, self._session)
+        self._admissions.append(entry)
+        self._admit_waiting()
+        if entry.future.done():
+            return entry.future
+
         stall = self.connection.lease_stall_timeout
         if stall and stall > 0:
 
             def expired() -> None:
                 entry.timer = None
-                if entry not in self._admissions:
-                    return
-                self._admissions.remove(entry)
-                if not entry.future.done():
+                if self._stop_waiting(entry) and not entry.future.done():
                     entry.future.set_exception(
                         AsyncException(
                             ErrorType.MANAGEMENT,
@@ -1449,47 +1488,106 @@ class ConnectionLeases:
                             "argument load.",
                         )
                     )
-                self._admit_waiting()
 
             entry.timer = loop.call_later(stall, expired)
-        self._admissions.append(entry)
         return entry.future
 
-    def _grant(self, size: int) -> LeaseAdmission:
-        self._admitted_argument_bytes += size
-        return LeaseAdmission(self, self._session, size)
+    def _process_argument_bound(self) -> int:
+        """The process bound on argument loads; 0 is none."""
+        warehouse = self.connection.warehouse
+        return warehouse.maximum_argument_load if warehouse is not None else 0
 
-    def _give_back(self, session: _LeaseSession, size: int) -> None:
-        if session is not self._session:
-            return
-        self._admitted_argument_bytes = max(0, self._admitted_argument_bytes - size)
+    def _stop_waiting(self, entry: _WaitingAdmission) -> bool:
+        """Take a call out of the queue it waits in, and give back what its connection counted
+        for it; ``False`` when it no longer waits."""
+        warehouse = self.connection.warehouse
+        if entry in self._admissions:
+            self._admissions.remove(entry)
+        elif warehouse is not None and entry in warehouse.argument_waiting:
+            warehouse.argument_waiting.remove(entry)
+        else:
+            return False
+        if entry.timer is not None:
+            entry.timer.cancel()
+            entry.timer = None
+        self._uncount(entry)
+        # Whoever waited behind it may fit now, here and in the process.
         self._admit_waiting()
+        if warehouse is not None:
+            _admit_process_waiting(warehouse)
+        return True
+
+    def _uncount(self, entry: _WaitingAdmission) -> None:
+        """Give back what this connection counted for a call that leaves its wait."""
+        if entry.counted and entry.session is self._session:
+            self._admitted_argument_bytes = max(0, self._admitted_argument_bytes - entry.bytes)
+        entry.counted = False
 
     def _admit_waiting(self) -> None:
+        """Admit the calls at the head of this connection's queue, and pass them on to the
+        process."""
         maximum = self.connection.maximum_argument_load
+        warehouse = self.connection.warehouse
+        passed = False
         while self._admissions:
             entry = self._admissions[0]
             if entry.future.done():  # given up while it waited
                 self._admissions.popleft()
                 if entry.timer is not None:
                     entry.timer.cancel()
+                    entry.timer = None
                 continue
             if maximum > 0 and self._admitted_argument_bytes + entry.bytes > maximum:
-                return
+                break
             self._admissions.popleft()
-            if entry.timer is not None:
-                entry.timer.cancel()
-            entry.future.set_result(self._grant(entry.bytes))
+            self._admitted_argument_bytes += entry.bytes
+            entry.counted = True
+            if warehouse is not None:
+                warehouse.argument_waiting.append(entry)
+                passed = True
+            else:
+                self._grant(entry, None)
+        if passed and warehouse is not None:
+            _admit_process_waiting(warehouse)
+
+    def _grant(self, entry: _WaitingAdmission, warehouse: Warehouse | None) -> None:
+        """The call is admitted by its connection, and by the process when there is one."""
+        if entry.timer is not None:
+            entry.timer.cancel()
+            entry.timer = None
+        if warehouse is not None:
+            self._process_argument_bytes += entry.bytes
+        entry.future.set_result(LeaseAdmission(self, entry.session, entry.bytes, warehouse))
+
+    def _give_back(
+        self, session: _LeaseSession, size: int, warehouse: Warehouse | None = None
+    ) -> None:
+        # A session that closed gave back all it counted, here and in the process.
+        if session is not self._session:
+            return
+        self._admitted_argument_bytes = max(0, self._admitted_argument_bytes - size)
+        if warehouse is not None:
+            self._process_argument_bytes = max(0, self._process_argument_bytes - size)
+            warehouse.argument_load = max(0, warehouse.argument_load - size)
+        self._admit_waiting()
+        if warehouse is not None:
+            _admit_process_waiting(warehouse)
 
     def _withdraw_admission(self, waiting: asyncio.Future[LeaseAdmission]) -> None:
-        """The call that waited no longer wants its admission: the next in line may fit."""
-        for entry in self._admissions:
-            if entry.future is waiting:
-                self._admissions.remove(entry)
-                if entry.timer is not None:
-                    entry.timer.cancel()
-                break
+        """The call that waited no longer wants its admission: the next in line may fit, here
+        and in the process."""
+        warehouse = self.connection.warehouse
+        queues: list[deque[_WaitingAdmission]] = [self._admissions]
+        if warehouse is not None:
+            queues.append(warehouse.argument_waiting)
+        for queue in queues:
+            for entry in queue:
+                if entry.future is waiting:
+                    self._stop_waiting(entry)
+                    return
         self._admit_waiting()
+        if warehouse is not None:
+            _admit_process_waiting(warehouse)
 
     async def load_arguments(
         self, handles: Sequence[TensorLease], extra_bytes: int = 0
@@ -1625,13 +1723,56 @@ class ConnectionLeases:
         self._held.clear()
         self._window_outstanding = 0
 
+        # The calls of the session leave both counts: those that wait, here or for the process,
+        # fail; what the process counted for those in progress is given back.
+        warehouse = self.connection.warehouse
         admissions, self._admissions = list(self._admissions), deque()
+        if warehouse is not None:
+            mine = [entry for entry in warehouse.argument_waiting if entry.owner is self]
+            for entry in mine:
+                warehouse.argument_waiting.remove(entry)
+            admissions += mine
         for entry in admissions:
             if entry.timer is not None:
                 entry.timer.cancel()
+                entry.timer = None
+            entry.counted = False
             if not entry.future.done():
                 entry.future.set_exception(closed)
         self._admitted_argument_bytes = 0
+        if warehouse is not None:
+            warehouse.argument_load = max(
+                0, warehouse.argument_load - self._process_argument_bytes
+            )
+            self._process_argument_bytes = 0
+            _admit_process_waiting(warehouse)
+
+
+def _admit_process_waiting(warehouse: Warehouse) -> None:
+    """Admit the calls at the head of the process queue (docs/tensor-arguments.md, "Limits and
+    memory bounds", "The process bounds"): first come first served across the connections of a
+    warehouse, in the order their connections admitted them; no call passes the one at the
+    head."""
+    maximum = warehouse.maximum_argument_load
+    waiting = warehouse.argument_waiting
+    freed: list[ConnectionLeases] = []
+    while waiting:
+        entry: _WaitingAdmission = waiting[0]
+        if entry.future.done():  # given up while it waited for the process
+            waiting.popleft()
+            if entry.timer is not None:
+                entry.timer.cancel()
+                entry.timer = None
+            entry.owner._uncount(entry)
+            freed.append(entry.owner)
+            continue
+        if maximum > 0 and warehouse.argument_load + entry.bytes > maximum:
+            break
+        waiting.popleft()
+        warehouse.argument_load += entry.bytes
+        entry.owner._grant(entry, warehouse)
+    for owner in freed:
+        owner._admit_waiting()
 
 
 def _current_task() -> asyncio.Task[Any] | None:

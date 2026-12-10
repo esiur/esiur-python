@@ -633,6 +633,83 @@ async def test_lease_ended_from_the_holder_releases_the_owners_lease() -> None:
     await closed(client)
 
 
+async def test_lease_ended_from_the_holder_ends_an_argument_lease_with_a_read_waiting() -> None:
+    # docs/tensor-arguments.md, "Notification: LeaseEnded" (review-follow-ups.md, item 7): the
+    # owner ends the lease whatever it is; reads of it that wait at the owner and reads that
+    # arrive later are answered LeaseNotFound; the call it belongs to goes on.
+    client, server = await pair()
+    client.send_bound = 1024
+    fake = Unsent(client)
+    tensor = counting((8, 8))
+    call = object()
+    lease_id = client.leases.register_owned_lease(tensor, call=call)
+    other_id = client.leases.register_owned_lease(counting((2,)), call=call)
+
+    fake.unsent = 1000
+    waiting = read_raw(server, lease_id, (0, 0), (8, 8))
+    await eventually(lambda: client.leases.waiting_reads == 1, "the read to wait")
+    server.send(
+        EpPacket.compose_notification(
+            EpPacketNotification.LEASE_ENDED, compose_lease_ended([lease_id], None)
+        )
+    )
+    await eventually(lambda: not client.leases.owns_lease(lease_id), "the end")
+    fake.unsent = 0
+    error = await failure(waiting)
+    assert (error.type, error.code, error.message) == (
+        ErrorType.MANAGEMENT,
+        ExceptionCode.LEASE_NOT_FOUND,
+        f"Lease {lease_id} is not held on this connection.",
+    )
+    later = await failure(read_raw(server, lease_id, (0, 0), (1, 1)))
+    assert later.code == ExceptionCode.LEASE_NOT_FOUND
+    # The call goes on: its other lease is served, and it ends at its reply.
+    _, value = await read_raw(server, other_id, (0,), (2,))
+    assert floats(value) == [0, 1]
+    assert client.leases.end_call_leases(call) == [other_id]
+    assert client.leases.owned_count == 0
+    await closed(client)
+
+
+async def test_lease_ended_from_the_holder_while_it_reads_ends_the_lease() -> None:
+    client, server = await pair()
+    server.send_bound = 1024
+    fake = Unsent(server)
+    tensor = counting((8, 8))
+    lease_id = server.leases.register_owned_lease(tensor)
+    handle = hold(client, lease_id, tensor)
+
+    fake.unsent = 1000
+    load = handle.load()
+    await eventually(lambda: server.leases.waiting_reads > 0, "the reads to wait")
+    handle.release()  # sends LeaseEnded while its reads wait at the owner
+    await eventually(lambda: server.leases.owned_count == 0, "the end at the owner")
+    fake.unsent = 0
+    error = await failure(load)
+    assert error.code == ExceptionCode.TRANSFER_FAILED
+    later = await failure(read_raw(client, lease_id, (0, 0), (1, 1)))
+    assert later.code == ExceptionCode.LEASE_NOT_FOUND
+    # The reads that waited at the owner are answered LeaseNotFound, which the holder, having
+    # given up, drops.
+    await eventually(lambda: server.leases.waiting_reads == 0, "the waiting reads answered")
+    await closed(client)
+
+
+async def test_an_empty_region_of_a_lease_is_read_as_a_tensor_of_no_elements() -> None:
+    client, server = await pair()
+    lease_id = server.leases.register_owned_lease(counting((2, 3)))
+    for offset, size in (((0, 0), (0, 3)), ((2, 0), (0, 3)), ((1, 3), (1, 0))):
+        age, value = await read_raw(client, lease_id, offset, size)
+        tensor = as_tensor(value)
+        assert age == 0 and tensor is not None and tensor.shape == size
+        assert tensor.to_bytes() == b""
+    error = await failure(read_raw(client, lease_id, (3, 0), (0, 3)))
+    assert error.message == (
+        "Lease 1 is Tensor<Float32>[2,3] and has no region of size [0,3] at offset [3,0]."
+    )
+    await closed(client)
+
+
 async def test_a_handle_is_released_by_its_context() -> None:
     client, server = await pair()
     tensor = counting((2, 3))
@@ -1031,6 +1108,161 @@ async def test_waiting_admissions_fail_at_the_close() -> None:
     await eventually(lambda: server.leases.admitted_argument_load == 0, "the server")
 
 
+# ---- the process bound on argument loads ----------------------------------------------------------
+
+
+async def process_pair(
+    warehouse: Warehouse, **settings: Any
+) -> tuple[EpConnection, EpConnection]:
+    """A client and the server's end of its connection, the server bound to ``warehouse``."""
+    return await pair(server=EpConnection(warehouse=warehouse, **settings))
+
+
+async def test_a_call_above_the_process_bound_alone_is_refused_before_any_read() -> None:
+    warehouse = Warehouse()
+    warehouse.maximum_argument_load = 8192
+    client, server = await process_pair(warehouse, maximum_argument_load=32768)
+    error = await failure(server.leases.admit_arguments(16384))
+    assert (error.type, error.code, error.message) == (
+        ErrorType.MANAGEMENT,
+        ExceptionCode.PARSER_LIMIT_EXCEEDED,
+        (
+            "The leased arguments of the call are 16384 bytes, above maximumArgumentLoad of "
+            "this process (8192)."
+        ),
+    )
+    # Above both alone: the connection's message.
+    server.maximum_argument_load = 8192
+    error = await failure(server.leases.admit_arguments(16384))
+    assert error.message == (
+        "The leased arguments of the call are 16384 bytes, above maximumArgumentLoad (8192)."
+    )
+    assert (server.leases.admitted_argument_load, warehouse.argument_load) == (0, 0)
+    await closed(client)
+
+
+async def test_a_call_on_a_second_connection_waits_for_the_first_and_is_admitted_in_order() -> None:
+    warehouse = Warehouse()
+    warehouse.maximum_argument_load = 150
+    client_a, server_a = await process_pair(warehouse, lease_stall_timeout=0)
+    client_b, server_b = await process_pair(warehouse, lease_stall_timeout=0)
+
+    first = await server_a.leases.admit_arguments(100)
+    assert server_a.leases.process_argument_load == 100
+    assert server_b.leases.process_argument_load == 100
+    waiting = server_b.leases.admit_arguments(100)
+    later = server_a.leases.admit_arguments(10)  # behind the one waiting, though it would fit
+    await asyncio.sleep(0.02)
+    assert not waiting.done() and not later.done()
+    # While it waits for the process, a call counts against its connection.
+    assert server_b.leases.admitted_argument_load == 100
+    assert server_a.leases.admitted_argument_load == 110
+
+    first.release()
+    first.release()  # once
+    assert (await waiting).bytes == 100
+    assert (await later).bytes == 10
+    assert warehouse.argument_load == 110
+    (await waiting).release()
+    (await later).release()
+    assert warehouse.argument_load == 0
+    assert server_a.leases.admitted_argument_load == server_b.leases.admitted_argument_load == 0
+    await closed(client_a)
+    await closed(client_b)
+
+
+async def test_a_call_waiting_for_the_process_times_out_after_the_stall_timeout() -> None:
+    warehouse = Warehouse()
+    warehouse.maximum_argument_load = 16384
+    client_a, server_a = await process_pair(warehouse)
+    client_b, server_b = await process_pair(warehouse, lease_stall_timeout=0.1)
+    held = await server_a.leases.admit_arguments(8192)
+    error = await failure(server_b.leases.admit_arguments(12288))
+    assert (error.type, error.code, error.message) == (
+        ErrorType.MANAGEMENT,
+        ExceptionCode.TIMEOUT,
+        "The call waited 100 ms for 12288 bytes of argument load.",
+    )
+    # It left both counts, and the next call fits.
+    assert server_b.leases.admitted_argument_load == 0
+    assert warehouse.argument_load == 8192
+    assert (await server_b.leases.admit_arguments(8192)).bytes == 8192
+    held.release()
+    await closed(client_a)
+    await closed(client_b)
+
+
+async def test_a_call_that_gives_up_waiting_for_the_process_leaves_both_counts() -> None:
+    warehouse = Warehouse()
+    warehouse.maximum_argument_load = 100
+    client_a, server_a = await process_pair(warehouse, lease_stall_timeout=0)
+    client_b, server_b = await process_pair(warehouse, lease_stall_timeout=0)
+    first = await server_a.leases.admit_arguments(100)
+    tensor = counting((4,))
+    handle = hold(
+        server_b, client_b.leases.register_owned_lease(tensor, call=object()), tensor, "argument"
+    )
+    gave_up = asyncio.ensure_future(server_b.leases.load_arguments([handle]))
+    await eventually(lambda: server_b.leases.admitted_argument_load == 16, "the wait")
+    gave_up.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await gave_up
+    assert server_b.leases.admitted_argument_load == 0
+    later = server_b.leases.admit_arguments(50)
+    first.release()
+    assert (await later).bytes == 50
+    assert warehouse.argument_load == 50
+    await closed(client_a)
+    await closed(client_b)
+
+
+async def test_a_connection_that_closes_gives_back_what_the_process_counted_for_it() -> None:
+    warehouse = Warehouse()
+    warehouse.maximum_argument_load = 100
+    client_a, server_a = await process_pair(warehouse, lease_stall_timeout=0)
+    client_b, server_b = await process_pair(warehouse, lease_stall_timeout=0)
+    client_c, server_c = await process_pair(warehouse, lease_stall_timeout=0)
+    held = await server_a.leases.admit_arguments(60)
+    waiting_a = server_a.leases.admit_arguments(60)  # waits for the process
+    waiting_b = server_b.leases.admit_arguments(80)  # behind it
+    await asyncio.sleep(0.02)
+    assert not waiting_a.done() and not waiting_b.done()
+
+    client_a.close()
+    error = await failure(waiting_a)
+    assert (error.code, error.message) == (ExceptionCode.TRANSFER_FAILED, "Connection closed.")
+    # The calls of the closed connection left both counts: the one behind them is admitted.
+    assert (await waiting_b).bytes == 80
+    assert warehouse.argument_load == 80
+    held.release()  # of the closed session: given back already
+    assert warehouse.argument_load == 80
+    waiting_c = server_c.leases.admit_arguments(40)
+    await asyncio.sleep(0.02)
+    assert not waiting_c.done()
+    (await waiting_b).release()
+    assert (await waiting_c).bytes == 40
+    assert warehouse.argument_load == 40
+    await closed(client_b)
+    await closed(client_c)
+
+
+async def test_a_process_bound_of_0_is_no_bound_and_no_warehouse_is_no_process_bound() -> None:
+    warehouse = Warehouse()
+    warehouse.maximum_argument_load = 0
+    client, server = await process_pair(warehouse, maximum_argument_load=0)
+    big = await server.leases.admit_arguments(4 * 1024 * 1024 * 1024)
+    assert warehouse.argument_load == 4 * 1024 * 1024 * 1024
+    big.release()
+    assert warehouse.argument_load == 0
+    await closed(client)
+
+    client, server = await pair(server=EpConnection(maximum_argument_load=0))
+    assert server.warehouse is None
+    assert (await server.leases.admit_arguments(4 * 1024 * 1024 * 1024)).bytes > 0
+    assert server.leases.process_argument_load == 0
+    await closed(client)
+
+
 # ---- settings -----------------------------------------------------------------------------------
 
 
@@ -1047,7 +1279,10 @@ def test_the_settings_have_the_defaults_of_the_document() -> None:
     assert connection.lease_stall_timeout == 30.0
     assert connection.inline_tensor_limit == 0
     assert connection.send_bound == 16 * 1024 * 1024
-    assert Warehouse().maximum_leased_bytes == 0
+    # The process bounds: 1 GiB each (docs/review-follow-ups.md, item 3); the bound on result
+    # leases was 0, unset, until then.
+    assert Warehouse().maximum_leased_bytes == 1024 * 1024 * 1024
+    assert Warehouse().maximum_argument_load == 1024 * 1024 * 1024
 
     configured = EpConnection(
         inline_tensor_limit=1000, maximum_leases=3, lease_idle_timeout=5, lease_stall_timeout=7

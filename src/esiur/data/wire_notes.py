@@ -140,10 +140,38 @@ def wire_field_note(record: Any, name: str) -> WireFieldNote | None:
     return note
 
 
+# ---- the fields of the records the parser decoded ---------------------------------------------
+#
+# A received value is walked for a well-known record at any depth, through the fields of a record
+# too (docs/tensor-quantized.md, "A record inside another value"). A decoded record is an
+# instance of a registered class, which does not say which of its attributes are fields, so the
+# record parser notes the field names of each class it builds, in the order of the bytes.
+
+_RECORD_FIELDS: dict[type, tuple[str, ...]] = {}
+
+
+def note_record_fields(cls: type, names: tuple[str, ...]) -> None:
+    """Note the fields of a record class the parser decoded (internal: the record parser calls
+    it). A class decoded under two definitions keeps the fields of both."""
+    known = _RECORD_FIELDS.get(cls)
+    if known is None:
+        _RECORD_FIELDS[cls] = names
+    elif known is not names and known != names:
+        _RECORD_FIELDS[cls] = known + tuple(name for name in names if name not in known)
+
+
+def record_fields_of(cls: type) -> tuple[str, ...] | None:
+    """The field names of a record class the parser has decoded, or ``None`` for a class it has
+    never decoded as a record."""
+    return _RECORD_FIELDS.get(cls)
+
+
 __all__ = [
     "WireFieldNote",
     "arrived_outside_integer_declaration",
     "copy_wire_notes",
+    "note_record_fields",
     "note_wire_field",
+    "record_fields_of",
     "wire_field_note",
 ]

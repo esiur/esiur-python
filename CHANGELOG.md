@@ -37,8 +37,8 @@
 - **Settings**, keyword arguments and attributes of the connection: `maximum_argument_load`,
   `maximum_result_load` and `maximum_leased_bytes` (256 MiB each), `maximum_leases` (1024),
   `lease_idle_timeout` (60 s), `maximum_pending_lease_reads` (64), `lease_copies` (`"results"`),
-  `lease_read_window` (4) and `lease_stall_timeout` (30 s); `Warehouse.maximum_leased_bytes` (0)
-  bounds the process. 0 is no bound, or never for a timeout. `inline_tensor_limit` is a setting of
+  `lease_read_window` (4) and `lease_stall_timeout` (30 s); `Warehouse.maximum_leased_bytes`
+  (1 GiB) bounds the process. 0 is no bound, or never for a timeout. `inline_tensor_limit` is a setting of
   every connection; a server's value is the default of its connections, and a client sets its own.
 - **`lease_copies` has three values**, `"none"`, `"results"` (the default) and `"all"`, also
   `esiur.net.LeaseCopies.NONE`, `RESULTS` and `ALL`. A leased result is copied when it is
@@ -94,7 +94,7 @@
   without its tail. A record built in code is judged by value: `4.0` is the integer 4 and a
   `bool` never passes. A `None` `Packing` or `Width` is not taken as 0, and the composer writes a
   decoded field that does not pass as it was received, so a relay forwards it unchanged. The
-  fixture has 1197 entries.
+  fixture had 1197 entries then.
 - **Validation at the member boundary.** `validate()` checks the shapes and element types of the
   fields, never the elements, and raises `QuantizedTensorError` (a `TensorDeclarationError`) with
   the rule's message. It runs on a top-level record when a property is set, an event is emitted or
@@ -183,6 +183,34 @@
   the error, cancels an `async` function (which sees `asyncio.CancelledError`) and drops a late
   result, with no lease. A plain function blocks the event loop and runs to its end. There is no
   default, and a call without a deadline has the bytes it had.
+- **A `QuantizedTensor` inside another value is checked on receipt** (`docs/review-follow-ups.md`
+  of esiur-ts, the follow-ups of 2026-12-10), breaking for earlier 4.0 previews, which accepted
+  it. A record in a list, a map value, a tuple or a field of another record, at any depth, is
+  validated with the rules and messages of a top-level one: an argument or a written property is
+  answered Execution `RuntimeException`, a reply fails locally, an attach fails, and a
+  `PropertyModified` or an event is dropped. The first invalid record in the order of the bytes
+  gives the message; map keys are not walked and a record is not walked into. Sending is
+  unchanged (the top level only). The record parser notes each well-known record it decodes
+  (`esiur.data.wellknown.well_known_records_decoded()`), and a message in which it decoded none
+  is not walked; `validate_quantized_deep(value)` in `esiur.data.quantized` is the walk. The
+  fixture gains three entries in `quantizedRejects` (32, and 1200 in all), and `nested-in-list`
+  now carries the message.
+- **A process bound on argument loads.** `Warehouse.maximum_argument_load`, 1 GiB by default,
+  bounds the leased arguments being loaded or held by the calls in progress on every connection
+  of a warehouse, beside `maximum_argument_load` of each connection: a call above it alone is
+  answered Management `PARSER_LIMIT_EXCEEDED` before any read (``The leased arguments of the call
+  are 16384 bytes, above maximumArgumentLoad of this process (8192).``), and one that fits alone
+  but not beside the others waits, after its connection admitted it and counted against it, in
+  one first-come-first-served queue of the warehouse, and is answered Management `TIMEOUT` after
+  its connection's `lease_stall_timeout`. A connection that closes gives back what both counted
+  for it. `Warehouse.argument_load` and `connection.leases.process_argument_load` read the count.
+  `Warehouse.maximum_leased_bytes` is 1 GiB by default too; it was 0 (unset). 0 is still no
+  bound, and a connection with no warehouse has no process bound.
+- **Stated and tested, with no change of behaviour.** A region may be empty: a read of one
+  answers `[Age, Value]` with a tensor of no elements, and a write of one is a write, which
+  checks `Base`, takes a revision and is notified with a tensor of no elements. `LeaseEnded` from
+  a holder ends an argument lease, or a lease the holder is still reading: waiting and later
+  reads are answered `LEASE_NOT_FOUND`, and the call goes on.
 
 ## 0.2.0b1
 

@@ -168,6 +168,29 @@ def refuse_well_known_registration(type_id: int | None, name: str) -> None:
         raise ValueError(f"TypeDef name {name} is reserved for a well-known definition.")
 
 
+# ---- the note of a decoded well-known record ------------------------------------------------
+#
+# A well-known record is validated wherever it is decoded, at any depth of a received value
+# (docs/tensor-quantized.md, "Validation"). The record parser counts each one it decodes, and a
+# receiver that reads the count before and after it decodes a message knows whether the message
+# held one: only then does it walk the value. Two messages decoded at the same time (in two
+# threads) can each see the other's record, which costs a walk and never misses a record.
+
+_decoded_records = 0
+
+
+def note_well_known_record() -> None:
+    """Note that the parser decoded a well-known record (internal: the record parser calls it)."""
+    global _decoded_records
+    _decoded_records += 1
+
+
+def well_known_records_decoded() -> int:
+    """The number of well-known records the parser has decoded so far in this process. A
+    message whose decoding left it unchanged holds none."""
+    return _decoded_records
+
+
 def well_known_ids() -> tuple[int, ...]:
     """The ids of every built-in definition."""
     return tuple(_DEFINITIONS)
@@ -188,4 +211,5 @@ __all__ = [
     "well_known_definition_of",
     "well_known_ids",
     "well_known_info",
+    "well_known_records_decoded",
 ]

@@ -42,6 +42,7 @@ from esiur.data import (
 )
 from esiur.data.leases import (
     compose_call_request,
+    compose_lease_ended,
     compose_leased_reply,
     read_call_request,
     read_leased_reply,
@@ -175,6 +176,10 @@ class Model(Resource):
         self.region_reads: list[Any] = []
         #: Calls wait for it while set.
         self.gate: asyncio.Event | None = None
+        #: The node's end of the connection, for a function that sends on it.
+        self.server: EpConnection | None = None
+        #: What ``end_own_lease`` waits for before it sends ``LeaseEnded``.
+        self.before_end: Callable[[], bool] = lambda: True
 
     async def _wait(self) -> None:
         if self.gate is not None:
@@ -212,6 +217,30 @@ class Model(Resource):
         self.region_reads.append(region)
         first, second = floats(region)
         return first + second
+
+    @function(t.f64, [t.tensor(t.f32)])
+    async def end_own_lease(self, x: TensorLease) -> float:
+        """Sends ``LeaseEnded`` for its own argument lease while a read of it waits at the
+        caller, then reads it again; what the two reads met is in ``received``, and the call
+        goes on to its result."""
+        self.calls += 1
+        assert self.server is not None
+        reading = asyncio.ensure_future(x.get_region((0, 0), (1, 1)))
+        while not self.before_end():
+            await asyncio.sleep(0.005)
+        self.server.send(
+            EpPacket.compose_notification(
+                EpPacketNotification.LEASE_ENDED, compose_lease_ended([x.lease_id], None)
+            )
+        )
+        met: list[Any] = []
+        for read in (reading, asyncio.ensure_future(x.get_region((0, 0), (1, 1)))):
+            try:
+                met.append(await read)
+            except AsyncException as error:
+                met.append((error.code, error.message))
+        self.received.append(met)
+        return 42.0
 
     @function(t.tensor(t.f32), [t.tensor(t.f32)])
     def pass_back(self, x: TensorLease) -> TensorLease:
@@ -1175,6 +1204,91 @@ async def test_a_call_that_waits_longer_than_the_stall_timeout_is_answered_timeo
         release()
         assert await first == triangle(64 * 64)
         assert node.client.leases.owned_count == 0
+    finally:
+        await node.close()
+
+
+async def test_the_process_bound_on_argument_loads_refuses_one_call_and_queues_across_connections() -> (
+    None
+):
+    # WarehouseConfiguration.MaximumArgumentLoad (docs/tensor-arguments.md, "The process
+    # bounds"): the warehouse's maximum_argument_load, over every connection of the warehouse.
+    node = await Node.start(client={"inline_tensor_limit": 1024})
+    try:
+        node.warehouse.maximum_argument_load = 8 * 1024
+        start = len(node.server_socket.sent)
+        error = await failure(node.remote.sum(counting((64, 64))))
+        assert (error.type, error.code, error.message) == (
+            ErrorType.MANAGEMENT,
+            ExceptionCode.PARSER_LIMIT_EXCEEDED,
+            (
+                "The leased arguments of the call are 16384 bytes, above maximumArgumentLoad "
+                "of this process (8192)."
+            ),
+        )
+        assert reads_sent(node.server_socket, start) == 0
+
+        # A call on a second connection waits for the first one's load, then runs.
+        node.warehouse.maximum_argument_load = 24 * 1024
+        other = EpConnection(registry=REGISTRY, inline_tensor_limit=1024)
+        other_server = await node.serve(client=other)
+        release = gate(node.model)
+        first = node.remote.sum(counting((64, 64)))  # 16 KiB, admitted, held by the gate
+        await eventually(lambda: node.model.calls == 1, "the first call to run")
+        second = other.invoke(node.instance_id, node.index("sum"), counting((48, 64)))  # 12 KiB
+        await eventually(
+            lambda: other_server.leases.admitted_argument_load == 12 * 1024, "the second to wait"
+        )
+        await asyncio.sleep(0.05)
+        assert node.model.calls == 1
+        assert other_server.leases.process_argument_load == 16 * 1024
+        release()
+        assert await first == triangle(64 * 64)
+        assert await second == triangle(48 * 64)
+        await eventually(lambda: node.warehouse.argument_load == 0, "the process count")
+
+        # One that waits longer than its connection's stall timeout is answered Timeout.
+        other_server.lease_stall_timeout = 0.1
+        release = gate(node.model)
+        first = node.remote.sum(counting((64, 64)))
+        await eventually(lambda: node.model.calls == 3, "the third call to run")
+        error = await failure(other.invoke(node.instance_id, node.index("sum"), counting((48, 64))))
+        assert (error.type, error.code, error.message) == (
+            ErrorType.MANAGEMENT,
+            ExceptionCode.TIMEOUT,
+            "The call waited 100 ms for 12288 bytes of argument load.",
+        )
+        assert other_server.leases.admitted_argument_load == 0
+        release()
+        assert await first == triangle(64 * 64)
+    finally:
+        await node.close()
+
+
+async def test_lease_ended_from_the_node_for_an_argument_lease_answers_its_reads_and_the_call_goes_on() -> (
+    None
+):
+    # docs/tensor-arguments.md, "Notification: LeaseEnded" (review-follow-ups.md, item 7): the
+    # caller ends the lease; the read that waited behind its guard and a later one are answered
+    # LeaseNotFound, which fails each read at the node with TransferFailed; the call completes.
+    node = await Node.start(client={"inline_tensor_limit": 1024})
+    try:
+        node.model.server = node.server
+        node.client.send_bound = 1024
+        fake = Unsent(node.client)
+        fake.unsent = 1000
+        node.model.before_end = lambda: node.client.leases.waiting_reads == 1
+        start = len(node.server_socket.sent)
+        call = node.remote.end_own_lease(counting((64, 64)))
+        await eventually(lambda: node.client.leases.owned_count == 0, "the caller to end the lease")
+        fake.unsent = 0
+        assert await call == 42.0
+        ((first_code, first), (second_code, second)) = node.model.received[0]
+        assert (first_code, second_code) == (ExceptionCode.TRANSFER_FAILED,) * 2
+        # Each read was answered LeaseNotFound at the caller.
+        assert first == second == "Lease 2 could not be read: Lease 2 is not held on this connection."
+        # Both reads went to the caller, which answered them.
+        assert reads_sent(node.server_socket, start) == 2
     finally:
         await node.close()
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import array
 import base64
+import dataclasses
 import datetime as dt
 import importlib.util
 import json
@@ -47,6 +48,8 @@ from esiur.data import (
     TruTypeDef,
     TypedList,
     TypedMap,
+    TypedTuple,
+    TypeRegistry,
     UInt64,
     as_tensor,
     compose,
@@ -65,10 +68,15 @@ from esiur.data import (
     signature_of,
     t,
 )
+from esiur.data.quantized import (
+    validate_quantized_deep,
+    validate_quantized_received,
+    validate_quantized_value,
+)
 from esiur.data.tensor import dtype_name
 from esiur.data.tru import TENSOR_ELEMENTS
 from esiur.data.typedefinfo import TypeDefInfo, TypeDefKind
-from esiur.data.wellknown import well_known_by_id, well_known_info
+from esiur.data.wellknown import well_known_by_id, well_known_info, well_known_records_decoded
 from esiur.net.hosting import notification_values, region_values
 from esiur.net.packets import EpPacket, EpPacketMethod, EpPacketNotification
 from esiur.resource import ResourceCursor
@@ -173,7 +181,7 @@ def same_ragged(value: Any, expected: RaggedTensor, mapping: str) -> None:
 def test_the_fixture_is_the_one_this_library_speaks() -> None:
     assert FIXTURE["fixtureVersion"] == 1
     assert FIXTURE["protocolVersion"] == 2
-    assert sum(len(v) for v in FIXTURE.values() if isinstance(v, list)) == 1197
+    assert sum(len(v) for v in FIXTURE.values() if isinstance(v, list)) == 1200
     # The element types of the fixture are those of this library.
     assert set(ELEMENTS) == {entry["element"] for entry in FIXTURE["tensors"]}
     assert len(ELEMENTS) == ELEMENT_COUNT
@@ -801,6 +809,13 @@ def test_the_fixture_covers_the_quantized_sections() -> None:
         assert any(re.search(pattern, message) for message in messages), pattern
     kinds = {d["kind"] for d in FIXTURE["quantizedRejects"]}
     assert kinds == {"record", "nested", "reference"}
+    assert len(FIXTURE["quantizedRejects"]) == 32
+    assert [d["container"] for d in FIXTURE["quantizedRejects"] if d["kind"] == "nested"] == [
+        "list",
+        "map",
+        "tuple",
+        "record",
+    ]
     assert any(d["hex"] == "4602ffffffffffffff" for d in FIXTURE["quantizedRejects"])
     assert {d["kind"] for d in FIXTURE["wellKnown"]} == {
         "definition",
@@ -938,6 +953,26 @@ def test_quantized_accepts(entry: dict[str, Any]) -> None:
         value.validate()
 
 
+def nested_record_types(records: list[dict[str, Any]]) -> tuple[TypeRegistry, Any]:
+    """The registry of the record types a ``nested`` entry needs besides the built-in one, in
+    the form of the lease sections, and the class of the last of them."""
+    types = TypeRegistry()
+    cls: Any = None
+    for record in records:
+        names = [field["name"] for field in record["fields"]]
+        cls = dataclasses.make_dataclass(record["name"], [(name, Any, None) for name in names])
+        types.register_record(
+            cls,
+            [
+                (field["name"], Tru.parse(bytes.fromhex(field["type"]))[0])
+                for field in record["fields"]
+            ],
+            name=record["name"],
+            id=int(record["typeDefId"]),
+        )
+    return types, cls
+
+
 @pytest.mark.parametrize("entry", named("quantizedRejects"))
 def test_quantized_rejects(entry: dict[str, Any], mapping: str) -> None:
     kind = entry["kind"]
@@ -949,14 +984,50 @@ def test_quantized_rejects(entry: dict[str, Any], mapping: str) -> None:
 
     record = quantized_record(entry["fields"], mapping)
     if kind == "nested":
-        # A record inside a list is checked by no member boundary: it travels and decodes.
-        assert entry["message"] is None
-        assert compose([record]).hex() == entry["hex"]
-        read = parse(bytes.fromhex(entry["hex"]))
-        assert isinstance(read, list) and len(read) == 1
-        assert describe_quantized(read[0], mapping) == entry["fields"]
-        with pytest.raises(QuantizedTensorError):
-            read[0].validate()
+        # The record inside another value: this library composes the bytes, and reads them back.
+        container = entry["container"]
+        types, outer_class = nested_record_types(entry["records"])
+        assert [r["name"] for r in entry["records"]] == (
+            ["LeasedOuter"] if container == "record" else []
+        )
+        value: Any = {
+            "list": lambda: [record],
+            "map": lambda: {"k": record},
+            "tuple": lambda: TypedTuple((t.string, t.quantized_tensor), ("a", record)),
+            "record": lambda: outer_class(record, "x"),
+        }[container]()
+        assert compose(value, types=types).hex() == entry["hex"]
+
+        decoded_before = well_known_records_decoded()
+        read = parse(bytes.fromhex(entry["hex"]), types=types)
+        # The parser's note, which is what makes a receiver walk the value.
+        assert well_known_records_decoded() == decoded_before + 1
+        inner = {
+            "list": lambda: read[0],
+            "map": lambda: read["k"],
+            "tuple": lambda: read[1],
+            "record": lambda: read.inner,
+        }[container]()
+        assert describe_quantized(inner, mapping) == entry["fields"]
+
+        # A sender checks the top level only; a receiver every record in the value.
+        outcomes = entry["outcomes"]
+        assert (outcomes["send"], outcomes["returnValue"]) == ("notChecked", "notChecked")
+        validate_quantized_value(value)
+        validate_quantized_value(read)
+        for refused_by in (
+            lambda: validate_quantized_deep(read),
+            lambda: validate_quantized_received(read, True),
+        ):
+            with pytest.raises(QuantizedTensorError) as refused:
+                refused_by()
+            assert str(refused.value) == entry["message"]
+        validate_quantized_received(read, False)
+        for boundary in ("argument", "writtenProperty", "reply", "streamItem"):
+            assert outcomes[boundary]["errorType"] == "Exception"
+            assert outcomes[boundary]["code"] == ExceptionCode.RUNTIME_EXCEPTION
+        assert outcomes["reply"]["local"] is True
+        assert (outcomes["attachReply"], outcomes["notification"]) == ("attachFails", "dropped")
         return
 
     assert kind == "record"

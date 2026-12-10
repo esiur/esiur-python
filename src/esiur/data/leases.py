@@ -48,6 +48,7 @@ from .tensor import Tensor, as_tensor, describe_missing_region
 from .tensor_head import TensorHead
 from .tru import TruComposite, TruIdentifier
 from .typed import TypedList, t
+from .wellknown import well_known_records_decoded
 from .widths import UInt16, UInt32, UInt64
 
 #: The low bit of the lease ids a side allocates ("Lease ids"): 0 for the side that opened the
@@ -179,6 +180,9 @@ class CallRequestRead:
     leases: list[LeaseRef]
     #: ``Deadline``: the milliseconds from the arrival of the request; ``None`` for none.
     deadline: int | None = None
+    #: The parser's note: it decoded a well-known record while the request was read, so the
+    #: arguments may hold one at any depth (docs/tensor-quantized.md, "Validation").
+    well_known: bool = False
 
 
 @dataclass(slots=True)
@@ -189,6 +193,8 @@ class LeasedReplyRead:
     value: Any
     #: The leased values in the order of their heads in the bytes; at least one.
     leases: list[LeaseRef]
+    #: The parser's note: it decoded a well-known record while the reply was read.
+    well_known: bool = False
 
 
 def call_target_count(request: int) -> int:
@@ -448,6 +454,7 @@ def read_call_request(
     be among them). Both are parse errors; a :class:`~esiur.data.ParserLimitError` is an inline
     value above a limit."""
     lim = _limits(types, limits)
+    decoded_before = well_known_records_decoded()
     items = _list_items(data, offset, lim)
     if len(items) < target_count + 2:
         raise CallValueError(LeaseErrors.call_items(len(items), target_count + 2))
@@ -471,7 +478,14 @@ def read_call_request(
 
     form, arguments = _read_arguments(items[target_count], counter, lim)
     counter.check()
-    return CallRequestRead(target, form, arguments, counter.leases, deadline)
+    return CallRequestRead(
+        target,
+        form,
+        arguments,
+        counter.leases,
+        deadline,
+        well_known_records_decoded() != decoded_before,
+    )
 
 
 def read_leased_reply(
@@ -489,6 +503,7 @@ def read_leased_reply(
     Raises :class:`CallValueError` when a rule of the value or of ``Leases`` is broken, and
     another :class:`~esiur.data.ParserError` when the value cannot be decoded."""
     lim = _limits(types, limits)
+    decoded_before = well_known_records_decoded()
     items = _list_items(data, offset, lim)
     if len(items) < 2:
         raise CallValueError(LeaseErrors.call_items(len(items), 2))
@@ -498,7 +513,9 @@ def read_leased_reply(
     if counter.count == 0:
         raise CallValueError(LeaseErrors.NO_HEAD)
     counter.check()
-    return LeasedReplyRead(value, counter.leases)
+    return LeasedReplyRead(
+        value, counter.leases, well_known_records_decoded() != decoded_before
+    )
 
 
 # ---- composing --------------------------------------------------------------------------------

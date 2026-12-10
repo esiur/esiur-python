@@ -223,8 +223,10 @@ if isinstance(result, TensorLease):
 ```
 
 `load(on_progress=...)` reads a whole handle. A node loads at most `maximum_argument_load`
-(256 MiB) of leased arguments per connection and a caller `maximum_result_load` (256 MiB) per
-result; `maximum_bytes` bounds one parameter, refused before any read. A handle belongs to the
+(256 MiB) of leased arguments per connection, and `Warehouse.maximum_argument_load` (1 GiB) over
+all the connections of its warehouse, where a call waits first come first served; a caller loads
+at most `maximum_result_load` (256 MiB) per result. `Warehouse.maximum_leased_bytes` (1 GiB)
+bounds the result leases of all the connections; 0 is no bound for either; `maximum_bytes` bounds one parameter, refused before any read. A handle belongs to the
 session it came from, and a result handle that is never released ends after `lease_idle_timeout`
 (60 s) on the node. A leased result is a copy taken when the function returned, so a later write
 to the tensor does not reach a caller that is still loading it (`lease_copies="results"`, the
@@ -246,8 +248,9 @@ tensor is handed over as an `ndarray` of `ml_dtypes.float8_e4m3fn` or `float8_e5
 or `Float64`), zero point and `Blocks`, one block size per dimension or `None`: per tensor, per
 axis or blocked, the forms of ONNX `QuantizeLinear` and PyTorch, and blocks in several dimensions
 (`QuantizedTensor.per_axis(rank, axis)` and `blocked(rank, axis, block_size)` make the list). Every Esiur
-library has it built in. It is checked where it meets a member (`validate()`), and
-`dequantize()` gives a `float32` array.
+library has it built in. It is checked where it meets a member (`validate()`): on send when it
+is the value itself, and on receipt wherever it is in the value, inside a list, a map, a tuple or
+another record too. `dequantize()` gives a `float32` array.
 
 ```python
 from esiur.data import QuantizedTensor, quantize_linear, t
