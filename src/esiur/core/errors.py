@@ -77,6 +77,9 @@ class ExceptionCode(enum.IntEnum):
     #: The caller cancelled the call with ``TerminateExecution`` (docs/call-deadline.md,
     #: "Cancel").
     CANCELLED = 51
+    #: The node is too busy to take the call: try again later, or elsewhere (docs/serving.md,
+    #: "Decisions for the owner", 1).
+    BUSY = 52
 
 
 class AsyncException(Exception):

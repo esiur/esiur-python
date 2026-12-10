@@ -151,7 +151,10 @@ reorder or remove them only together with their clients. Python names are export
 (`fire_ping`); `name="firePing"` on `Property`, `Event` or `@function` exports a different one. The
 declared types describe the members to peers; values are written the way esiur-ts writes them
 (integers in the narrowest width). A peer's call that raises answers with an `Exception` error
-(`RuntimeError: boom`), and one the permissions managers deny with `AccessDenied`. By default a
+(`RuntimeError: boom`); an `AsyncException` the function raises keeps its code and is sent with
+its message alone; one the permissions managers deny is answered `AccessDenied`.
+`esiur.net.current_call()` gives a running function its connection and the seconds left of its
+deadline (`time_left`, `None` without one); outside a served call it is `None`. By default a
 peer may attach, read and call but not write; register a `PermissionsManager` (or `AllowAll`) to
 decide otherwise.
 
@@ -232,6 +235,37 @@ session it came from, and a result handle that is never released ends after `lea
 to the tensor does not reach a caller that is still loading it (`lease_copies="results"`, the
 default; `"all"` copies leased arguments too and `"none"` copies nothing). Events are not leased: an event whose argument a subscriber's limits refuse is
 skipped for that subscriber (`on_event_refused`).
+
+### Serving models
+
+`esiur.serving` batches the calls to a model (`docs/serving.md` of esiur-dotnet). The function
+keeps its declaration and hands its input to a batcher:
+
+```python
+from esiur.serving import Batcher, Priority
+
+class Model(Resource):
+    def __init__(self, session):
+        self.batcher = Batcher.for_tensors(session.run, maximum_batch_size=32, queue_limit=256)
+
+    @function(t.tensor(t.f32, (None, 1000)), [t.tensor(t.f32, (None, 3, 224, 224))])
+    async def classify(self, images):
+        return await self.batcher.run(images)       # priority=Priority.HIGH, by caller
+
+await warehouse.put("sys/model/status", model.batcher.status)   # the load, for peers to read
+```
+
+Calls that wait while a batch runs form the next one, of at most `maximum_batch_size` rows (by
+default nothing waits on purpose; `maximum_delay` makes a free model wait for more). A plain model
+runs on the batcher's own pool of `concurrency` threads, an `async` one on the event loop. A full
+queue answers `Busy` (52, "The queue is full: 256 calls are waiting."), after refusing a waiting call
+of a lower priority if there is one; `close(timeout)` refuses new calls ("The service is
+stopping.") and lets the others finish. A call whose deadline passes, whose caller cancels it or
+whose connection closes leaves the queue, or its result is dropped; when every call of a running
+batch has ended, an `async` model is cancelled and `batch_cancelled()` turns true for a plain one.
+`Batcher(model)` takes a model of lists, with `size` and `key`; for `for_tensors` a `key` is added
+to the key of the tensors (element type and sizes after the first). `esiur.serving.tensor_batch`
+has `join`, `split`, `pad` and `to_ragged` for a model of several inputs.
 
 ### FP8 and quantized tensors
 

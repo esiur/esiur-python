@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -399,6 +401,82 @@ async def test_a_ts_client_exchanges_fp8_tensors_and_quantized_records_with_a_py
             if process.returncode is None:
                 process.kill()
                 await process.wait()
+    await warehouse.close()
+
+
+def serving_node() -> Any:
+    """tools/serving_node.py, the node the TypeScript and Go clients test serving against."""
+    path = Path(__file__).resolve().parent.parent / "tools" / "serving_node.py"
+    spec = importlib.util.spec_from_file_location("serving_node", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+async def test_a_ts_client_calls_a_batched_model_of_a_python_node(
+    ts_client_command: Callable[[int], list[str]],
+) -> None:
+    # docs/serving.md: batches, Busy (52) as a number, the status, and an error that keeps its code.
+    warehouse, _, _ = await build_warehouse(AllowAll())
+    serving = await serving_node().build(warehouse, {"statusInterval": 0.1})
+    async with await EpServer.listen(warehouse, port=0) as server:
+        process = await asyncio.create_subprocess_exec(
+            *ts_client_command(server.port),
+            json.dumps({"serving": True}),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            result = (await read_phase(process, "attached"))["serving"]
+            assert result["statusType"] == "ServingStatus"
+            assert result["statusProperties"] == [
+                ["queueDepth", "Int32", True],
+                ["queueLimit", "Int32", True],
+                ["running", "Int32", True],
+                ["completed", "UInt64", True],
+                ["failed", "UInt64", True],
+                ["refused", "UInt64", True],
+                ["cancelled", "UInt64", True],
+                ["latencyP50", "Float64", True],
+                ["latencyP95", "Float64", True],
+                ["latencyP99", "Float64", True],
+                ["batchSize", "Float64", True],
+            ]
+            assert result["queueLimit"] == 2
+            busy = int(ExceptionCode.BUSY)
+            assert result["busy"] == {
+                "type": ErrorType.EXCEPTION,
+                "code": busy,
+                "message": "The queue is full: 2 calls are waiting.",
+            }
+            assert [r["values"] for r in result["results"]] == [[2] * 4, [4] * 8, [6] * 4]
+            assert [r["shape"] for r in result["results"]] == [[1, 4], [2, 4], [1, 4]]
+            # The two calls that waited ran as one batch of 3 rows.
+            assert result["batches"] == [1, 3]
+            assert result["fail"] == {
+                "type": ErrorType.EXCEPTION, "code": busy, "message": "Try elsewhere.",
+            }  # fmt: skip
+            status = result["status"]
+            assert (status["queueDepth"], status["queueLimit"], status["running"]) == (0, 2, 0)
+            assert (status["completed"], status["failed"], status["refused"]) == (3, 0, 1)
+            assert (status["cancelled"], status["batchSize"]) == (0, 2)
+            assert status["latencyP50"] > 0
+            assert result["stopping"] == {
+                "type": ErrorType.EXCEPTION, "code": busy, "message": "The service is stopping.",
+            }  # fmt: skip
+
+            assert process.stdin is not None
+            process.stdin.write(b"go\n")
+            await process.stdin.drain()
+            await read_phase(process, "final")
+            assert await asyncio.wait_for(process.wait(), 30) == 0
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+    await serving.batcher.close(timeout=1)
     await warehouse.close()
 
 

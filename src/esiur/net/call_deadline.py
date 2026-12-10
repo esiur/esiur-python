@@ -142,6 +142,13 @@ class ServedDeadline:
         """Whether the call has a deadline."""
         return self.milliseconds is not None
 
+    def time_left(self) -> float | None:
+        """Seconds left until the deadline, by the clock, never below 0; ``None`` for a call
+        with none (or whose ``Deadline`` has not been read yet)."""
+        if self.milliseconds is None:
+            return None
+        return max(0.0, self._ends_at - monotonic_now())
+
     @property
     def cancelled(self) -> bool:
         """Whether a cancel, not the deadline, ended the call."""
