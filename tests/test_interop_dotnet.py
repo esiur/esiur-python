@@ -658,8 +658,8 @@ async def test_a_python_client_with_no_registry_reads_fp8_and_quantized_properti
         assert bytes_of(wide) == [0x3C, 0xC0, 0x7B, 0x7C, 0x7E, 0x01]
         weights = probe.Weights
         assert isinstance(weights, QuantizedTensor)
-        assert weights.Axis == 0 and weights.ZeroPoint is None
-        assert (weights.BlockSize, weights.Packing, weights.Width) == (0, 0, 0)
+        assert weights.Blocks == [1, 0] and weights.ZeroPoint is None
+        assert (weights.Packing, weights.Width) == (0, 0)
         assert as_tensor(weights.Values).element == t.i8.identifier  # type: ignore[union-attr]
         weights.validate()
         assert floats_of(weights.dequantize()) == [0.5, -1, 1.5, -1, 1.25, -1.5]
@@ -683,18 +683,18 @@ async def test_a_dotnet_function_negates_fp8_values_of_a_python_record(
         # 1, NaN, -0, the largest finite value and the smallest subnormal, signs changed.
         assert bytes_of(result.Values) == [byte ^ 0x80 for byte in values]
         assert floats_of(result.Scale) == [1.0]
-        assert result.Axis is None and result.ZeroPoint is None
+        assert result.Blocks is None and result.ZeroPoint is None
 
-    # A per-axis E5M2 record: the axis and every scale come back.
+    # A per-axis E5M2 record: the blocks and every scale come back.
     async with await EpConnection.connect(dotnet_node) as client:
         probe = await client.get("sys/quantized")
         record = QuantizedTensor(
-            Axis=1,
+            Blocks=[0, 1],
             Scale=Tensor.from_values(t.f32, (5,), [0.5, 3, 0.125, 7, 1.5]),
             Values=Tensor(t.f8e5m2, (1, 5), bytes(E5M2_VALUES)),
         )
         result = await asyncio.wait_for(probe.NegateAndDouble(record), 10)
-        assert result.Axis == 1
+        assert result.Blocks == [0, 1]
         assert bytes_of(result.Values) == [byte ^ 0x80 for byte in E5M2_VALUES]
         assert floats_of(result.Scale) == [1, 6, 0.25, 14, 3]
 
@@ -718,7 +718,7 @@ async def test_per_channel_int8_values_are_leased_to_dotnet_and_back(dotnet_node
         record = per_channel(128, 64)
         result = await asyncio.wait_for(probe.NegateAndDouble(record), 20)
         assert served, "the node read the leased Values"
-        assert isinstance(result, QuantizedTensor) and result.Axis == 0
+        assert isinstance(result, QuantizedTensor) and result.Blocks == [1, 0]
         assert as_tensor(result.Values).element == t.i8.identifier  # type: ignore[union-attr]
         assert as_tensor(result.Values).shape == (128, 64)  # type: ignore[union-attr]
         assert bytes_of(result.Values) == bytes_of(record.Values)
@@ -803,7 +803,7 @@ class QuantizedNode(Resource):
     weights = Property(
         t.quantized_tensor,
         default_factory=lambda: QuantizedTensor(
-            Axis=0,
+            Blocks=[1, 0],
             Scale=Tensor.from_values(t.f32, (2,), [0.5, 0.25]),
             Values=Tensor.from_values(t.i8, (2, 3), [1, -2, 3, -4, 5, -6]),
         ),
@@ -817,8 +817,7 @@ class QuantizedNode(Resource):
         assert values is not None and scale is not None
         fp8 = values.element in (t.f8e4m3.identifier, t.f8e5m2.identifier)
         return QuantizedTensor(
-            Axis=record.Axis,
-            BlockSize=record.BlockSize,
+            Blocks=record.Blocks,
             Packing=record.Packing,
             Scale=Tensor.from_values(t.f32, scale.shape, [2 * v for v in scale.values()]),
             Values=(

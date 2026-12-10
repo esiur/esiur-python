@@ -249,8 +249,7 @@ class Quantizer extends Resource {
     const scale = record.Scale as Tensor;
     const fp8 = values.element === TruIdentifier.Float8E4M3 || values.element === TruIdentifier.Float8E5M2;
     return new QuantizedTensor({
-      Axis: record.Axis,
-      BlockSize: record.BlockSize,
+      Blocks: record.Blocks,
       Packing: record.Packing,
       Scale: new Tensor(TruIdentifier.Float32, scale.shape, (scale.data as Float32Array).map((v) => v * 2)),
       Values: fp8 ? new Tensor(values.element, values.shape, (values.data as Uint8Array).map((b) => b ^ 0x80)) : values,

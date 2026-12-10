@@ -105,6 +105,12 @@ from .widths import (
     UInt64,
     UInt128,
 )
+from .wire_notes import (
+    WireFieldNote,
+    arrived_outside_integer_declaration,
+    note_wire_field,
+    wire_field_note,
+)
 
 _EPOCH = _dt.datetime(1, 1, 1, tzinfo=_dt.timezone.utc)
 _TICKS_PER_SECOND = 10_000_000
@@ -517,6 +523,13 @@ def _compose_defined(value: Any, definition: TypeDefinition, depth: int) -> _Tdu
     for prop in definition.properties:
         field = getattr(value, prop.name)
         if well_known:
+            # A field that did not arrive as its declared integer type is written as it arrived,
+            # so a relay passes on what the node that binds the record has to judge
+            # (docs/tensor-quantized.md, rule 0 of "Validation").
+            note = wire_field_note(value, prop.name)
+            if note is not None and note.data is not None:
+                parts.append(note.data)
+                continue
             # A Python int carries no width: the integer fields of a well-known record are
             # written as their declared unsigned type, or as received when out of its range.
             field = _declared_width(field, prop.value_type)
@@ -536,25 +549,38 @@ def _compose_defined(value: Any, definition: TypeDefinition, depth: int) -> _Tdu
 
 
 def _declared_width(value: Any, declared: Tru | None) -> Any:
-    """An integer field cast to its declared ``UInt8`` or ``UInt32`` (docs/tensor-quantized.md,
-    "QuantizedTensor"); anything else as it is. A field out of the declared range, as a record
-    decoded from a peer may hold, is written as it was received, so a relay forwards it and the
-    node that binds it refuses it by rule 0: in the narrowest integer type that holds it,
-    unsigned when positive and signed when negative."""
+    """An integer field cast to its declared ``UInt8`` or ``UInt32``, and a list of integers to
+    its declared ``TypedList<UInt32>`` (docs/tensor-quantized.md, "QuantizedTensor"); anything
+    else as it is: a Python ``int`` carries no width and would compose as a signed ``Int8``, and
+    a plain ``list`` as a ``List``. A field out of the declared range, as a record decoded from a
+    peer may hold, is written as it was received, so a relay forwards it and the node that binds
+    it refuses it by rule 0: an integer in the narrowest integer type that holds it, unsigned
+    when positive and signed when negative, and a list with an item out of range, or one that is
+    not an integer, by the general composer."""
     if declared is None or isinstance(value, bool):
         return value
+    if isinstance(declared, TruComposite):
+        if declared.identifier != TruIdentifier.TYPED_LIST:
+            return value
+        element = declared.sub_types[0]
+        if element.identifier != TruIdentifier.UINT32 or not isinstance(value, list | tuple):
+            return value
+        items: list[int] = []
+        for item in value:
+            integer = _integral(item)
+            if integer is None or not 0 <= integer <= 0xFFFF_FFFF:
+                return value
+            items.append(integer)
+        return TypedList(element, items)
     if declared.identifier == TruIdentifier.UINT8:
         maximum = 0xFF
     elif declared.identifier == TruIdentifier.UINT32:
         maximum = 0xFFFF_FFFF
     else:
         return value
-    integral = isinstance(value, numbers.Integral) or (
-        isinstance(value, float) and math.isfinite(value) and value.is_integer()
-    )
-    if not integral:
+    integer = _integral(value)
+    if integer is None:
         return value
-    integer = int(value)
     if 0 <= integer <= maximum:
         return UInt8(integer) if maximum == 0xFF else UInt32(integer)
     if not isinstance(value, int):
@@ -562,6 +588,18 @@ def _declared_width(value: Any, declared: Tru | None) -> Any:
     if integer < 0:
         return _narrowest_signed(integer) if integer >= _INT64_MIN else value
     return _narrowest_unsigned(integer) if integer <= _UINT64_MAX else value
+
+
+def _integral(value: Any) -> int | None:
+    """The integer a value is, by value: an ``int`` or a ``float`` with a finite integral value.
+    ``None`` for anything else, ``bool`` included."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return None
 
 
 def _narrowest_signed(integer: int) -> Any:
@@ -1103,8 +1141,14 @@ def _parse_record(
     ends = offset + tdu.payload_length
     values: list[Any] = []
     previous: ParsedTdu | None = None
+    # Rule 0 of docs/tensor-quantized.md, "Validation", goes by wire type: for a well-known
+    # record, an integer field that arrived as anything but an integer is noted with the
+    # record, and its ``validate`` reads the note. The parser itself refuses nothing.
+    well_known = well_known_by_id(definition.id) is definition
+    notes: list[tuple[str, WireFieldNote]] = []
     for at, prop in enumerate(definition.properties):
         current = _parse_child(tdu.data, offset, ends, lim)
+        continued = current.identifier == Id.TYPE_CONTINUATION
         # A field of a record in a position that leases (docs/tensor-arguments.md) may be a
         # head, in its complete typed form only: it is read before a short form takes another's
         # type.
@@ -1121,6 +1165,16 @@ def _parse_record(
                     )
                 _implied_typed(current, prop.value_type)
             values.append(_parse_tdu(current, depth + 1, lim))
+            # A head is a tensor, which the value itself says; only a decoded field is noted.
+            if well_known and arrived_outside_integer_declaration(
+                prop.value_type, current.identifier, current.metadata
+            ):
+                arrived = (
+                    None
+                    if continued
+                    else bytes(tdu.data[offset : offset + current.total_length])
+                )
+                notes.append((prop.name, WireFieldNote(values[-1], arrived)))
         offset += current.total_length
         previous = current
     if offset != ends:
@@ -1128,6 +1182,8 @@ def _parse_record(
     instance = definition.create()
     for prop, value in zip(definition.properties, values, strict=True):
         definition.set_property(instance, prop.name, value)
+    for name, note in notes:
+        note_wire_field(instance, name, note)
     return instance
 
 

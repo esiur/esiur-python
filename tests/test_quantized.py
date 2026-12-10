@@ -9,6 +9,7 @@ imported, and the ONNX conversion works on the NumPy arrays ``onnx.numpy_helper`
 
 from __future__ import annotations
 
+import decimal
 import json
 import math
 import random
@@ -22,6 +23,7 @@ import pytest
 
 from esiur.data import (
     QUANTIZED_TENSOR_TYPEDEF_ID,
+    Float32,
     ParserError,
     QuantizedPacking,
     QuantizedTensor,
@@ -35,6 +37,7 @@ from esiur.data import (
     TypedMap,
     TypedTuple,
     TypeRegistry,
+    UInt16,
     compose,
     float8_e4m3_bits,
     float8_e4m3_value,
@@ -98,8 +101,7 @@ def tensor_of(value: dict[str, Any] | None) -> Tensor | None:
 def record_of(name: str) -> QuantizedTensor:
     fields = QUANTIZED[name]["fields"]
     return QuantizedTensor(
-        Axis=fields["Axis"],
-        BlockSize=fields["BlockSize"],
+        Blocks=fields["Blocks"],
         Packing=fields["Packing"],
         Scale=tensor_of(fields["Scale"]),
         Values=tensor_of(fields["Values"]),
@@ -123,8 +125,7 @@ def described(record: QuantizedTensor) -> dict[str, Any]:
         }
 
     return {
-        "Axis": record.Axis,
-        "BlockSize": record.BlockSize,
+        "Blocks": record.Blocks,
         "Packing": record.Packing,
         "Scale": tensor(record.Scale),
         "Values": tensor(record.Values),
@@ -418,122 +419,128 @@ def test_a_record_composes_and_decodes_with_no_registry_and_beside_one() -> None
         assert isinstance(back, QuantizedTensor)
         assert described(back) == QUANTIZED["per-channel-int8"]["fields"]
     # As a field of another record and inside a list, too.
-    assert parse(compose([record, record]))[1].Axis == 0
+    assert parse(compose([record, record]))[1].Blocks == [1, 0]
 
 
 def test_integer_fields_are_written_as_their_declared_unsigned_types() -> None:
     record = QuantizedTensor(
         Scale=Tensor.from_values(t.f32, (4, 1), [1, 1, 1, 1]),
         Values=Tensor(t.i8, (4, 300), bytes(1200)),
-        Axis=1,
-        BlockSize=300,
+        Blocks=QuantizedTensor.blocked(2, 1, 300),
     )
+    assert record.Blocks == [1, 300]
     record.validate()
     wire = compose(record)
-    # Axis 1 as UInt8 (08 01), BlockSize 300 as unsigned (10 2c 01), never as Int16 (11 2c 01).
-    assert wire.startswith(bytes.fromhex("9004ee4601ffffffffffffff0801102c010800"))
+    # Blocks [1, 300] as TypeOfTarget and the content of a TypedList<UInt32> (c9 04 01 81 2c 01),
+    # never as a List of Int8 and Int16; Packing 0 as UInt8 (08 00).
+    assert wire.startswith(bytes.fromhex("c90401812c01" "0800"), 12)
     back = parse(wire)
-    assert back.BlockSize == 300 and type(back.BlockSize) is int
-    # NumPy integers are written the same way.
-    record.BlockSize = numpy.int64(300)
-    record.Axis = numpy.uint8(1)
+    assert back.Blocks == [1, 300] and all(type(block) is int for block in back.Blocks)
+    assert (back.Packing, back.Width) == (0, 0)
+    assert type(back.Packing) is int and type(back.Width) is int
+    # A tuple, NumPy integers and integral floats are written the same way.
+    record.Blocks = (numpy.int64(1), numpy.uint16(300))  # type: ignore[assignment]
+    record.Packing = numpy.uint8(0)
     assert compose(record) == wire
-    # An integral float in range is written as the declared type too.
-    record.BlockSize = 300.0
+    record.Blocks = [1.0, 300.0]  # type: ignore[list-item]
+    record.Width = 0.0  # type: ignore[assignment]
+    record.validate()
     assert compose(record) == wire
+    # A width wrapper is an integer too, and is written as it says.
+    record.Width = UInt16(0)  # type: ignore[assignment]
+    record.validate()
+    record.Blocks, record.Width = [1, 300], 0
     # A value the declared type cannot hold is written as received, in the narrowest integer
     # type, so a relay forwards it and the node that binds it refuses it by rule 0.
-    record.BlockSize = -1
-    assert compose(record).startswith(bytes.fromhex("0801" "09ff" "0800"), 12)
-    assert parse(compose(record)).BlockSize == -1
-    record.BlockSize = 1 << 33
-    assert compose(record).startswith(bytes.fromhex("0801" "200000000002000000" "0800"), 12)
-    assert parse(compose(record)).BlockSize == 1 << 33
+    record.Width = -1
+    assert bytes.fromhex("09ff") in compose(record)
+    assert parse(compose(record)).Width == -1
+    record.Width = 1 << 33
+    assert bytes.fromhex("200000000002000000") in compose(record)
+    assert parse(compose(record)).Width == 1 << 33
     # A bool is not an integer field: it travels as a Boolean, and validate refuses it.
-    record.BlockSize = True
+    record.Width = True
     with pytest.raises(QuantizedTensorError) as refused:
         record.validate()
-    assert str(refused.value) == (
-        "QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not True."
-    )
+    assert str(refused.value) == "QuantizedTensor `Width` must be an integer from 0 to 4294967295."
+    with pytest.raises(QuantizedTensorError) as refused:
+        parse(compose(record)).validate()
+    assert str(refused.value) == "QuantizedTensor `Width` must be an integer from 0 to 4294967295."
+
+
+def test_the_blocks_helpers() -> None:
+    assert QuantizedTensor.per_axis(2, 0) == [1, 0]
+    assert QuantizedTensor.per_axis(3, 2) == [0, 0, 1]
+    assert QuantizedTensor.blocked(2, 1, 4) == [1, 4]
+    assert QuantizedTensor.blocked(3, 0, 0xFFFF_FFFF) == [0xFFFF_FFFF, 1, 1]
+    assert QuantizedTensor.blocked(1, 0, 1) == [1]
+    for refused_by in (
+        lambda: QuantizedTensor.per_axis(2, 3),
+        lambda: QuantizedTensor.blocked(2, 3, 4),
+    ):
+        with pytest.raises(ValueError) as axis:
+            refused_by()
+        assert str(axis.value) == "Axis 3 is outside rank 2."
+    with pytest.raises(ValueError, match="^Axis -1 is outside rank 2.$"):
+        QuantizedTensor.per_axis(2, -1)
+    with pytest.raises(ValueError, match="^Axis 0 is outside rank 0.$"):
+        QuantizedTensor.per_axis(0, 0)
+    with pytest.raises(ValueError) as block:
+        QuantizedTensor.blocked(2, 1, 0)
+    assert str(block.value) == "Block size 0 is not from 1 to 4294967295."
+    with pytest.raises(ValueError, match="^Block size 4294967296 is not from 1 to 4294967295.$"):
+        QuantizedTensor.blocked(2, 1, 1 << 32)
+    with pytest.raises(ValueError, match="^Block size 2.5 is not from 1 to 4294967295.$"):
+        QuantizedTensor.blocked(2, 1, 2.5)  # type: ignore[arg-type]
+
+
+PACKING = "QuantizedTensor `Packing` must be an integer from 0 to 255"
+WIDTH = "QuantizedTensor `Width` must be an integer from 0 to 4294967295"
+BLOCKS = "QuantizedTensor `Blocks` must be null or a list of integers from 0 to 4294967295."
 
 
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
-        (
-            {"BlockSize": 1 << 33},
-            "QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not 8589934592.",
-        ),
-        (
-            {"BlockSize": -1},
-            "QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not -1.",
-        ),
-        (
-            {"Packing": 256},
-            "QuantizedTensor `Packing` must be an integer from 0 to 255, not 256.",
-        ),
-        (
-            {"Packing": -3},
-            "QuantizedTensor `Packing` must be an integer from 0 to 255, not -3.",
-        ),
-        (
-            {"Packing": 9, "Width": -3},
-            "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not -3.",
-        ),
-        (
-            {"Packing": 9, "Width": 4, "BlockSize": 1 << 32},
-            "QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not 4294967296.",
-        ),
-        (
-            {"Packing": 9, "Width": 4, "BlockSize": 2.5},
-            "QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not 2.5.",
-        ),
-        (
-            {"Axis": 300},
-            "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not 300.",
-        ),
-        (
-            {"Axis": -1, "BlockSize": -1},
-            "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not -1.",
-        ),
-        (
-            {"BlockSize": None},
-            "QuantizedTensor `BlockSize` must be an integer from 0 to 4294967295, not Null.",
-        ),
-        (
-            {"Packing": None},
-            "QuantizedTensor `Packing` must be an integer from 0 to 255, not Null.",
-        ),
-        (
-            {"Width": None},
-            "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not Null.",
-        ),
-        (
-            {"Packing": 300, "Width": -1},
-            "QuantizedTensor `Packing` must be an integer from 0 to 255, not 300.",
-        ),
-        (
-            {"Width": float("nan")},
-            "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not nan.",
-        ),
-        (
-            {"Width": "3"},
-            "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not '3'.",
-        ),
-        (
-            {"Values": None, "Packing": 2.0, "Axis": 0.5},
-            "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not 0.5.",
-        ),
+        # An integer out of range is named in decimal.
+        ({"Width": 1 << 33}, f"{WIDTH}, not 8589934592."),
+        ({"Width": -1}, f"{WIDTH}, not -1."),
+        ({"Packing": 256}, f"{PACKING}, not 256."),
+        ({"Packing": -3}, f"{PACKING}, not -3."),
+        ({"Packing": 9, "Width": -3}, f"{WIDTH}, not -3."),
+        # Anything else has the message with no tail.
+        ({"Packing": None}, f"{PACKING}."),
+        ({"Width": None}, f"{WIDTH}."),
+        ({"Width": float("nan")}, f"{WIDTH}."),
+        ({"Width": 2.5}, f"{WIDTH}."),
+        ({"Width": "3"}, f"{WIDTH}."),
+        ({"Packing": True}, f"{PACKING}."),
+        ({"Width": False}, f"{WIDTH}."),
+        ({"Packing": decimal.Decimal(1)}, f"{PACKING}."),
+        ({"Packing": Float32(1.5)}, f"{PACKING}."),
+        # The order of the rule: Packing, Width, Blocks, and all of it before rule 1.
+        ({"Packing": 300, "Width": -1}, f"{PACKING}, not 300."),
+        ({"Width": 2.5, "Blocks": [-1, 0]}, f"{WIDTH}."),
+        ({"Values": None, "Blocks": 3}, BLOCKS),
+        # Blocks has one message, and names no item.
+        ({"Blocks": [1 << 32, 0]}, BLOCKS),
+        ({"Blocks": [-1, 0]}, BLOCKS),
+        ({"Blocks": [2.5, 1]}, BLOCKS),
+        ({"Blocks": [True, 0]}, BLOCKS),
+        ({"Blocks": [None, 0]}, BLOCKS),
+        ({"Blocks": 3}, BLOCKS),
+        ({"Blocks": "10"}, BLOCKS),
+        ({"Blocks": {1: 0}}, BLOCKS),
+        ({"Packing": 9, "Width": 4, "Blocks": [1 << 32]}, BLOCKS),
     ],
 )
 def test_an_integer_field_its_declared_type_cannot_hold_is_refused_by_validate(
     changes: dict[str, Any], message: str
 ) -> None:
-    # A record that passes validate can be written: Axis and Packing are UInt8, BlockSize and
-    # Width UInt32, under the reduced rules of an unknown packing too.
+    # A record that passes validate can be written: Packing is UInt8, Width UInt32 and Blocks a
+    # list of UInt32, under the reduced rules of an unknown packing too.
     record = QuantizedTensor(
-        Axis=0,
+        Blocks=[1, 0],
         Scale=Tensor.from_values(t.f32, (1,), [1]),
         Values=Tensor(t.i8, (1, 4), bytes(4)),
     )
@@ -541,6 +548,7 @@ def test_an_integer_field_its_declared_type_cannot_hold_is_refused_by_validate(
         record = QuantizedTensor(
             Scale=Tensor.from_values(t.f32, (), [1]), Values=Tensor(t.u8, (2,), bytes(2))
         )
+    record.validate() if "Packing" not in changes else None
     for name, value in changes.items():
         setattr(record, name, value)
     with pytest.raises(QuantizedTensorError) as refused:
@@ -548,17 +556,105 @@ def test_an_integer_field_its_declared_type_cannot_hold_is_refused_by_validate(
     assert str(refused.value) == message
 
 
+def test_a_float_from_the_wire_is_refused_and_one_set_in_code_is_judged_by_value() -> None:
+    # Packing 4 is a code this library does not know: the reduced rules, which rule 0 precedes.
+    def record(packing: Any) -> QuantizedTensor:
+        return QuantizedTensor(
+            Packing=packing,
+            Scale=Tensor.from_values(t.f32, (), [1]),
+            Values=Tensor(t.u8, (2, 3), bytes(6)),
+            Width=5,
+        )
+
+    # Set in code, a float is judged by value, as a number is in esiur-ts: 4.0 is the integer 4,
+    # and is written as the declared UInt8.
+    in_code = record(4.0)
+    in_code.validate()
+    assert compose(in_code) == compose(record(4))
+    assert parse(compose(in_code)).Packing == 4 and type(parse(compose(in_code)).Packing) is int
+    with pytest.raises(QuantizedTensorError) as fraction:
+        record(4.5).validate()
+    assert str(fraction.value) == f"{PACKING}."
+
+    # Sent as a Float32, 4.0 is refused whatever its value: the parser noted how it arrived.
+    # (This composer writes an integral float as an integer, so the bytes are made by hand.)
+    declared = compose(record(4))
+    assert declared[:2] == bytes.fromhex("882b") and declared[11:14] == bytes.fromhex("000804")
+    wire = bytes.fromhex("882e") + declared[2:12] + bytes.fromhex("1a00008040") + declared[14:]
+    arrived = parse(wire)
+    assert arrived.Packing == 4.0 and type(arrived.Packing) is float
+    for refused_by in (arrived.validate, arrived.dequantize, arrived.onnx_parameters):
+        with pytest.raises(QuantizedTensorError) as refused:
+            refused_by()
+        assert str(refused.value) == f"{PACKING}."
+    # A relay writes the field again with the bytes it arrived in.
+    assert compose(arrived) == wire
+    # The note holds while the field holds the decoded value. Set in code since, the field is
+    # judged by value, and so is every field of a record built in code from the decoded one.
+    QuantizedTensor(**vars(arrived)).validate()
+    arrived.Packing = 4
+    arrived.validate()
+    assert compose(arrived) == compose(record(4))
+
+
+def test_blocks_from_the_wire_are_judged_by_the_type_they_were_sent_as() -> None:
+    values = Tensor(t.i8, (2, 3), bytes(6))
+    scale = Tensor.from_values(t.f32, (2,), [1, 1])
+
+    def wire(blocks: Any) -> bytes:
+        record = QuantizedTensor(Blocks=blocks, Scale=scale, Values=values)
+        return compose(record)
+
+    declared = wire([1, 0])
+    # A typed list of another integer type is the record it would be with the declared type.
+    for element in (t.u8, t.i32, t.u64):
+        back = parse(wire(TypedList(element, [1, 0])))
+        assert back.Blocks == [1, 0]
+        back.validate()
+        assert compose(back) == declared
+    # A typed list of floats decodes to a Python list of integral floats, and is refused: the
+    # parser noted that it did not arrive as a typed list of integers.
+    floats = wire(TypedList(t.f32, [1.0, 0.0]))
+    assert floats != declared
+    back = parse(floats)
+    assert back.Blocks == [1.0, 0.0]
+    with pytest.raises(QuantizedTensorError) as refused:
+        back.validate()
+    assert str(refused.value) == BLOCKS
+    # A relay writes the field again with the bytes it arrived in.
+    assert compose(back) == floats
+    # The same list, set in code, is judged by value.
+    back = parse(floats)
+    back.Blocks = list(back.Blocks)
+    back.validate()
+    assert compose(back) == declared
+    # A list of zeros means what None means, and is kept as it is.
+    zeros = QuantizedTensor(
+        Blocks=[0, 0], Scale=Tensor.from_values(t.f32, (), [0.5]), Values=values
+    )
+    zeros.validate()
+    assert parse(compose(zeros)).Blocks == [0, 0]
+    assert zeros.dequantize().shape == (2, 3)
+    # An empty list is valid only for values of rank 0.
+    empty = QuantizedTensor(
+        Blocks=[], Scale=Tensor.from_values(t.f32, (), [0.5]), Values=Tensor(t.i8, (), bytes(1))
+    )
+    empty.validate()
+    assert parse(compose(empty)).Blocks == []
+
+
 def test_the_largest_integer_fields_pass_and_compose() -> None:
     record = QuantizedTensor(
         Packing=255,
         Width=0xFFFF_FFFF,
-        BlockSize=0xFFFF_FFFF,
-        Scale=Tensor.from_values(t.f32, (), [1]),
+        Blocks=[0xFFFF_FFFF],
+        Scale=Tensor.from_values(t.f32, (1,), [1]),
         Values=Tensor(t.u8, (2,), bytes(2)),
     )
     record.validate()
     back = parse(compose(record))
-    assert (back.Packing, back.Width, back.BlockSize) == (255, 0xFFFF_FFFF, 0xFFFF_FFFF)
+    assert (back.Packing, back.Width, back.Blocks) == (255, 0xFFFF_FFFF, [0xFFFF_FFFF])
+    back.validate()
 
 
 def test_signatures_name_the_well_known_definition() -> None:
@@ -608,43 +704,95 @@ def test_references_in_the_reserved_range() -> None:
 # ---- validation ------------------------------------------------------------------------------
 
 
-def test_fields_that_are_not_tensors_are_named() -> None:
+def test_fields_that_are_not_tensors_have_the_message_with_no_tail() -> None:
     record = record_of("per-channel-int8")
     record.Values = 3
     with pytest.raises(QuantizedTensorError) as values:
         record.validate()
     assert str(values.value) == (
-        "QuantizedTensor `Values` must be a tensor of a quantized element type, not int."
+        "QuantizedTensor `Values` must be a tensor of a quantized element type."
     )
     record = record_of("per-channel-int8")
     record.Scale = [0.5, 0.25]
     with pytest.raises(QuantizedTensorError) as scale:
         record.validate()
-    assert str(scale.value) == "QuantizedTensor `Scale` must be a tensor of Float32, not list."
-
-
-def test_a_scale_of_another_element_is_refused() -> None:
-    # The field is declared Tensor<Float32>; only a record built in code can hold another one.
-    record = record_of("per-channel-int8")
-    record.Scale = Tensor.from_values(t.f64, (2,), [0.5, 0.25])
-    with pytest.raises(QuantizedTensorError) as refused:
-        record.validate()
-    assert str(refused.value) == (
-        "QuantizedTensor `Scale` must be a tensor of Float32, not Tensor<Float64>[2]."
+    assert str(scale.value) == (
+        "QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64."
     )
-    # Before the axis is checked (rule 3 checks the scale first).
-    record.Axis = 9
-    with pytest.raises(QuantizedTensorError, match="`Scale` must be a tensor of Float32"):
-        record.validate()
-
-
-def test_a_negative_axis_is_refused_by_rule_0() -> None:
     record = record_of("per-channel-int8")
-    record.Axis = -1
+    record.ZeroPoint = "0"
+    with pytest.raises(QuantizedTensorError) as zero_point:
+        record.validate()
+    assert str(zero_point.value) == (
+        "QuantizedTensor `ZeroPoint` must be null or a tensor of Int8 with shape [2]."
+    )
+
+
+def test_a_scale_keeps_its_element_and_one_of_another_element_is_refused() -> None:
+    for element in (t.f16, t.bf16, t.f32, t.f64):
+        record = record_of("per-channel-int8")
+        record.Scale = Tensor.from_values(element, (2,), [0.5, 0.25])
+        record.validate()
+        back = parse(compose(record))
+        assert back.Scale.element == element.identifier
+        assert record.dequantize().tobytes() == record_of("per-channel-int8").dequantize().tobytes()
+    record = record_of("per-channel-int8")
+    record.Scale = Tensor.from_values(t.i8, (2,), [1, 2])
     with pytest.raises(QuantizedTensorError) as refused:
         record.validate()
     assert str(refused.value) == (
-        "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not -1."
+        "QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, "
+        "not Tensor<Int8>[2]."
+    )
+    # Before the blocks are counted (rule 3 checks the scale first).
+    record.Blocks = [1, 0, 0]
+    with pytest.raises(QuantizedTensorError, match="`Scale` must be a tensor of Float16"):
+        record.validate()
+    record.Scale = Tensor.from_values(t.f64, (2,), [0.5, 0.25])
+    with pytest.raises(QuantizedTensorError) as count:
+        record.validate()
+    assert str(count.value) == "QuantizedTensor `Blocks` has 3 items and the values have rank 2."
+
+
+def test_a_float64_scale_dequantizes_with_all_of_its_bits() -> None:
+    # 1/3 is not a Float32: the product is rounded once, from the binary64 scale.
+    record = QuantizedTensor(
+        Scale=Tensor.from_values(t.f64, (), [1 / 3]),
+        Values=Tensor.from_values(t.i32, (2,), [3_000_001, 16_777_217]),
+    )
+    expected = numpy.array([3_000_001 * (1 / 3), 16_777_217 * (1 / 3)]).astype(numpy.float32)
+    assert record.dequantize().tobytes() == expected.tobytes()
+    narrowed = QuantizedTensor(
+        Scale=Tensor.from_values(t.f32, (), [1 / 3]), Values=record.Values
+    )
+    assert narrowed.dequantize().tobytes() != expected.tobytes()
+
+
+def test_blocks_in_several_dimensions() -> None:
+    values = numpy.arange(35, dtype=numpy.int8).reshape(5, 7)
+    scale = numpy.arange(1, 10, dtype=numpy.float32).reshape(3, 3)
+    zero = numpy.arange(9, dtype=numpy.int8).reshape(3, 3)
+    record = QuantizedTensor(Blocks=[2, 3], Scale=scale, Values=values, ZeroPoint=zero)
+    record.validate()
+    real = record.dequantize()
+    for i in range(5):
+        for j in range(7):
+            assert real[i, j] == (values[i, j] - zero[i // 2, j // 3]) * scale[i // 2, j // 3]
+    # A block larger than its dimension gives one scale along it, and a dimension whose block
+    # is 0 is not one of the scale's.
+    wide = QuantizedTensor(
+        Blocks=[1, 8], Scale=numpy.ones((5, 1), dtype=numpy.float32), Values=values
+    )
+    wide.validate()
+    mixed = QuantizedTensor(
+        Blocks=[0, 3], Scale=numpy.array([1, 2, 4], dtype=numpy.float32), Values=values
+    )
+    assert mixed.dequantize()[4].tolist() == [28, 29, 30, 62, 64, 66, 136]
+    record.Scale = numpy.ones((3, 2), dtype=numpy.float32)
+    with pytest.raises(QuantizedTensorError) as refused:
+        record.validate()
+    assert str(refused.value) == (
+        "QuantizedTensor `Scale` is Tensor<Float32>[3,2]; blocks [2,3] of [5,7] need [3,3]."
     )
 
 
@@ -652,15 +800,19 @@ def test_heads_and_leases_are_checked_by_their_descriptors() -> None:
     record = QuantizedTensor(
         Scale=TensorHead(t.f32, (4096,)),
         Values=TensorHead(t.i8, (4096, 4096)),
-        Axis=0,
+        Blocks=[1, 0],
     )
     record.validate()
     record.Scale = TensorHead(t.f32, (4095,))
     with pytest.raises(QuantizedTensorError) as refused:
         record.validate()
     assert str(refused.value) == (
-        "QuantizedTensor `Scale` is Tensor<Float32>[4095] and the values have 4096 along axis 0."
+        "QuantizedTensor `Scale` is Tensor<Float32>[4095]; blocks [1,0] of [4096,4096] need "
+        "[4096]."
     )
+    record.Scale = TensorHead(t.i8, (4096,))
+    with pytest.raises(QuantizedTensorError, match=r"not Tensor<Int8>\[4096\]\.$"):
+        record.validate()
 
 
 def test_an_ndarray_field_is_validated_and_composed() -> None:
@@ -707,8 +859,8 @@ def test_unknown_packings_are_refused_by_the_helpers() -> None:
 # ---- ONNX ------------------------------------------------------------------------------------
 
 
-def onnx_round_trip(record: QuantizedTensor, **options: Any) -> QuantizedTensor:
-    parameters = record.onnx_parameters(**options)
+def onnx_round_trip(record: QuantizedTensor) -> QuantizedTensor:
+    parameters = record.onnx_parameters()
     return QuantizedTensor.from_onnx(
         parameters["y"],
         parameters["y_scale"],
@@ -718,17 +870,34 @@ def onnx_round_trip(record: QuantizedTensor, **options: Any) -> QuantizedTensor:
     )
 
 
+#: The vectors ONNX cannot state: blocks in more than one dimension, or mixed with a dimension
+#: one scale covers.
+NOT_ONNX = {
+    "blocks-2-by-3": "[2,3]",
+    "blocks-2-by-3-short-last-block": "[2,3]",
+    "blocks-rank-3-mixed": "[0,1,2]",
+}
+
+
 @pytest.mark.parametrize(
-    "name", [n for n, e in QUANTIZED.items() if e["dequantized"] is not None]
+    "name",
+    [n for n, e in QUANTIZED.items() if e["dequantized"] is not None and n not in NOT_ONNX],
 )
 def test_onnx_parameters_round_trip_through_from_onnx(name: str) -> None:
     record = record_of(name)
+    fields = QUANTIZED[name]["fields"]
     parameters = record.onnx_parameters()
     assert parameters["y"].shape == tuple(QUANTIZED[name]["dequantized"]["shape"])
-    assert parameters["y_scale"].dtype == numpy.float32
+    # The scale keeps its type.
+    assert str(parameters["y_scale"].dtype) == fields["Scale"]["dtype"]
+    assert parameters["y_scale"].tobytes().hex() == fields["Scale"]["data"]
     assert parameters["y_zero_point"].shape == parameters["y_scale"].shape
     back = onnx_round_trip(record)
-    assert compose(back).hex() == QUANTIZED[name]["hex"]
+    if name == "blocks-all-zero":
+        # A list of zeros is a per-tensor scale to ONNX, and comes back as None.
+        assert described(back) == {**fields, "Blocks": None}
+    else:
+        assert compose(back).hex() == QUANTIZED[name]["hex"]
     # The ONNX reference DequantizeLinear on those arrays is the record's dequantize.
     real = (
         parameters["y"].astype(numpy.float64) - _broadcast(record, parameters["y_zero_point"])
@@ -736,21 +905,74 @@ def test_onnx_parameters_round_trip_through_from_onnx(name: str) -> None:
     assert real.astype(numpy.float32).tobytes() == record.dequantize().tobytes()
 
 
+def test_the_vectors_cover_what_onnx_states_and_what_it_cannot() -> None:
+    assert set(NOT_ONNX) <= set(QUANTIZED)
+    stated = {
+        name: record_of(name).onnx_parameters()
+        for name in ("per-channel-int8", "blocked-axis-1", "per-tensor-float8e4m3")
+    }
+    assert (stated["per-channel-int8"]["axis"], stated["per-channel-int8"]["block_size"]) == (0, 0)
+    assert (stated["blocked-axis-1"]["axis"], stated["blocked-axis-1"]["block_size"]) == (1, 4)
+    assert stated["per-tensor-float8e4m3"]["block_size"] == 0
+
+
+@pytest.mark.parametrize("name", sorted(NOT_ONNX))
+def test_onnx_parameters_refuse_a_record_onnx_cannot_state(name: str) -> None:
+    record = record_of(name)
+    record.validate()
+    with pytest.raises(ValueError) as refused:
+        record.onnx_parameters()
+    assert str(refused.value) == (
+        "onnx_parameters: ONNX has one axis and one block size and cannot state blocks "
+        f"{NOT_ONNX[name]}."
+    )
+    # PyTorch has no quantized tensor with blocks either.
+    with pytest.raises(ValueError, match="^to_torch: PyTorch has no quantized tensor"):
+        record.to_torch()
+
+
+def test_blocks_onnx_states_in_one_way() -> None:
+    values = numpy.zeros((2, 3), dtype=numpy.int8)
+
+    def parameters(blocks: list[int] | None, scale_shape: tuple[int, ...]) -> tuple[int, int]:
+        record = QuantizedTensor(
+            Blocks=blocks, Scale=numpy.ones(scale_shape, dtype=numpy.float32), Values=values
+        )
+        stated = record.onnx_parameters()
+        return stated["axis"], stated["block_size"]
+
+    # Per tensor: None or all zeros, with ONNX's default axis.
+    assert parameters(None, ()) == (1, 0)
+    assert parameters([0, 0], ()) == (1, 0)
+    assert parameters([0, 1], (3,)) == (1, 0)
+    assert parameters([2, 1], (1, 3)) == (0, 2)
+    # Every block 1: one scale per element, block size 1 on the default axis.
+    assert parameters([1, 1], (2, 3)) == (1, 1)
+    for blocks, shape in (([2, 2], (1, 2)), ([0, 2], (2,)), ([3, 0], (1,))):
+        with pytest.raises(ValueError, match="^onnx_parameters: ONNX has one axis"):
+            parameters(blocks, shape)
+    # On rank 1, [1] is per axis and any other block is blocked.
+    line = numpy.zeros(4, dtype=numpy.int8)
+    per_axis = QuantizedTensor(Blocks=[1], Scale=numpy.ones(4, dtype=numpy.float32), Values=line)
+    assert (per_axis.onnx_parameters()["axis"], per_axis.onnx_parameters()["block_size"]) == (0, 0)
+    blocked = QuantizedTensor(Blocks=[3], Scale=numpy.ones(2, dtype=numpy.float32), Values=line)
+    assert (blocked.onnx_parameters()["axis"], blocked.onnx_parameters()["block_size"]) == (0, 3)
+    assert onnx_round_trip(blocked).Blocks == [3]
+
+
 def _broadcast(record: QuantizedTensor, parameter: Any) -> Any:
     """A scale or zero point laid out against the logical shape, as ONNX does."""
     wide = parameter.astype(numpy.float64)
     logical = record.logical_shape
-    if wide.ndim == 0:
-        return wide
-    axis = record.Axis
-    assert axis is not None
-    if not record.BlockSize:
-        shape = [1] * len(logical)
-        shape[axis] = logical[axis]
-        return wide.reshape(shape)
-    return numpy.repeat(wide, record.BlockSize, axis=axis).take(
-        numpy.arange(logical[axis]), axis=axis
-    )
+    blocks = record.Blocks
+    if blocks is None or not any(blocks):
+        return wide.reshape(())
+    for d, block in enumerate(blocks):
+        if block == 0:
+            wide = numpy.expand_dims(wide, d)
+        else:
+            wide = numpy.repeat(wide, block, axis=d).take(numpy.arange(logical[d]), axis=d)
+    return wide
 
 
 def test_four_bit_values_as_ml_dtypes_arrays_and_as_codes() -> None:
@@ -807,17 +1029,17 @@ def test_per_tensor_or_not() -> None:
     y4 = numpy.array([1, 2, 3, 4], dtype=numpy.int8)
     # A scalar y_scale is per tensor whatever axis and block_size are.
     scalar = QuantizedTensor.from_onnx(y4, numpy.float32(0.5), block_size=4)
-    assert (scalar.Axis, scalar.BlockSize, scalar.Scale.shape) == (None, 0, ())
+    assert (scalar.Blocks, scalar.Scale.shape) == (None, ())
     # A [1] y_scale on a rank-1 y with the default axis 1 (outside y): per tensor.
     one = QuantizedTensor.from_onnx(y4, numpy.array([0.5], dtype=numpy.float32))
-    assert (one.Axis, one.BlockSize, one.Scale.shape) == (None, 0, ())
+    assert (one.Blocks, one.Scale.shape) == (None, ())
     # ... and it comes back as a scalar.
     assert one.onnx_parameters()["y_scale"].shape == ()
     # A [1] y_scale with block_size 4 on y of [4]: blocked on axis 0, and refused with axis 1.
     blocked = QuantizedTensor.from_onnx(
         y4, numpy.array([0.5], dtype=numpy.float32), axis=0, block_size=4
     )
-    assert (blocked.Axis, blocked.BlockSize, blocked.Scale.shape) == (0, 4, (1,))
+    assert (blocked.Blocks, blocked.Scale.shape) == ([4], (1,))
     with pytest.raises(ValueError) as refused:
         QuantizedTensor.from_onnx(y4, numpy.array([0.5], dtype=numpy.float32), block_size=4)
     assert str(refused.value) == "from_onnx: axis 1 is outside y of rank 1."
@@ -825,28 +1047,72 @@ def test_per_tensor_or_not() -> None:
     row = QuantizedTensor.from_onnx(
         numpy.array([[1, 2, 3]], dtype=numpy.int8), numpy.array([0.5], dtype=numpy.float32), axis=0
     )
-    assert (row.Axis, row.BlockSize, row.Scale.shape) == (0, 0, (1,))
+    assert (row.Blocks, row.Scale.shape) == ([1, 0], (1,))
     # A negative axis counts from the end and is normalized.
     last = QuantizedTensor.from_onnx(
         numpy.zeros((2, 3), dtype=numpy.int8), numpy.ones(3, dtype=numpy.float32), axis=-1
     )
-    assert last.Axis == 1
+    assert last.Blocks == [0, 1]
+    # Blocked along the last axis of a rank-3 y: the block size there, 1 elsewhere.
+    groups = QuantizedTensor.from_onnx(
+        numpy.zeros((2, 3, 8), dtype=numpy.int8),
+        numpy.ones((2, 3, 2), dtype=numpy.float32),
+        axis=-1,
+        block_size=4,
+    )
+    assert groups.Blocks == [1, 1, 4]
+    stated = groups.onnx_parameters()
+    assert (stated["axis"], stated["block_size"]) == (2, 4)
 
 
-def test_scale_dtypes() -> None:
+def test_a_scale_keeps_its_type_through_onnx() -> None:
     y = numpy.array([[1, 2], [3, 4]], dtype=numpy.int8)
-    half = numpy.array([0.5, 0.25], dtype=numpy.float16)
-    record = QuantizedTensor.from_onnx(y, half, axis=0)
-    assert record.Scale.element == TruIdentifier.FLOAT32
-    assert record.onnx_parameters()["y_scale"].dtype == numpy.float32
-    assert record.onnx_parameters(scale_dtype="float16")["y_scale"].dtype == numpy.float16
-    assert record.onnx_parameters(scale_dtype=numpy.float16)["y_scale"].tolist() == [0.5, 0.25]
-    bf16 = record.onnx_parameters(scale_dtype="bfloat16")["y_scale"]
-    assert bf16.dtype == ml_dtypes.bfloat16 and bf16.astype(numpy.float32).tolist() == [0.5, 0.25]
+    for dtype, element in (
+        (numpy.float16, TruIdentifier.FLOAT16),
+        (ml_dtypes.bfloat16, TruIdentifier.BFLOAT16),
+        (numpy.float32, TruIdentifier.FLOAT32),
+        (numpy.float64, TruIdentifier.FLOAT64),
+    ):
+        scale = numpy.array([0.5, 0.25], dtype=dtype)
+        record = QuantizedTensor.from_onnx(y, scale, axis=0)
+        assert record.Scale.element == element
+        back = record.onnx_parameters()["y_scale"]
+        assert back.dtype == scale.dtype and back.tobytes() == scale.tobytes()
+        assert record.dequantize().tolist() == [[0.5, 1.0], [0.75, 1.0]]
+        # And over the wire.
+        assert parse(compose(record)).onnx_parameters()["y_scale"].dtype == scale.dtype
+    # An E8M0 scale is not an element of the record: it widens to Float32, exactly.
     e8m0 = numpy.array([0.5, 4.0], dtype=ml_dtypes.float8_e8m0fnu)
-    assert QuantizedTensor.from_onnx(y, e8m0, axis=0).Scale.values() == [0.5, 4.0]
-    with pytest.raises(ValueError, match="scale_dtype float64 is not float32, float16 or bfloat16"):
-        record.onnx_parameters(scale_dtype="float64")
+    widened = QuantizedTensor.from_onnx(y, e8m0, axis=0)
+    assert widened.Scale.element == TruIdentifier.FLOAT32
+    assert widened.Scale.values() == [0.5, 4.0]
+    with pytest.raises(TypeError, match="^from_onnx: a scale of complex128 is not a float scale.$"):
+        QuantizedTensor.from_onnx(y, numpy.array([1j, 2j]), axis=0)
+    with pytest.raises(TypeError):
+        record.onnx_parameters(scale_dtype="float16")  # type: ignore[call-arg]
+
+
+def test_a_float64_scale_round_trips_with_its_bits() -> None:
+    # 0.001 and 1/3 are not Float32 values: narrowed, they would come back changed.
+    y = numpy.array([[1, -2, 3], [-4, 5, -6]], dtype=numpy.int8)
+    scale = numpy.array([0.001, 1 / 3], dtype=numpy.float64)
+    assert scale.astype(numpy.float32).astype(numpy.float64).tolist() != scale.tolist()
+    record = QuantizedTensor.from_onnx(y, scale, axis=0)
+    assert str(record.Scale) == "Tensor<Float64>[2]"
+    back = parse(compose(record))
+    assert isinstance(back, QuantizedTensor)
+    parameters = back.onnx_parameters()
+    assert parameters["y_scale"].dtype == numpy.float64
+    assert parameters["y_scale"].tobytes() == scale.tobytes()
+    again = QuantizedTensor.from_onnx(
+        parameters["y"], parameters["y_scale"], parameters["y_zero_point"], axis=parameters["axis"]
+    )
+    assert compose(again) == compose(record)
+    # The fixture's vector, and a Python number, which is a binary64.
+    assert compose(onnx_round_trip(record_of("scale-float64"))).hex() == QUANTIZED["scale-float64"]["hex"]
+    number = quantize_linear(numpy.array([0.3, 0.6]), 0.1, element=t.i8)
+    assert number.Scale.element == TruIdentifier.FLOAT64 and number.Scale.values() == [0.1]
+    assert number.Values.values() == [3, 6]
 
 
 def test_zero_points() -> None:
@@ -893,7 +1159,8 @@ def test_quantize_linear_by_hand() -> None:
     x = numpy.array([[0.5, -1.0, 1.5], [-2.0, 2.5, -3.0]])
     record = quantize_linear(x, numpy.array([0.5, 0.25], dtype=numpy.float32), axis=0, element=t.i8)
     assert record.Values.values() == [1, -2, 3, -8, 10, -12]
-    assert record.ZeroPoint is None and record.Axis == 0
+    assert record.ZeroPoint is None and record.Blocks == [1, 0]
+    assert record.Scale.element == TruIdentifier.FLOAT32
     # Round to nearest even, plus the zero point, clamped; saturate does not apply to integers.
     ints = quantize_linear(
         numpy.array([0.5, 1.5, 2.5, -0.5, 1000.0, -1000.0, math.inf]),
@@ -925,7 +1192,7 @@ def test_quantize_linear_blocked_and_its_refusals() -> None:
     x = numpy.arange(12, dtype=numpy.float64).reshape(2, 6)
     scale = numpy.array([[1, 2], [4, 8]], dtype=numpy.float32)
     record = quantize_linear(x, scale, axis=1, block_size=4, element=t.i16)
-    assert (record.Axis, record.BlockSize) == (1, 4)
+    assert record.Blocks == [1, 4]
     # 2.5, 1.5 and 2.25 round to even; 6 / 4 = 1.5 to 2.
     assert record.Values.values() == [0, 1, 2, 3, 2, 2, 2, 2, 2, 2, 1, 1]
     numpy.testing.assert_array_equal(record.dequantize(), [[0, 1, 2, 3, 4, 4], [8, 8, 8, 8, 8, 8]])
@@ -948,14 +1215,47 @@ def test_quantize_linear_blocked_and_its_refusals() -> None:
 
 def test_from_float8_takes_ndarrays_and_its_axis_rule() -> None:
     values = numpy.array([[1, -2], [0.5, 448]], dtype=ml_dtypes.float8_e4m3fn)
-    record = QuantizedTensor.from_float8(values, 0.25)
+    record = QuantizedTensor.from_float8(values, numpy.float32(0.25))
     assert compose(record).hex() == QUANTIZED["per-tensor-float8e4m3"]["hex"]
+    # A Python number is a binary64, and stays one.
+    assert QuantizedTensor.from_float8(values, 0.25).Scale.element == TruIdentifier.FLOAT64
     groups = QuantizedTensor.from_float8(values, numpy.ones((2, 1), dtype=numpy.float32), axis=1, block_size=2)
-    assert (groups.Axis, groups.BlockSize) == (1, 2)
+    assert groups.Blocks == [1, 2]
     with pytest.raises(ValueError, match="from_float8: a scale of rank 2 needs an axis."):
         QuantizedTensor.from_float8(values, numpy.ones((2, 1), dtype=numpy.float32))
     with pytest.raises(TypeError, match="not float8_e4m3fn or float8_e5m2"):
         QuantizedTensor.from_float8(numpy.zeros(2, dtype=numpy.int8), 1.0)
+
+
+def test_from_float8_takes_blocks_in_two_dimensions() -> None:
+    # Block-wise FP8 weights: one scale per block of 2 by 3.
+    weights = numpy.arange(24, dtype=numpy.float32).reshape(4, 6)
+    values = weights.astype(ml_dtypes.float8_e4m3fn)
+    scale = numpy.array([[0.5, 0.25], [2.0, 0.125]], dtype=numpy.float16)
+    record = QuantizedTensor.from_float8(values, scale, blocks=[2, 3])
+    assert record.Blocks == [2, 3] and str(record.Scale) == "Tensor<Float16>[2,2]"
+    back = parse(compose(record))
+    assert isinstance(back, QuantizedTensor) and back.Blocks == [2, 3]
+    # What E4M3 kept of the weights (17 is not one of its values), times the scale of its block.
+    kept = values.astype(numpy.float64)
+    assert kept[2, 5] == 16 and kept[0, 5] == 5
+    expected = kept * numpy.repeat(numpy.repeat(scale.astype(numpy.float64), 2, axis=0), 3, axis=1)
+    numpy.testing.assert_array_equal(back.dequantize(), expected.astype(numpy.float32))
+    # Neither ONNX nor a PyTorch quantized tensor states it.
+    with pytest.raises(ValueError) as onnx:
+        back.onnx_parameters()
+    assert str(onnx.value) == (
+        "onnx_parameters: ONNX has one axis and one block size and cannot state blocks [2,3]."
+    )
+    with pytest.raises(ValueError, match="^to_torch: PyTorch has no quantized tensor"):
+        back.to_torch()
+    with pytest.raises(QuantizedTensorError) as shape:
+        QuantizedTensor.from_float8(values, scale, blocks=[2, 2])
+    assert str(shape.value) == (
+        "QuantizedTensor `Scale` is Tensor<Float16>[2,2]; blocks [2,2] of [4,6] need [2,3]."
+    )
+    with pytest.raises(ValueError, match="^from_float8: blocks is given without axis"):
+        QuantizedTensor.from_float8(values, scale, axis=0, blocks=[2, 3])
 
 
 def test_to_torch_and_to_float8_refuse_before_importing_torch() -> None:
@@ -975,9 +1275,11 @@ TORCH_NAMES = [
     for name, entry in QUANTIZED.items()
     if entry["fields"]["Values"]["dtype"] in ("int8", "uint8", "int32")
     and entry["fields"]["Packing"] == 0
-    and entry["fields"]["BlockSize"] == 0
+    and (
+        entry["fields"]["Blocks"] is None
+        or sorted(entry["fields"]["Blocks"]) == [0] * (len(entry["fields"]["Blocks"]) - 1) + [1]
+    )
     and entry["fields"]["Scale"] is not None
-    and len(entry["fields"]["Scale"]["shape"]) <= 1
     and entry["fields"]["Values"]["shape"]
 ]
 FLOAT8_NAMES = [
@@ -987,13 +1289,24 @@ FLOAT8_NAMES = [
 ]
 
 
+def test_the_vectors_cover_both_torch_conversions() -> None:
+    assert {"per-channel-int8", "per-tensor-uint8-zero-point", "scale-float16"} <= set(TORCH_NAMES)
+    assert "blocked-axis-1" not in TORCH_NAMES and "blocks-2-by-3" not in TORCH_NAMES
+    assert {"per-tensor-float8e4m3", "per-channel-float8e5m2-rank-3"} <= set(FLOAT8_NAMES)
+
+
 @pytest.mark.parametrize("name", TORCH_NAMES)
 def test_to_torch_round_trips(name: str) -> None:
     torch = pytest.importorskip("torch")
     record = record_of(name)
     q = record.to_torch()
     assert isinstance(q, torch.Tensor) and q.is_quantized
-    back = QuantizedTensor.from_torch(q, strict=True)
+    back = QuantizedTensor.from_torch(q)
+    # PyTorch holds every scale as a binary64: the scale comes back as Float64, with the value
+    # it had, and everything else as it was.
+    assert back.Scale.element == TruIdentifier.FLOAT64
+    assert back.Scale.values() == record.Scale.values()
+    back.Scale = record.Scale
     assert compose(back).hex() == QUANTIZED[name]["hex"]
     numpy.testing.assert_array_equal(q.dequantize().numpy(), record.dequantize())
 
@@ -1004,8 +1317,8 @@ def test_to_float8_round_trips(name: str) -> None:
     record = record_of(name)
     values, scale = record.to_float8()
     assert values.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-    assert scale.dtype == torch.float32
-    back = QuantizedTensor.from_float8(values, scale, axis=record.Axis, block_size=record.BlockSize)
+    assert str(scale.dtype).removeprefix("torch.") == QUANTIZED[name]["fields"]["Scale"]["dtype"]
+    back = QuantizedTensor.from_float8(values, scale, blocks=record.Blocks)
     assert compose(back).hex() == QUANTIZED[name]["hex"]
 
 
@@ -1014,18 +1327,23 @@ def test_from_torch_scales_and_refusals() -> None:
     q = torch.quantize_per_tensor(torch.tensor([0.1, 0.2]), 0.1, 3, torch.quint8)
     record = QuantizedTensor.from_torch(q)
     assert record.Values.element == TruIdentifier.UINT8 and record.ZeroPoint.values() == [3]
-    # 0.1 does not survive Float32.
-    with pytest.raises(ValueError, match="does not round-trip through Float32"):
-        QuantizedTensor.from_torch(q, strict=True)
+    # 0.1 does not survive Float32, and does not have to: the scale is a Float64, and comes
+    # back with the bits PyTorch had.
+    assert record.Scale.element == TruIdentifier.FLOAT64 and record.Scale.values() == [0.1]
+    assert parse(compose(record)).to_torch().q_scale() == q.q_scale() == 0.1
+    with pytest.raises(TypeError):
+        QuantizedTensor.from_torch(q, strict=True)  # type: ignore[call-arg]
     per_channel = torch.quantize_per_channel(
         torch.tensor([[1.0, -1.0], [2.0, -2.0]]),
-        torch.tensor([0.5, 0.25], dtype=torch.float64),
+        torch.tensor([0.1, 0.25], dtype=torch.float64),
         torch.tensor([0, 0]),
         0,
         torch.qint8,
     )
-    channels = QuantizedTensor.from_torch(per_channel, strict=True)
-    assert channels.Axis == 0 and channels.ZeroPoint is None
+    channels = QuantizedTensor.from_torch(per_channel)
+    assert channels.Blocks == [1, 0] and channels.ZeroPoint is None
+    assert channels.Scale.element == TruIdentifier.FLOAT64 and channels.Scale.values() == [0.1, 0.25]
+    assert channels.to_torch().q_per_channel_scales().tolist() == [0.1, 0.25]
     numpy.testing.assert_allclose(
         channels.dequantize(), per_channel.dequantize().numpy(), atol=0.5
     )

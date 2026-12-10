@@ -226,7 +226,9 @@ if isinstance(result, TensorLease):
 (256 MiB) of leased arguments per connection and a caller `maximum_result_load` (256 MiB) per
 result; `maximum_bytes` bounds one parameter, refused before any read. A handle belongs to the
 session it came from, and a result handle that is never released ends after `lease_idle_timeout`
-(60 s) on the node. Events are not leased: an event whose argument a subscriber's limits refuse is
+(60 s) on the node. A leased result is a copy taken when the function returned, so a later write
+to the tensor does not reach a caller that is still loading it (`lease_copies="results"`, the
+default; `"all"` copies leased arguments too and `"none"` copies nothing). Events are not leased: an event whose argument a subscriber's limits refuse is
 skipped for that subscriber (`on_event_refused`).
 
 ### FP8 and quantized tensors
@@ -240,8 +242,10 @@ and `saturate=True` clamps to the largest finite value. `float8_e4m3_value(bits)
 tensor is handed over as an `ndarray` of `ml_dtypes.float8_e4m3fn` or `float8_e5m2`.
 
 `QuantizedTensor` holds quantized values (`Int8`, `UInt8`, `Int16`, `UInt16`, `Int32` or FP8, or
-4-bit values packed two to a byte) with their `Float32` scale, zero point, axis and block size:
-per tensor, per axis or blocked, the forms of ONNX `QuantizeLinear` and PyTorch. Every Esiur
+4-bit values packed two to a byte) with their scale (a tensor of `Float16`, `BFloat16`, `Float32`
+or `Float64`), zero point and `Blocks`, one block size per dimension or `None`: per tensor, per
+axis or blocked, the forms of ONNX `QuantizeLinear` and PyTorch, and blocks in several dimensions
+(`QuantizedTensor.per_axis(rank, axis)` and `blocked(rank, axis, block_size)` make the list). Every Esiur
 library has it built in. It is checked where it meets a member (`validate()`), and
 `dequantize()` gives a `float32` array.
 
@@ -256,6 +260,7 @@ params = q.onnx_parameters()                    # y, y_scale, y_zero_point, axis
 q = QuantizedTensor.from_onnx(y, y_scale, axis=0)
 q = quantize_linear(x, scale, axis=0, element=t.i8)
 q = QuantizedTensor.from_float8(values, scale)  # a torch.float8_e4m3fn tensor and its scale
+q = QuantizedTensor.from_float8(values, scale, blocks=[128, 128])   # one scale per block
 ```
 
 `torch` is imported only by the PyTorch conversions and `onnx` never: they take and return NumPy

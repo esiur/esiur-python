@@ -280,8 +280,7 @@ async def test_a_ts_client_exchanges_fp8_tensors_and_quantized_records_with_a_py
                 "bytes": [0x3C, 0x7C, 0x7E],
             }
             fp8 = {
-                "axis": None,
-                "blockSize": 0,
+                "blocks": None,
                 "packing": 0,
                 "width": 0,
                 "zeroPoint": None,
@@ -311,7 +310,7 @@ async def test_a_ts_client_exchanges_fp8_tensors_and_quantized_records_with_a_py
             # client's leased Values) and position 8 (the reply's, a handle under the handle API).
             assert reads, "the node read the leased Values of the esiur-ts client"
             assert result["perChannel"] == {
-                "axis": 0,
+                "blocks": [1, 0],
                 "type": "Tensor<Int8>[64,64]",
                 "same": True,
                 "scale": True,

@@ -20,6 +20,7 @@ from esiur.data.ragged import RaggedTensor
 from esiur.data.tensor import is_tensor
 from esiur.data.tru import TUPLE_IDENTIFIERS, Tru, TruComposite, TruTypeDef
 from esiur.data.wellknown import well_known_by_id, well_known_definition_of
+from esiur.data.wire_notes import copy_wire_notes
 
 from .leases import TensorLease
 
@@ -104,6 +105,8 @@ def lease_positions(value: Any, registry: TypeRegistry | None) -> LeasePositions
             for name, slot in fields:
                 if slot is not None:
                     definition.set_property(copied, name, slot.replacement)
+            # A relayed built-in record keeps the fields that arrived outside their declaration.
+            copy_wire_notes(value, copied)
             return copied
 
         return LeasePositions(present, rebuild_record, value)

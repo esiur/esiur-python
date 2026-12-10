@@ -29,7 +29,7 @@ from esiur.data import (
 )
 from esiur.data.leases import compose_lease_ended, region_request_tail
 from esiur.data.widths import UInt32, UInt64
-from esiur.net import EpConnection, EpServer, ParserConfiguration, TensorLease
+from esiur.net import EpConnection, EpServer, LeaseCopies, ParserConfiguration, TensorLease
 from esiur.net.leases import LeaseAdmission
 from esiur.net.packets import EpPacket, EpPacketNotification, EpPacketReply, EpPacketRequest
 from esiur.net.sockets import TcpSocket
@@ -725,7 +725,10 @@ async def test_a_result_lease_nobody_reads_ends_with_lease_ended_timeout() -> No
 
 
 async def test_idle_deadlines_start_again_with_reads_and_stop_while_a_read_waits_or_a_call_names_the_lease() -> None:
-    client, server = await pair(server=EpConnection(lease_idle_timeout=0.15))
+    # By reference, so that the tensor a return to owner resolves to can be told by identity.
+    client, server = await pair(
+        server=EpConnection(lease_idle_timeout=0.15, lease_copies=LeaseCopies.NONE)
+    )
     server.send_bound = 1024
     fake = Unsent(server)
     tensor = counting((8, 8))
@@ -1039,7 +1042,7 @@ def test_the_settings_have_the_defaults_of_the_document() -> None:
     assert connection.maximum_leases == 1024
     assert connection.lease_idle_timeout == 60.0
     assert connection.maximum_pending_lease_reads == 64
-    assert connection.lease_copies is False
+    assert connection.lease_copies is LeaseCopies.RESULTS
     assert connection.lease_read_window == 4
     assert connection.lease_stall_timeout == 30.0
     assert connection.inline_tensor_limit == 0

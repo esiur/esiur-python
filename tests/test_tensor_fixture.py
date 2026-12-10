@@ -173,7 +173,7 @@ def same_ragged(value: Any, expected: RaggedTensor, mapping: str) -> None:
 def test_the_fixture_is_the_one_this_library_speaks() -> None:
     assert FIXTURE["fixtureVersion"] == 1
     assert FIXTURE["protocolVersion"] == 2
-    assert sum(len(v) for v in FIXTURE.values() if isinstance(v, list)) == 1166
+    assert sum(len(v) for v in FIXTURE.values() if isinstance(v, list)) == 1197
     # The element types of the fixture are those of this library.
     assert set(ELEMENTS) == {entry["element"] for entry in FIXTURE["tensors"]}
     assert len(ELEMENTS) == ELEMENT_COUNT
@@ -655,7 +655,7 @@ def test_heads_where_a_value_is_expected(entry: dict[str, Any]) -> None:
 
 # ---- quantized tensors (docs/tensor-quantized.md) ---------------------------------------------
 
-QUANTIZED_FIELDS = ("Axis", "BlockSize", "Packing", "Scale", "Values", "Width", "ZeroPoint")
+QUANTIZED_FIELDS = ("Blocks", "Packing", "Scale", "Values", "Width", "ZeroPoint")
 QUANTIZED_TENSOR_FIELDS = ("Scale", "Values", "ZeroPoint")
 
 
@@ -667,14 +667,14 @@ def quantized_record(fields: dict[str, Any], mapping: str = "tensor") -> Quantiz
         if value is None:
             return None
         if is_ragged(value):
-            # A ragged value, which rule 1 refuses (docs/tensor-ragged.md, "Quantized tensors").
+            # A ragged value, which rules 1 and 3 refuse (docs/tensor-ragged.md, "Quantized
+            # tensors").
             return ragged_of(value, value["data"])
         whole = Tensor(DTYPES[value["dtype"]], value["shape"], bytes.fromhex(value["data"]))
         return given(whole, mapping)
 
     return QuantizedTensor(
-        Axis=fields["Axis"],
-        BlockSize=fields["BlockSize"],
+        Blocks=fields["Blocks"],
         Packing=fields["Packing"],
         Scale=tensor(fields["Scale"]),
         Values=tensor(fields["Values"]),
@@ -705,8 +705,14 @@ def describe_quantized(value: Any, mapping: str) -> dict[str, Any]:
                 "shape": list(received.shape),
                 "data": bytes(received.to_bytes()).hex(),
             }
+        elif name in QUANTIZED_TENSOR_FIELDS:
+            assert field is None, (name, field)
+        elif name == "Blocks":
+            assert field is None or (
+                type(field) is list and all(type(item) is int for item in field)
+            ), field
         else:
-            assert field is None or type(field) is int, (name, field)
+            assert type(field) is int, (name, field)
         described[name] = field
     return described
 
@@ -779,11 +785,14 @@ def test_the_fixture_covers_the_quantized_sections() -> None:
         r"^QuantizedTensor `Values` with packing Int4 and width \d+ must have \d+ in its last dimension, not \d+\.$",
         r"^QuantizedTensor `Width` must be 0 without a packing, not \d+\.$",
         r"^QuantizedTensor `Scale` must not be null\.$",
-        r"^QuantizedTensor `Axis` \d+ is outside values of rank \d+\.$",
-        r"^QuantizedTensor `Scale` of rank 0 must have a null `Axis` and block size 0\.$",
-        r"^QuantizedTensor `Scale` of rank \d+ needs an `Axis`\.$",
-        r"^QuantizedTensor `Scale` is Tensor<Float32>\[[\d,]*\] and the values have \d+ along axis \d+\.$",
-        r"^QuantizedTensor `Scale` is Tensor<Float32>\[[\d,]*\]; block size \d+ on axis \d+ of \[[\d,]*\] needs \[[\d,]*\]\.$",
+        r"^QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Tensor<Int8>\[2\]\.$",
+        r"^QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Ragged<Float32>\[2,~\]\.$",
+        r"^QuantizedTensor `Blocks` has 3 items and the values have rank 2\.$",
+        r"^QuantizedTensor `Blocks` has 0 items and the values have rank 2\.$",
+        r"^QuantizedTensor `Scale` is Tensor<Float32>\[4,1\]; blocks \[1,4\] of \[4,6\] need \[4,2\]\.$",
+        r"^QuantizedTensor `Scale` is Tensor<Float64>\[4,2\]; blocks \[2,3\] of \[4,6\] need \[2,2\]\.$",
+        r"^QuantizedTensor `Scale` is Tensor<Float32>\[3\]; blocks null of \[3\] need \[\]\.$",
+        r"^QuantizedTensor `Scale` is Tensor<Float32>\[2\]; blocks \[0,0\] of \[2,3\] need \[\]\.$",
         r"^QuantizedTensor `ZeroPoint` must be null or a tensor of \w+ with shape \[[\d,]*\]\.$",
         r"^QuantizedTensor `ZeroPoint` must be null with packing Float4E2M1\.$",
         r"^QuantizedTensor `Values` with packing 9 must be a tensor of UInt8 of rank 1 or more, not ",
@@ -968,6 +977,17 @@ def test_quantized_rejects(entry: dict[str, Any], mapping: str) -> None:
     assert (outcomes["attachReply"], outcomes["notification"]) == ("attachFails", "dropped")
 
 
+#: The entries of ``quantizedFields`` this library does not forward byte for byte, as esiur-ts
+#: does not: a typed list of integers with an item out of range is a plain ``list`` of ``int``
+#: once decoded, and a number in a ``Dynamic`` field keeps no width. What is forwarded is
+#: refused with the same message (docs/tensor-quantized.md, rule 0, on relays).
+NOT_FORWARDED_AS_RECEIVED = (
+    "blocks-int32-list-negative",
+    "blocks-uint64-list-2pow32",
+    "values-uint8",
+)
+
+
 @pytest.mark.parametrize("entry", named("quantizedFields"))
 def test_quantized_fields(entry: dict[str, Any]) -> None:
     # Rule 0: the parser never validates and keeps each integer field as the wire gave it.
@@ -980,7 +1000,13 @@ def test_quantized_fields(entry: dict[str, Any]) -> None:
                 refused_by()
             assert str(refused.value) == entry["message"]
         # Composed again, as a relay forwards it, the record is written as it was received.
-        assert compose(read).hex() == entry["hex"]
+        forwarded = compose(read)
+        assert (forwarded.hex() != entry["hex"]) == (entry["name"] in NOT_FORWARDED_AS_RECEIVED)
+        again = parse(forwarded)
+        assert isinstance(again, QuantizedTensor)
+        with pytest.raises(QuantizedTensorError) as refused_again:
+            again.validate()
+        assert str(refused_again.value) == entry["message"]
         return
     read.validate()
     # The same record with the declared types: one of the quantized entries.
@@ -996,18 +1022,55 @@ def test_quantized_fields(entry: dict[str, Any]) -> None:
 
 def test_quantized_fields_has_the_entries_of_the_document() -> None:
     assert [d["name"] for d in FIXTURE["quantizedFields"]] == [
-        "axis-uint16-300",
         "packing-uint16-300",
-        "blocksize-int8-minus-1",
         "width-uint64-2pow32",
-        "blocksize-null",
-        "width-null",
+        "width-int8-minus-1",
         "packing-null",
-        "axis-int8-blocksize-uint64",
+        "width-null",
+        "packing-float32",
+        "packing-float32-300",
+        "packing-float64-fraction",
+        "width-float64",
+        "packing-decimal",
+        "packing-bool",
+        "width-bool",
+        "width-string",
+        "packing-and-width",
+        "width-and-blocks",
+        "blocks-float32-list",
+        "blocks-list",
+        "blocks-uint8",
+        "blocks-string",
+        "blocks-int32-list-negative",
+        "blocks-uint64-list-2pow32",
+        "values-uint8",
+        "scale-string",
         "width-uint16",
+        "packing-int64-width-uint64",
+        "blocks-typed",
+        "blocks-uint8-list",
+        "blocks-int32-list",
+        "blocks-uint64-list",
     ]
     for entry in FIXTURE["quantizedFields"]:
         assert list(entry) == ["name", "hex", "message", "dequantized"]
+    # The messages of rule 0, and the ones with no tail of rules 1 and 3: the same in every
+    # library.
+    assert {d["message"] for d in FIXTURE["quantizedFields"] if d["message"] is not None} == {
+        "QuantizedTensor `Packing` must be an integer from 0 to 255, not 300.",
+        "QuantizedTensor `Packing` must be an integer from 0 to 255.",
+        "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not 4294967296.",
+        "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not -1.",
+        "QuantizedTensor `Width` must be an integer from 0 to 4294967295.",
+        "QuantizedTensor `Blocks` must be null or a list of integers from 0 to 4294967295.",
+        "QuantizedTensor `Values` must be a tensor of a quantized element type.",
+        "QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64.",
+    }
+    # A float is never named, whatever its value.
+    by_name = {d["name"]: d for d in FIXTURE["quantizedFields"]}
+    assert by_name["packing-float32-300"]["message"] == (
+        "QuantizedTensor `Packing` must be an integer from 0 to 255."
+    )
 
 
 # ---- ragged tensors (docs/tensor-ragged.md) ----------------------------------------------------
