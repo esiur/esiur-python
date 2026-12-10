@@ -1034,6 +1034,106 @@ async def test_two_clients_see_a_region_write_of_one() -> None:
         await cluster.close()
 
 
+async def test_an_empty_region_is_a_write_like_any_other_and_a_read_of_one_has_no_elements() -> (
+    None
+):
+    # docs/tensor-region-writes.md, "Node", and docs/tensor-large.md (review-follow-ups.md,
+    # item 7): Base is checked, the property takes the next revision, every attached connection
+    # gets PropertyRegionModified with a tensor of no elements, and no element changes.
+    cluster, node, remote = await started(allocation=0)
+    other = EpConnection()
+    try:
+        assert node.instance is not None
+        a, b = MemorySocket.pair()
+        serving = EpConnection(warehouse=cluster.warehouse)
+        serving.start_responder_handshake()
+        serving.assign(b)
+        other.start_initiator_handshake("example.test")
+        other.assign(a)
+        await other.when_ready()
+        second = await other.get("sys/node")
+        seen: list[PropertyModification] = []
+        second.on_modification("weights", seen.append)
+
+        stale = remote.age("weights")
+        node.fill_rows(0, 1, 1)
+        await eventually(lambda: cluster.in_step(remote) and cluster.in_step(second))
+        before = node.snapshot()
+        age = node.instance.age_of(0)
+        seen.clear()
+        empty = Tensor(t.f32, (0, COLUMNS), b"")
+
+        # A conditional one loses against a revision it does not build on.
+        with pytest.raises(AsyncException) as conflict:
+            await remote.set_region("weights", (3, 0), empty, base_age=stale)
+        assert conflict.value.code == ExceptionCode.REVISION_CONFLICT
+        assert node.instance.age_of(0) == age and node.region_writes == 0
+
+        revision = await remote.set_region("weights", (3, 0), empty, base_age=age)
+        assert revision > age and revision == node.instance.age_of(0)
+        assert node.region_writes == 1
+        assert node.snapshot() == before
+        assert remote.age("weights") == revision
+        await eventually(lambda: second.age("weights") == revision)
+        (change,) = seen
+        assert change.age == revision and change.region is not None
+        assert change.region.offset == (3, 0)
+        assert as_tensor(change.region.value).shape == (0, COLUMNS)  # type: ignore[union-attr]
+        assert values_of(second.weights) == values_of(remote.weights) == before
+
+        # At the end of a dimension it fits; past it, it does not.
+        at_end = await remote.set_region("weights", (ROWS, 0), empty)
+        assert at_end > revision and node.snapshot() == before
+        with pytest.raises(AsyncException) as outside:
+            await cluster.client.send_request(
+                EpPacketRequest.SET_PROPERTY_REGION,
+                node.instance.id,
+                0,
+                None,
+                TypedList(t.u32, [ROWS + 1, 0]),
+                empty,
+            )
+        assert outside.value.message == (
+            "Property `weights` is Tensor<Float32>[64,256] and has no region of size [0,256] "
+            "at offset [65,0]."
+        )
+        assert node.instance.age_of(0) == at_end
+
+        # A read of an empty region answers [Age, Value] with a tensor of no elements, from the
+        # node and from the copy; past the end it is refused.
+        message = (
+            "Property `weights` is Tensor<Float32>[64,256] and has no region of size [0,256] "
+            "at offset [65,0]."
+        )
+        for offset, size in (((3, 0), (0, COLUMNS)), ((ROWS, 0), (0, 4)), ((2, COLUMNS), (5, 0))):
+            read_age, value = await cluster.client.send_request(
+                EpPacketRequest.GET_PROPERTY_REGION,
+                node.instance.id,
+                0,
+                TypedList(t.u32, list(offset)),
+                TypedList(t.u32, list(size)),
+            )
+            assert read_age == node.instance.age_of(0)
+            for part in (as_tensor(value), as_tensor(await remote.get_region("weights", offset, size))):
+                assert part is not None and part.shape == size, (offset, size)
+                assert part.to_bytes() == b""
+        with pytest.raises(AsyncException) as past:
+            await cluster.client.send_request(
+                EpPacketRequest.GET_PROPERTY_REGION,
+                node.instance.id,
+                0,
+                TypedList(t.u32, [ROWS + 1, 0]),
+                TypedList(t.u32, [0, COLUMNS]),
+            )
+        assert (past.value.type, past.value.message) == (ErrorType.EXCEPTION, message)
+        with pytest.raises(ValueError, match=r"has no region of size \[0,256\] at offset \[65,0\]"):
+            await remote.get_region("weights", (ROWS + 1, 0), (0, COLUMNS))
+    finally:
+        other.close()
+        await other.wait_closed()
+        await cluster.close()
+
+
 async def test_a_conditional_write_loses_against_another_modification_and_succeeds_on_retry() -> (
     None
 ):

@@ -90,7 +90,7 @@ from .tru import (
 from .typed import TypedList, TypedMap, TypedTuple
 from .typedefinfo import TypeDefInfo, TypeDefKind
 from .values import NotModified, ResourceId, ResourceLink
-from .wellknown import well_known_by_id, well_known_definition_of
+from .wellknown import note_well_known_record, well_known_by_id, well_known_definition_of
 from .widths import (
     Char16,
     Float32,
@@ -108,6 +108,7 @@ from .widths import (
 from .wire_notes import (
     WireFieldNote,
     arrived_outside_integer_declaration,
+    note_record_fields,
     note_wire_field,
     wire_field_note,
 )
@@ -1184,6 +1185,13 @@ def _parse_record(
         definition.set_property(instance, prop.name, value)
     for name, note in notes:
         note_wire_field(instance, name, note)
+    # The notes a receiver's check of a well-known record at any depth goes by
+    # (docs/tensor-quantized.md, "A record inside another value"): that the message held one,
+    # and the fields of the other records, which the check walks.
+    if well_known:
+        note_well_known_record()
+    elif not isinstance(instance, list | tuple | dict):
+        note_record_fields(type(instance), tuple(prop.name for prop in definition.properties))
     return instance
 
 

@@ -72,7 +72,7 @@ from esiur.data.leases import (
 from esiur.data.quantized import (
     QuantizedTensorError,
     validate_quantized_arguments,
-    validate_quantized_value,
+    validate_quantized_received,
 )
 from esiur.data.ragged import (
     RaggedTensor,
@@ -83,6 +83,7 @@ from esiur.data.ragged import (
 from esiur.data.tensor import tensor_byte_length
 from esiur.data.tensor_head import TensorHead, describe_head_mismatch
 from esiur.data.tru import Tru, is_well_known_id
+from esiur.data.wellknown import well_known_records_decoded
 from esiur.resource import Resource, ResourceCursor, TypeDef, Warehouse
 from esiur.security.authentication import (
     AuthenticationContext,
@@ -1632,11 +1633,16 @@ class EpConnection:
                 # returns none of them.
                 if pending.call is not None:
                     self._end_call_state(pending.call)
+                decoded_before = well_known_records_decoded()
                 value = self.decode(tdu)
-                # The result of a call is checked as it meets the caller: a QuantizedTensor that
-                # breaks a rule of its own fails the call locally (docs/tensor-quantized.md,
-                # "Validation").
-                refused = _quantized_refusal(value) if pending.call is not None else None
+                # The result of a call is checked as it meets the caller: a QuantizedTensor in it
+                # that breaks a rule of its own, the value or one at any depth, fails the call
+                # locally (docs/tensor-quantized.md, "Validation").
+                refused = (
+                    _quantized_refusal(value, well_known_records_decoded() != decoded_before)
+                    if pending.call is not None
+                    else None
+                )
                 if refused is not None:
                     self._settle_error(pending, refused)
                     return
@@ -1777,7 +1783,7 @@ class EpConnection:
         # before anything is read; one that fails releases the result's leases
         # (docs/tensor-quantized.md, "Heads and leases").
         def passes_its_rules() -> bool:
-            refused = _quantized_refusal(read.value)
+            refused = _quantized_refusal(read.value, read.well_known)
             if refused is None:
                 return True
             self.leases.release_handles(handles)
@@ -2023,6 +2029,7 @@ class EpConnection:
         limits = self.parser.parse_limits()
         for property_ in resource.typedef.properties:
             parts: list[Any] = []
+            decoded_before = well_known_records_decoded()
             for position in range(3):
                 reader = parse_state_with_length if position == 2 else parse_with_length
                 try:
@@ -2042,9 +2049,10 @@ class EpConnection:
                 parts.append(value)
                 offset += used
             age, date, value = parts
-            # A QuantizedTensor that breaks its own rules fails the attach of the resource with
-            # the rule's message (docs/tensor-quantized.md, "Validation").
-            refused = _quantized_refusal(value)
+            # A QuantizedTensor that breaks its own rules, the value or one at any depth inside
+            # it, fails the attach of the resource with the rule's message
+            # (docs/tensor-quantized.md, "Validation").
+            refused = _quantized_refusal(value, well_known_records_decoded() != decoded_before)
             if refused is not None:
                 raise refused
             state.append(
@@ -2309,30 +2317,35 @@ class EpConnection:
         """A ``PropertyModified`` or ``EventOccurred`` notification. Values that refer to
         resources are attached first, and nothing overtakes a notification still waiting for
         that, so listeners see changes in the order the peer made them."""
+        decoded_before = well_known_records_decoded()
         try:
             values = self._decode_notification(action, tdu)
         except (ParserError, NotImplementedError) as error:
             logger.error("EP closing a connection after an undecodable notification: %s", error)
             self.close()
             return
+        # The parser's note: a QuantizedTensor may be anywhere inside the value.
+        nested = well_known_records_decoded() != decoded_before
         previous = self._notifications
         if (previous is None or previous.done()) and not _has_remote_reference(values):
-            self._apply_notification(action, values)
+            self._apply_notification(action, values, nested)
         else:
-            self._notifications = self._spawn(self._queued_notification(previous, action, values))
+            self._notifications = self._spawn(
+                self._queued_notification(previous, action, values, nested)
+            )
 
     async def _queued_notification(
-        self, previous: asyncio.Task[None] | None, action: int, values: Any
+        self, previous: asyncio.Task[None] | None, action: int, values: Any, nested: bool
     ) -> None:
         if previous is not None:
             await asyncio.gather(previous, return_exceptions=True)
         try:
-            self._apply_notification(action, await self._resolve_value(values))
+            self._apply_notification(action, await self._resolve_value(values), nested)
         except Exception:
             logger.exception("EP closing a connection after a failed notification")
             self.close()
 
-    def _apply_notification(self, action: int, values: Any) -> None:
+    def _apply_notification(self, action: int, values: Any, nested: bool = False) -> None:
         # [instance id, generation, revision, date, member index, value]; a region update
         # carries [..., member index, base age, offset, elements]. What a later version adds
         # follows the value, and is not read.
@@ -2362,10 +2375,11 @@ class EpConnection:
                     )
                 else:
                     resource._discard_undecodable(index, cursor, value.error)
-            elif not region and (refused := _quantized_refusal(value)) is not None:
-                # A QuantizedTensor that breaks its own rules is dropped: a property keeps its
-                # value and nothing is asked again, since the node would send the same record
-                # (docs/tensor-quantized.md, "Validation").
+            elif not region and (refused := _quantized_refusal(value, nested)) is not None:
+                # A QuantizedTensor that breaks its own rules, the value or one at any depth
+                # inside it, is dropped: a property keeps its value and nothing is asked again,
+                # since the node would send the same record (docs/tensor-quantized.md,
+                # "Validation").
                 logger.warning(
                     "EP dropped a notification of member %d of resource %d: %s",
                     index,
@@ -3084,13 +3098,15 @@ def _reply_decode_failure(error: Exception) -> AsyncException:
     return AsyncException(ErrorType.MANAGEMENT, code, str(error))
 
 
-def _quantized_refusal(value: Any) -> AsyncException | None:
-    """How a value that is a QuantizedTensor breaking its own rules is refused where it meets
-    this side (docs/tensor-quantized.md, "Validation"): Execution ``RUNTIME_EXCEPTION`` with the
-    rule's message, caused by the :class:`~esiur.data.QuantizedTensorError`. ``None`` for a
-    value that passes, and for any value that is not a QuantizedTensor."""
+def _quantized_refusal(value: Any, nested: bool = False) -> AsyncException | None:
+    """How a received value with a QuantizedTensor breaking its own rules is refused where it
+    meets this side (docs/tensor-quantized.md, "Validation"): Execution ``RUNTIME_EXCEPTION``
+    with the rule's message, caused by the :class:`~esiur.data.QuantizedTensorError`. The value
+    is checked when it is a QuantizedTensor, and with ``nested`` (the parser decoded a
+    well-known record in the message) every one inside it, at any depth, too. ``None`` for a
+    value that passes."""
     try:
-        validate_quantized_value(value)
+        validate_quantized_received(value, nested)
     except QuantizedTensorError as error:
         return AsyncException.from_error(error)
     return None

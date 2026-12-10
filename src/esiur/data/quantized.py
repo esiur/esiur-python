@@ -51,7 +51,7 @@ from .tensor_head import TensorHead
 from .torch_tensors import to_torch
 from .tru import Tru, TruIdentifier, TruTensor, tensor_element_name
 from .widths import Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64
-from .wire_notes import wire_field_note
+from .wire_notes import record_fields_of, wire_field_note
 
 
 class QuantizedPacking:
@@ -916,13 +916,68 @@ class QuantizedTensor:
 
 
 def validate_quantized_value(value: Any) -> None:
-    """The member-boundary check of docs/tensor-quantized.md ("Validation"): a value that is
-    itself a :class:`QuantizedTensor` is validated, whatever the member declares; anything else,
-    a record nested in a list, a map, a tuple or another record included, passes unchecked.
+    """The member-boundary check of docs/tensor-quantized.md ("Validation") on send, and on
+    receipt for a message in which the parser decoded no well-known record: a value that is
+    itself a :class:`QuantizedTensor` is validated, whatever the member declares; a record
+    nested in a list, a map, a tuple or another record is not looked for
+    (:func:`validate_quantized_deep` does that).
 
     Raises :class:`QuantizedTensorError` with the rule's message."""
     if isinstance(value, QuantizedTensor):
         value.validate()
+
+
+def validate_quantized_deep(value: Any) -> None:
+    """The check of "Validation" for a value this side received: every :class:`QuantizedTensor`
+    in it, at any depth, in the order of the bytes, the first that breaks a rule giving the
+    message. The walk goes through the items of a list, the values of a map, the elements of a
+    tuple and the fields of a decoded record, and through nothing else: the keys of a map, a
+    tensor, a ragged tensor, a resource and a lease hold no record. A ``QuantizedTensor`` is
+    validated and not walked.
+
+    A receiver calls this only for a message in which the parser decoded a well-known record
+    (:func:`~esiur.data.wellknown.well_known_records_decoded`); any other message needs
+    :func:`validate_quantized_value` at most (docs/tensor-quantized.md, "A record inside another
+    value").
+
+    Raises :class:`QuantizedTensorError` with the rule's message."""
+    # A stack of its own: the nesting of a received value is bounded by its bytes only.
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, QuantizedTensor):
+            current.validate()
+            continue
+        if isinstance(current, list | tuple):
+            items: Sequence[Any] = current
+        elif isinstance(current, dict):
+            items = list(current.values())
+        else:
+            fields = record_fields_of(type(current))
+            if fields is None:
+                continue
+            items = [getattr(current, name, None) for name in fields]
+        # Reversed, so the first item in the bytes is checked first.
+        stack.extend(item for item in reversed(items) if _may_hold_record(item))
+
+
+def _may_hold_record(value: Any) -> bool:
+    """Whether the walk of :func:`validate_quantized_deep` goes into ``value``."""
+    if value is None or isinstance(value, bool | int | float | str | bytes):
+        return False
+    return (
+        isinstance(value, QuantizedTensor | list | tuple | dict)
+        or record_fields_of(type(value)) is not None
+    )
+
+
+def validate_quantized_received(value: Any, nested: bool) -> None:
+    """:func:`validate_quantized_value`, or :func:`validate_quantized_deep` when ``nested`` says
+    that the parser decoded a well-known record in the message the value came in."""
+    if nested:
+        validate_quantized_deep(value)
+    else:
+        validate_quantized_value(value)
 
 
 def validate_quantized_arguments(arguments: Any) -> None:
@@ -1430,5 +1485,7 @@ __all__ = [
     "passes_quantized_rules",
     "quantize_linear",
     "validate_quantized_arguments",
+    "validate_quantized_deep",
+    "validate_quantized_received",
     "validate_quantized_value",
 ]

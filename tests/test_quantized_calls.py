@@ -15,6 +15,7 @@ import json
 import logging
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,8 @@ from esiur.data import (
     QuantizedTensorError,
     Tensor,
     TensorDeclarationError,
+    TypedTuple,
+    TypeRegistry,
     as_tensor,
     compose,
     float8_e4m3_value,
@@ -124,6 +127,9 @@ class Quantizer(Resource):
         default_factory=lambda: fp8_record(t.f8e4m3, E4M3_VALUES),
     )
     updates = Event(t.nullable(t.quantized_tensor), auto_delivered=True)
+    #: A value of any type, which may hold a record at any depth.
+    anything = Property(t.dynamic)
+    happened = Event(t.dynamic, auto_delivered=True)
 
     def __init__(self) -> None:
         self.received: list[Any] = []
@@ -163,6 +169,30 @@ class Quantizer(Resource):
     def nested(self) -> Any:
         return [self.result]
 
+    @function(t.dynamic, [t.dynamic])
+    def take(self, value: Any) -> Any:
+        self.received.append(value)
+        return None
+
+    @function(t.dynamic)
+    def give(self) -> Any:
+        return self.result
+
+
+@dataclass
+class Outer:
+    """A record of another type, which holds a QuantizedTensor in a field."""
+
+    inner: Any = None
+    step: Any = None
+
+
+#: The records the node and the client both know, for a record inside a record.
+OUTER_TYPES = TypeRegistry()
+#: TypeDef 2, as ``LeasedOuter`` of the fixture's lease sections, so the fixture's own bytes of
+#: ``nested-in-record`` decode to it.
+OUTER_TYPES.register_record(Outer, [("inner", t.dynamic), ("step", t.string)], id=2)
+
 
 class Node:
     """A node serving one :class:`Quantizer`, and a client with no registry and no warehouse
@@ -184,20 +214,28 @@ class Node:
         client_inline: int = 0,
         client: dict[str, Any] | None = None,
         weights: QuantizedTensor | None = None,
+        anything: Any = None,
         attach: bool = True,
+        registry: TypeRegistry | None = None,
     ) -> Node:
         self = cls()
-        self.warehouse = Warehouse()
+        self.warehouse = Warehouse(registry=registry)
         self.warehouse.register_permissions(AllowAll())
         await self.warehouse.put("sys", MemoryStore())
         self.quantizer = Quantizer()
         if weights is not None:
             # Set before it is checked: a record kept by reference and changed in place.
             self.quantizer.__dict__["weights"] = weights
+        if anything is not None:
+            self.quantizer.__dict__["anything"] = anything
         await self.warehouse.put("sys/quantizer", self.quantizer)
         await self.warehouse.open()
-        self.client = EpConnection(inline_tensor_limit=client_inline, **(client or {}))
-        self.server = EpConnection(warehouse=self.warehouse, inline_tensor_limit=server_inline)
+        self.client = EpConnection(
+            inline_tensor_limit=client_inline, registry=registry, **(client or {})
+        )
+        self.server = EpConnection(
+            warehouse=self.warehouse, inline_tensor_limit=server_inline, registry=registry
+        )
         a, b = MemorySocket.pair()
         self.server.start_responder_handshake()
         self.server.assign(b)
@@ -566,14 +604,17 @@ async def test_a_return_value_that_breaks_the_rules_is_answered_execution_runtim
         await node.close()
 
 
-async def test_only_a_top_level_record_is_checked_one_in_a_list_travels() -> None:
+async def test_a_sender_checks_the_top_level_only_its_receiver_refuses_a_record_in_a_list() -> (
+    None
+):
     node = await Node.start()
     try:
+        # The node sends the list: a nested record is not checked on send, and the caller,
+        # which receives it, refuses it (docs/tensor-quantized.md, "Validation").
         node.quantizer.result = broken()
-        nested = await node.remote.nested()
-        assert len(nested) == 1
-        assert isinstance(nested[0], QuantizedTensor)
-        assert nested[0].Width == 3
+        error = await failure(node.remote.nested())
+        assert refusal(error) == refused(BROKEN)
+        assert not answered_by_the_node(error)
     finally:
         await node.close()
 
@@ -876,12 +917,173 @@ async def test_an_event_that_breaks_the_rules_is_dropped() -> None:
         await node.close()
 
 
-async def test_a_record_nested_in_a_reply_is_not_checked_on_receipt() -> None:
-    node = await Node.start()
+# ---- a record inside another value --------------------------------------------------------------
+
+
+def containers(record: QuantizedTensor) -> dict[str, Any]:
+    """The record in a list, a map value, a tuple and a field of another record, as the
+    ``nested`` entries of ``quantizedRejects`` have it."""
+    return {
+        "list": [record],
+        "map": {"k": record},
+        "tuple": TypedTuple((t.string, t.quantized_tensor), ("a", record)),
+        "record": Outer(record, "x"),
+    }
+
+
+def deeper(record: QuantizedTensor) -> Any:
+    """The record three containers down: a field of a record in a map value in a list."""
+    return [1, {"k": Outer([record], "x")}]
+
+
+def message_of(record: QuantizedTensor) -> str:
+    with pytest.raises(QuantizedTensorError) as raised:
+        record.validate()
+    return str(raised.value)
+
+
+async def test_a_record_inside_another_value_is_refused_on_receipt_at_every_boundary() -> None:
+    entries = [entry for entry in FIXTURE["quantizedRejects"] if entry["kind"] == "nested"]
+    assert [entry["container"] for entry in entries] == ["list", "map", "tuple", "record"]
+    node = await Node.start(registry=OUTER_TYPES)
     try:
-        node.quantizer.result = unchecked(broken())
-        (record,) = await node.remote.nested()
-        assert isinstance(record, QuantizedTensor) and record.Width == 3
+        changes: list[Any] = []
+        node.remote.on_property("anything", changes.append)
+        occurrences: list[Any] = []
+        await node.remote.on_event("happened", occurrences.append)
+        # Each container with a record built here, the fixture's own bytes decoded, and a
+        # record three containers down.
+        values: list[tuple[str, Any, str, dict[str, Any]]] = []
+        for entry in entries:
+            built = containers(broken())[entry["container"]]
+            values.append((entry["name"], built, BROKEN, entry["outcomes"]))
+            decoded = parse(bytes.fromhex(entry["hex"]), types=OUTER_TYPES)
+            values.append((f"{entry['name']} as in the fixture", decoded, entry["message"], entry["outcomes"]))
+        values.append(("deeper", deeper(broken()), BROKEN, entries[0]["outcomes"]))
+        for index, (label, value, message, outcomes) in enumerate(values):
+            def expected(outcome: dict[str, Any], message: str = message) -> Any:
+                assert outcome["errorType"] == "Exception"
+                return ErrorType.EXCEPTION, outcome["code"], message
+
+            # On send nothing is walked.
+            assert outcomes["send"] == "notChecked"
+            # An argument the node receives.
+            error = await failure(node.remote.take(value))
+            assert (label, refusal(error)) == (label, expected(outcomes["argument"]))
+            assert answered_by_the_node(error), label
+            # A value written by SetProperty, which the property does not take.
+            before = node.quantizer.anything
+            error = await failure(node.client.set_property(node.id, node.prop("anything"), value))
+            assert (label, refusal(error)) == (label, expected(outcomes["writtenProperty"]))
+            assert node.quantizer.anything is before, label
+            # A return value: the node does not check it, the caller refuses the reply locally.
+            assert outcomes["returnValue"] == "notChecked"
+            assert outcomes["reply"]["local"] is True
+            node.quantizer.result = value
+            error = await failure(node.remote.give())
+            assert (label, refusal(error)) == (label, expected(outcomes["reply"]))
+            assert isinstance(error.__cause__, QuantizedTensorError), label
+            # A PropertyModified the client drops; the next change is applied.
+            assert outcomes["notification"] == "dropped"
+            node.quantizer.anything = value
+            node.quantizer.activations = bits(t.f8e4m3, (1,), [index])
+            await eventually(
+                lambda index=index: bytes_of(node.remote.activations) == [index], label
+            )
+            assert (label, changes) == (label, [])
+            # An event the client drops; the next one is delivered.
+            node.quantizer.happened.emit(value)
+            node.quantizer.happened.emit(index)
+            await eventually(lambda: len(occurrences) == 1, label)
+            assert (label, occurrences.pop()) == (label, index)
+        assert node.quantizer.received == []
+    finally:
+        await node.close()
+
+    # The attach of a resource whose property holds one fails with its message.
+    for container, value in containers(broken()).items():
+        assert entries[0]["outcomes"]["attachReply"] == "attachFails"
+        node = await Node.start(anything=value, attach=False, registry=OUTER_TYPES)
+        try:
+            error = await failure(node.client.attach(node.id))
+            assert (container, refusal(error)) == (container, refused(BROKEN))
+            assert isinstance(error.__cause__, QuantizedTensorError)
+            assert node.id not in node.client._attached
+        finally:
+            await node.close()
+
+
+async def test_the_first_of_two_records_in_the_bytes_gives_the_message() -> None:
+    other = QuantizedTensor(Scale=None, Values=bits(t.i8, (3,), [1, 2, 3]))
+    second = message_of(other)
+    assert second != BROKEN
+    node = await Node.start(registry=OUTER_TYPES)
+    try:
+        for value, message in (
+            ([broken(), other], BROKEN),
+            ([other, broken()], second),
+            ({"a": [broken()], "b": other}, BROKEN),
+            (Outer([other], broken()), second),
+            ([[[broken()]], other], BROKEN),
+        ):
+            assert refusal(await failure(node.remote.take(value))) == refused(message)
+            node.quantizer.result = value
+            assert refusal(await failure(node.remote.give())) == refused(message)
+    finally:
+        await node.close()
+
+
+async def test_a_record_that_passes_inside_another_value_is_taken_and_map_keys_are_not_walked() -> (
+    None
+):
+    node = await Node.start(registry=OUTER_TYPES)
+    try:
+        value = [per_channel(2, 3), {"k": Outer(per_channel(2, 3), "x")}]
+        await node.remote.take(value)
+        (received,) = node.quantizer.received
+        assert received[0].Blocks == [1, 0] and received[1]["k"].inner.Blocks == [1, 0]
+        node.quantizer.result = value
+        given = await node.remote.give()
+        assert given[1]["k"].inner.Blocks == [1, 0]
+    finally:
+        await node.close()
+
+
+async def test_a_message_without_a_well_known_record_is_not_walked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import esiur.data.quantized as quantized_module
+    import esiur.net.hosting as hosting_module
+
+    walks: list[Any] = []
+    walk = quantized_module.validate_quantized_deep
+
+    def counted(value: Any) -> None:
+        walks.append(value)
+        walk(value)
+
+    monkeypatch.setattr(quantized_module, "validate_quantized_deep", counted)
+    monkeypatch.setattr(hosting_module, "validate_quantized_deep", counted)
+    node = await Node.start(registry=OUTER_TYPES)
+    # The attach was walked: the state of ``weights`` is a record.
+    assert len(walks) == 1
+    walks.clear()
+    try:
+        plain = [1, "x", {"a": [2.5, Outer([3], "y")]}, (4, 5)]
+        await node.remote.take(plain)
+        node.quantizer.result = plain
+        await node.remote.give()
+        await node.client.set_property(node.id, node.prop("anything"), plain)
+        await eventually(lambda: node.remote.anything is not None, "the change")
+        assert walks == []
+
+        # With a record in the message, the argument, the reply and the property are walked.
+        holding = [per_channel(2, 3)]
+        await node.remote.take(holding)
+        assert len(walks) == 1
+        node.quantizer.result = holding
+        await node.remote.give()
+        assert len(walks) == 2
     finally:
         await node.close()
 

@@ -57,6 +57,7 @@ from esiur.data.leases import (
 from esiur.data.quantized import (
     QuantizedTensorError,
     validate_quantized_arguments,
+    validate_quantized_deep,
     validate_quantized_value,
 )
 from esiur.data.ragged import (
@@ -68,7 +69,7 @@ from esiur.data.ragged import (
 from esiur.data.tensor import describe_tensor_mismatch, region_fits
 from esiur.data.tensor_head import describe_head_mismatch, tensor_byte_length
 from esiur.data.tru import is_well_known_id
-from esiur.data.wellknown import well_known_info
+from esiur.data.wellknown import well_known_info, well_known_records_decoded
 from esiur.resource import (
     EventOccurred,
     Function,
@@ -828,9 +829,12 @@ class HostedSession:
 
         # Then a QuantizedTensor argument by its own rules, a field that is a head by its
         # descriptor, so a record that fails loads nothing (docs/tensor-quantized.md, "Heads and
-        # leases").
+        # leases"), and so is one anywhere inside an argument, when the parser decoded one.
         try:
-            validate_quantized_arguments(call.arguments)
+            if call.well_known:
+                validate_quantized_deep(call.arguments)
+            else:
+                validate_quantized_arguments(call.arguments)
         except QuantizedTensorError as error:
             served.end()
             answer(ErrorType.EXCEPTION, ExceptionCode.RUNTIME_EXCEPTION, str(error))
@@ -1109,7 +1113,9 @@ class HostedSession:
             connection.leases.end_owned_leases(registered)
 
     async def _set_property(self, callback_id: int, tdu: ParsedTdu | None) -> None:
+        decoded_before = well_known_records_decoded()
         values = self._values(tdu, 3)
+        nested = well_known_records_decoded() != decoded_before
         resource = self._resource(values[0])
         assert resource.instance is not None
         properties = resource.instance.type.properties
@@ -1126,7 +1132,13 @@ class HostedSession:
         )
         if property_.read_only:
             raise _refuse(ExceptionCode.READ_ONLY_PROPERTY, f"'{property_.name}' is read-only.")
-        setattr(resource, property_.attribute, await self._materialize(values[2]))
+        value = await self._materialize(values[2])
+        # A QuantizedTensor anywhere inside the written value is checked by its own rules, after
+        # the declaration, as the property checks one that is the value itself
+        # (docs/tensor-quantized.md, "Validation"): Execution RUNTIME_EXCEPTION.
+        if nested and describe_tensor_mismatch(property_.type, value) is None:
+            validate_quantized_deep(value)
+        setattr(resource, property_.attribute, value)
         self.connection.send_reply(EpPacketReply.COMPLETED, callback_id)
 
     # ---- regions --------------------------------------------------------------------------
