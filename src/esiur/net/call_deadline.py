@@ -1,6 +1,6 @@
 """The deadlines of calls (esiur-dotnet ``docs/call-deadline.md``; port of esiur-ts
 ``protocol/CallDeadline.ts``): the clock and the timer both sides use, and what a node keeps of
-a call it serves.
+a call it serves, which a deadline or a cancel ends.
 """
 
 from __future__ import annotations
@@ -83,28 +83,47 @@ class DeadlineTimer:
             self._handle = None
 
 
+def call_cancelled() -> AsyncException:
+    """The error of a call its caller cancelled (docs/call-deadline.md, "Cancel")."""
+    return AsyncException(ErrorType.MANAGEMENT, ExceptionCode.CANCELLED, LeaseErrors.CANCELLED)
+
+
 class ServedDeadline:
     """The deadline of one call this node serves. It is made as the request is read off the
-    connection, which starts its clock, and does nothing until the request turns out to carry a
-    deadline. ``answer`` answers the call with ``DEADLINE_EXCEEDED``: it is called once, and not
-    once the deadline was cleared."""
+    connection, which starts its clock; its timer does nothing until the request turns out to
+    carry a deadline. It is also what ends the call when its caller cancels it (:meth:`cancel`):
+    a deadline and a cancel end a call the same way, once, each with its own error.
+
+    ``answer(milliseconds, ending)`` answers the call with ``ending``: ``DEADLINE_EXCEEDED``, with
+    the ``Deadline`` the request carried, or ``CANCELLED``, with ``None``. It is called once, and
+    not once the call was cleared. ``done`` is called once the call is answered or cleared: it is
+    no longer in progress."""
 
     __slots__ = (
         "_answer",
         "_arrived_at",
         "_callbacks",
         "_cleared",
+        "_done",
         "_ends_at",
         "_passed",
         "_timer",
+        "ending",
         "milliseconds",
     )
 
-    def __init__(self, answer: Callable[[int], None]) -> None:
+    def __init__(
+        self,
+        answer: Callable[[int | None, AsyncException], None],
+        done: Callable[[], None] | None = None,
+    ) -> None:
         self._arrived_at = monotonic_now()
         self._answer = answer
+        self._done = done
         #: The ``Deadline`` of the request; ``None`` for a call with none.
         self.milliseconds: int | None = None
+        #: The error that ended the call, by its deadline or a cancel; ``None`` until then.
+        self.ending: AsyncException | None = None
         self._ends_at = math.inf
         self._timer: DeadlineTimer | None = None
         self._callbacks: list[Callable[[], Any]] = []
@@ -123,31 +142,54 @@ class ServedDeadline:
         """Whether the call has a deadline."""
         return self.milliseconds is not None
 
+    @property
+    def cancelled(self) -> bool:
+        """Whether a cancel, not the deadline, ended the call."""
+        return self.ending is not None and self.ending.code == ExceptionCode.CANCELLED
+
     def check(self) -> bool:
-        """Whether the deadline ended the call, by the clock: a timer that is late, behind a
-        function that held the event loop, does not let a late result through. The call is ended
-        here if it is due."""
+        """Whether the deadline or a cancel ended the call. The deadline is judged by the clock:
+        a timer that is late, behind a function that held the event loop, does not let a late
+        result through. The call is ended here if its deadline is due."""
         if not self._passed and not self._cleared and monotonic_now() >= self._ends_at:
             self._pass()
         return self._passed
 
     def when_passed(self, callback: Callable[[], Any]) -> None:
-        """Call ``callback`` at the deadline, after the call is answered; now if it has
-        passed."""
+        """Call ``callback`` when the deadline or a cancel ends the call, after it is answered;
+        now if it has ended."""
         if self._passed:
             callback()
         elif not self._cleared:
             self._callbacks.append(callback)
 
+    def cancel(self) -> bool:
+        """Its caller cancels the call (docs/call-deadline.md, "Cancel"): it ends as at its
+        deadline, with ``CANCELLED``. False when the call has already ended or been answered, its
+        deadline included when it has passed by the clock and its timer is late: that ends it
+        here."""
+        if self.check() or self._cleared:
+            return False
+        self._end(None, call_cancelled())
+        return True
+
     def _pass(self) -> None:
+        assert self.milliseconds is not None
+        self._end(self.milliseconds, deadline_exceeded(self.milliseconds))
+
+    def _end(self, milliseconds: int | None, ending: AsyncException) -> None:
+        """Ends the call once: it is answered, then everything that works for it is told."""
         if self._passed or self._cleared:
             return
-        assert self.milliseconds is not None
         self._passed = True
+        self.ending = ending
         if self._timer is not None:
             self._timer.stop()
-        self._answer(self.milliseconds)
+        # Taken first: answering clears the call, which is then no longer in progress.
         callbacks, self._callbacks = self._callbacks, []
+        self._answer(milliseconds, ending)
+        if self._done is not None:
+            self._done()
         for callback in callbacks:
             try:
                 callback()
@@ -155,11 +197,22 @@ class ServedDeadline:
                 logger.exception("EP call deadline failed")
 
     def clear(self) -> None:
-        """The call ended another way."""
+        """The call ended another way: it was answered, or it returned."""
+        first = not self._cleared and not self._passed
         self._cleared = True
-        self._callbacks.clear()
+        if not self._passed:
+            self._callbacks.clear()
         if self._timer is not None:
             self._timer.stop()
+        if first and self._done is not None:
+            self._done()
 
 
-__all__ = ["DeadlineTimer", "ServedDeadline", "call_deadline", "deadline_exceeded", "monotonic_now"]
+__all__ = [
+    "DeadlineTimer",
+    "ServedDeadline",
+    "call_cancelled",
+    "call_deadline",
+    "deadline_exceeded",
+    "monotonic_now",
+]

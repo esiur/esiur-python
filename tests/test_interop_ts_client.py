@@ -241,6 +241,55 @@ async def test_a_ts_client_calls_a_python_node_with_deadlines(
     await warehouse.close()
 
 
+async def test_a_ts_client_cancels_calls_of_a_python_node(
+    ts_client_command: Callable[[int], list[str]],
+) -> None:
+    # docs/call-deadline.md, "Cancel"
+    warehouse, _, _ = await build_warehouse(AllowAll())
+    waiter = await warehouse.put("sys/waiter", Waiter())
+    async with await EpServer.listen(warehouse, port=0) as server:
+        process = await asyncio.create_subprocess_exec(
+            *ts_client_command(server.port),
+            json.dumps({"cancel": True}),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            result = (await read_phase(process, "attached"))["cancel"]
+            cancelled = {
+                "type": ErrorType.MANAGEMENT,
+                "code": ExceptionCode.CANCELLED,
+                "message": "The call was cancelled.",
+            }
+            not_allowed = (ErrorType.MANAGEMENT, ExceptionCode.NOT_ALLOWED)
+            # The caller's own cancel fails the call there at once, and its TerminateExecution
+            # stops the function here.
+            assert result["caller"] == cancelled
+            assert result["callerMs"] < 1000
+            # A TerminateExecution the client sent itself: the call is answered Cancelled, the
+            # request Completed; a second one, and one for no call, NotAllowed.
+            assert result["terminated"] == "no error"
+            assert result["node"] == cancelled
+            assert (result["again"]["type"], result["again"]["code"]) == not_allowed
+            assert (result["unknown"]["type"], result["unknown"]["code"]) == not_allowed
+            assert result["state"] == [2, 2]
+            assert (waiter.started, waiter.stopped) == (2, 2)
+            (connection,) = server.connections
+            assert connection._hosted is not None and not connection._hosted._served_calls
+
+            assert process.stdin is not None
+            process.stdin.write(b"go\n")
+            await process.stdin.drain()
+            await read_phase(process, "final")
+            assert await asyncio.wait_for(process.wait(), 30) == 0
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+    await warehouse.close()
+
+
 async def test_a_ts_client_exchanges_fp8_tensors_and_quantized_records_with_a_python_node(
     ts_client_command: Callable[[int], list[str]],
     monkeypatch: pytest.MonkeyPatch,

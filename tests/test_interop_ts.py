@@ -8,6 +8,7 @@ dependencies is not available; point ``ESIUR_TS_PATH`` at a checkout other than 
 from __future__ import annotations
 
 import asyncio
+import time
 from array import array
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -316,6 +317,66 @@ async def test_a_call_with_a_deadline(ts_server: dict[str, Any]) -> None:
         await exceeded(ask(5000, 0), 0)
         # The function was told at each deadline, and did not run for the one of 0.
         assert await waiter.state() == [started + 4, stopped + 2]
+
+
+async def test_a_call_cancelled_by_its_caller(ts_server: dict[str, Any]) -> None:
+    # docs/call-deadline.md, "Cancel": cancelling the task that awaits a call sends
+    # TerminateExecution, which the esiur-ts node honours.
+    async with await EpConnection.connect(url(ts_server)) as client:
+        waiter = await client.get("sys/waiter")
+        started, stopped = await waiter.state()
+        index = waiter.typedef.find_function("wait").index
+
+        async def state(expected: list[int]) -> None:
+            for _ in range(250):
+                if await waiter.state() == expected:
+                    return
+                await asyncio.sleep(0.02)
+            assert await waiter.state() == expected
+
+        async def wait() -> Any:
+            return await waiter.wait(5000)
+
+        task = asyncio.ensure_future(wait())
+        await state([started + 1, stopped])
+        before = time.perf_counter()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await state([started + 1, stopped + 1])
+        assert time.perf_counter() - before < 2
+        # Nothing is left waiting here: the late answers are ignored.
+        for _ in range(100):
+            if not client._requests:
+                break
+            await asyncio.sleep(0.02)
+        assert not client._requests
+
+        # A TerminateExecution sent here for a call with no cancel of its own.
+        request = compose_call_request(
+            [UInt32(waiter.instance_id), UInt16(index)], [5000], sender_parity=client.lease_parity
+        )
+        callback_id, reply = client._send_composed_request(
+            EpPacketRequest.INVOKE_FUNCTION, request.value
+        )
+        await state([started + 2, stopped + 1])
+        terminate = compose(UInt32(callback_id))
+        _, terminated = client._send_composed_request(
+            EpPacketRequest.TERMINATE_EXECUTION, terminate
+        )
+        assert await asyncio.wait_for(terminated, 5) is None
+        with pytest.raises(AsyncException) as error:
+            await asyncio.wait_for(reply, 5)
+        assert (error.value.type, error.value.code, error.value.message) == (
+            ErrorType.MANAGEMENT,
+            ExceptionCode.CANCELLED,
+            "The call was cancelled.",
+        )
+        _, again = client._send_composed_request(EpPacketRequest.TERMINATE_EXECUTION, terminate)
+        with pytest.raises(AsyncException) as error:
+            await asyncio.wait_for(again, 5)
+        assert error.value.code == ExceptionCode.NOT_ALLOWED
+        await state([started + 2, stopped + 2])
 
 
 async def test_connecting_to_a_closed_port_fails() -> None:

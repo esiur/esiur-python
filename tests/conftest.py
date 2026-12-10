@@ -23,7 +23,13 @@ TS_PATH = Path(os.environ.get("ESIUR_TS_PATH", ROOT.parent / "esiur-ts")).resolv
 #: sender guard or admission would leave waiting forever. Each of their async tests is bounded,
 #: so such a regression fails that test with a pointed message instead of hanging the run.
 BOUNDED_MODULES = frozenset(
-    {"test_call_deadline", "test_connection_leases", "test_tensor_calls", "test_tensor_leases"}
+    {
+        "test_call_cancel",
+        "test_call_deadline",
+        "test_connection_leases",
+        "test_tensor_calls",
+        "test_tensor_leases",
+    }
 )
 BOUNDED_SECONDS = float(os.environ.get("ESIUR_TEST_TIMEOUT", "60"))
 

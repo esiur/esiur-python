@@ -74,6 +74,9 @@ class ExceptionCode(enum.IntEnum):
     TRANSFER_FAILED = 49
     #: The deadline of a call passed before its reply (docs/call-deadline.md).
     DEADLINE_EXCEEDED = 50
+    #: The caller cancelled the call with ``TerminateExecution`` (docs/call-deadline.md,
+    #: "Cancel").
+    CANCELLED = 51
 
 
 class AsyncException(Exception):
