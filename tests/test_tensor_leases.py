@@ -196,13 +196,16 @@ def argument(value: dict[str, Any]) -> Any:
         record = value["record"]
         return record_class(record["typeDefId"])(*(argument(field) for field in record["fields"]))
     # The other fields of a QuantizedTensor: a plain int, written as its declared UInt8 or
-    # UInt32 by the composer, and Null.
+    # UInt32 by the composer, the plain list of `Blocks`, written as its declared
+    # TypedList<UInt32>, and Null.
     if "null" in value:
         return None
     if "uint8" in value:
         return value["uint8"]
     if "uint32" in value:
         return value["uint32"]
+    if "uint32List" in value:
+        return list(value["uint32List"])
     if "tuple" in value:
         types = [Tru.parse(bytes.fromhex(declared))[0] for declared in value["tuple"]["types"]]
         return TypedTuple(types, [argument(element) for element in value["tuple"]["elements"]])
@@ -258,6 +261,13 @@ def describe_field(declared: Tru | None, value: Any) -> Any:
             return {"uint8": value}
         if declared.identifier == TruIdentifier.UINT32:
             return {"uint32": value}
+    if (
+        isinstance(value, list)
+        and declared is not None
+        and declared.identifier == TruIdentifier.TYPED_LIST
+    ):
+        assert all(type(item) is int for item in value), value
+        return {"uint32List": value}
     return describe(value)
 
 
@@ -512,7 +522,7 @@ def test_the_lease_sections_hold_quantized_records() -> None:
         # A record whose Scale, not only its Values, is a head.
         assert any(
             case.id.startswith(section)
-            and {head["member"] for head in case.values[0]["heads"]} >= {3, 4}
+            and {head["member"] for head in case.values[0]["heads"]} >= {2, 3}
             for case in QUANTIZED_CASES
         ), section
     kinds = set()
@@ -522,7 +532,7 @@ def test_the_lease_sections_hold_quantized_records() -> None:
         assert entry["records"] == []
         value = entry["value"] if index is None else entry["arguments"][index]["value"]
         kinds |= {next(iter(field)) for field in value["record"]["fields"]}
-    assert kinds >= {"null", "uint8", "uint32", "tensor", "lease"}
+    assert kinds >= {"null", "uint8", "uint32", "uint32List", "tensor", "lease"}
 
 
 def _read_quantized(entry: dict[str, Any], index: int | None) -> Any:
@@ -609,7 +619,7 @@ def test_quantized_records_are_made_whole_by_from_leased(
             assert getattr(whole, name) is served[name]
         else:
             assert getattr(whole, name) is inline[name]
-    for name in ("Axis", "BlockSize", "Packing", "Width"):
+    for name in ("Blocks", "Packing", "Width"):
         assert getattr(whole, name) == getattr(record, name)
     whole.validate()
 

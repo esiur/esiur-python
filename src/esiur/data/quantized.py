@@ -3,10 +3,15 @@
 
 The record is a well-known definition: every library has it built in, as TypeDef
 ``0xFFFFFFFFFFFFFF01``, so it travels without a definition fetch and a connection without a
-registry composes and decodes it. Its seven fields are named as on the wire (``Axis``,
-``BlockSize``, ...), since the record codec reads and sets a field by its wire name::
+registry composes and decodes it. Its six fields are named as on the wire (``Blocks``,
+``Packing``, ...), since the record codec reads and sets a field by its wire name::
 
     real[i] = (Values[i] - ZeroPoint[j]) * Scale[j]          ZeroPoint None counts as 0
+
+``Blocks`` has one item per dimension of the logical shape: the elements one scale covers along
+that dimension, or 0 when one scale covers all of it; ``None`` when the scale is per tensor.
+``Scale`` has the logical shape without the dimensions whose block is 0, and
+``ceil(D[d] / Blocks[d])`` in each of the others.
 
 The codec never validates a record; :meth:`QuantizedTensor.validate` checks it by the rules of
 "Validation", from element types and shapes alone, and :meth:`~QuantizedTensor.dequantize`,
@@ -46,6 +51,7 @@ from .tensor_head import TensorHead
 from .torch_tensors import to_torch
 from .tru import Tru, TruIdentifier, TruTensor, tensor_element_name
 from .widths import Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64
+from .wire_notes import wire_field_note
 
 
 class QuantizedPacking:
@@ -79,6 +85,19 @@ _QUANTIZED_ELEMENTS = frozenset(
         TruIdentifier.FLOAT8_E5M2,
     }
 )
+
+#: The element types ``Scale`` may have (rule 3 of "Validation").
+_SCALE_ELEMENTS = frozenset(
+    {
+        TruIdentifier.FLOAT16,
+        TruIdentifier.BFLOAT16,
+        TruIdentifier.FLOAT32,
+        TruIdentifier.FLOAT64,
+    }
+)
+_SCALE_ELEMENT_NAMES = "Float16, BFloat16, Float32 or Float64"
+#: NumPy names of the ``Scale`` elements.
+_SCALE_DTYPES = frozenset({"float16", "bfloat16", "float32", "float64"})
 
 #: The integer elements and their range.
 _INTEGER_RANGES: dict[int, tuple[int, int]] = {
@@ -143,30 +162,38 @@ def _fail(message: str) -> NoReturn:
     raise QuantizedTensorError(f"QuantizedTensor {message}")
 
 
-def _descriptor_of(field: Any) -> TruTensor | str | None:
+class _NotATensor:
+    """Stands for a field that holds neither a tensor nor ``None``: a number or a string, for
+    instance. It has no name that is the same in every library, so its message has no tail."""
+
+
+_NOT_A_TENSOR = _NotATensor()
+
+
+def _descriptor_of(field: Any) -> TruTensor | str | _NotATensor | None:
     """The element and shape of a field as a descriptor: from the tensor, or from the head of a
     lease (a ``TensorLease`` handle, a :class:`~esiur.data.LeaseRef`) or a
-    :class:`~esiur.data.TensorHead`. ``None`` for ``None``; the name of the type for anything
-    else."""
+    :class:`~esiur.data.TensorHead`. ``None`` for ``None``; the descriptor of a ragged value, or
+    of a head or handle of one, as text; :data:`_NOT_A_TENSOR` for anything else."""
     if field is None:
         return None
     if isinstance(field, TensorHead):
-        # A ragged head names its ragged descriptor, which rule 1 refuses.
+        # A ragged head names its ragged descriptor, which rules 1 and 3 refuse.
         return field.descriptor if field.ragged is None else str(field)
     if isinstance(field, RaggedTensor):
-        # Rule 1 refuses a ragged value by its descriptor (docs/tensor-ragged.md, "Quantized
+        # A ragged value is refused by its descriptor (docs/tensor-ragged.md, "Quantized
         # tensors").
         return str(field)
     try:
         descriptor = tensor_descriptor(field)
     except TypeError:
-        return type(field).__name__
+        return _NOT_A_TENSOR
     if descriptor is not None:
         return descriptor
     head = getattr(field, "head", None)
     if isinstance(head, TensorHead):
         return head.descriptor if head.ragged is None else str(head)
-    return type(field).__name__
+    return _NOT_A_TENSOR
 
 
 def _shape(descriptor: TruTensor) -> tuple[int, ...]:
@@ -177,9 +204,9 @@ def _listed(shape: Sequence[int]) -> str:
     return "[" + ",".join(str(size) for size in shape) + "]"
 
 
-#: The largest value of a field declared ``UInt8`` (``Axis``, ``Packing``).
+#: The largest value of a field declared ``UInt8`` (``Packing``).
 _UINT8_MAX = 0xFF
-#: The largest value of a field declared ``UInt32`` (``BlockSize``, ``Width``).
+#: The largest value of a field declared ``UInt32`` (``Width``, an item of ``Blocks``).
 _UINT32_MAX = 0xFFFFFFFF
 
 
@@ -188,93 +215,121 @@ _INTEGER_WRAPPERS = (Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64)
 
 
 def _integer_value(value: Any) -> int | None:
-    """The integer a field holds, whatever integer type it was decoded or built as: an ``int``
-    (``Int128`` and ``UInt128`` too), a width wrapper, or a ``float`` with a finite integral
-    value. ``None`` for anything else, ``bool`` included."""
+    """The integer a field holds, by value: an ``int`` (``Int128`` and ``UInt128`` too, and a
+    NumPy integer), a width wrapper, or a ``float`` with a finite integral value, which only a
+    field set in code can still hold here (a float that arrived from the wire is noted by the
+    parser and refused before its value is looked at). ``None`` for anything else: a fraction, a
+    decimal, a string, and ``bool``, which is an ``int`` in Python and is refused by name."""
     if isinstance(value, bool):
         return None
     if isinstance(value, numbers.Integral):
         return int(value)
     if isinstance(value, _INTEGER_WRAPPERS):
-        return int(value.value)
+        inner = value.value
+        return None if isinstance(inner, bool) or not isinstance(inner, int) else int(inner)
     if isinstance(value, float) and math.isfinite(value) and value.is_integer():
         return int(value)
     return None
 
 
-def _named(value: Any) -> str:
-    """A value that is not an integer, named by its text (rule 0 pins no text for it)."""
-    if isinstance(value, float):
-        return str(value)
-    return repr(value)
+def _integer_field(record: QuantizedTensor, name: str, maximum: int) -> int:
+    """Rule 0 for ``Packing`` or ``Width``: the field was sent as an integer type and its value
+    is from 0 to ``maximum``. An integer out of range is named in decimal; anything else (a
+    float, a decimal, a ``Bool``, a string, ``Null``) gets the message with no tail, the same in
+    every library. The wire type is judged first, so a float that arrived is never named,
+    whatever its value."""
+    value = getattr(record, name)
+    integer = None if wire_field_note(record, name) is not None else _integer_value(value)
+    if integer is None:
+        _fail(f"`{name}` must be an integer from 0 to {maximum}.")
+    if not 0 <= integer <= maximum:
+        _fail(f"`{name}` must be an integer from 0 to {maximum}, not {integer}.")
+    return integer
 
 
-def _integer_field(name: str, value: Any, maximum: int, nullable: bool = False) -> int | None:
-    """Rule 0 for one field: the value, whatever type it was decoded as, is an integer from 0
-    to ``maximum`` (``None`` too where ``nullable``); the result is a plain ``int``."""
-    allowed = f"{'null or ' if nullable else ''}an integer from 0 to {maximum}"
+def _blocks_field(record: QuantizedTensor) -> list[int] | None:
+    """Rule 0 for ``Blocks``: ``None``, or a list sent as a typed list of an integer type whose
+    items are from 0 to 4294967295. Every failure has the one message, and no item is named."""
+    value = record.Blocks
     if value is None:
-        if nullable:
-            return None
-        _fail(f"`{name}` must be {allowed}, not Null.")
-    number = _integer_value(value)
-    if number is not None and 0 <= number <= maximum:
-        return number
-    _fail(f"`{name}` must be {allowed}, not {number if number is not None else _named(value)}.")
+        return None
+    if wire_field_note(record, "Blocks") is None and isinstance(value, list | tuple):
+        blocks: list[int] = []
+        for item in value:
+            integer = _integer_value(item)
+            if integer is None or not 0 <= integer <= _UINT32_MAX:
+                break
+            blocks.append(integer)
+        else:
+            return blocks
+    _fail(f"`Blocks` must be null or a list of integers from 0 to {_UINT32_MAX}.")
 
 
 class _IntegerFields(NamedTuple):
     """The integer fields of a record after rule 0, as plain ``int`` values."""
 
-    axis: int | None
-    block_size: int
+    blocks: list[int] | None
     packing: int
     width: int
 
 
 def _integer_fields(record: QuantizedTensor) -> _IntegerFields:
-    """Rule 0 of "Validation": ``Axis``, ``BlockSize``, ``Packing`` and ``Width`` in that order,
-    by value, so a field a peer sent as another integer type passes when its value is in
-    range."""
-    axis = _integer_field("Axis", record.Axis, _UINT8_MAX, nullable=True)
-    block_size = _integer_field("BlockSize", record.BlockSize, _UINT32_MAX)
-    packing = _integer_field("Packing", record.Packing, _UINT8_MAX)
-    width = _integer_field("Width", record.Width, _UINT32_MAX)
-    assert block_size is not None and packing is not None and width is not None
-    return _IntegerFields(axis, block_size, packing, width)
+    """Rule 0 of "Validation": ``Packing``, ``Width`` and ``Blocks`` in that order. A decoded
+    field is judged by the type it was sent as, which the record parser noted, then by value; a
+    field set in code by value alone."""
+    packing = _integer_field(record, "Packing", _UINT8_MAX)
+    width = _integer_field(record, "Width", _UINT32_MAX)
+    blocks = _blocks_field(record)
+    return _IntegerFields(blocks, packing, width)
+
+
+def _scale_shape(logical: Sequence[int], blocks: Sequence[int] | None) -> tuple[int, ...]:
+    """The shape ``Scale`` has for these blocks of the logical shape: every dimension whose
+    block is 0 dropped, and ``ceil(D[d] / Blocks[d])`` in each that is left. ``None`` blocks give
+    rank 0."""
+    if blocks is None:
+        return ()
+    return tuple(
+        -(-size // block) for size, block in zip(logical, blocks, strict=True) if block != 0
+    )
 
 
 @dataclass(eq=False)
 class QuantizedTensor:
     """``Esiur.QuantizedTensor`` (docs/tensor-quantized.md): quantized values and their scale,
-    zero point, axis, block size and packing, ``real[i] = (Values[i] - ZeroPoint[j]) * Scale[j]``.
+    zero point, blocks and packing, ``real[i] = (Values[i] - ZeroPoint[j]) * Scale[j]``.
 
-    * Per tensor: ``Scale`` has rank 0, ``Axis`` is ``None``, ``BlockSize`` is 0.
-    * Per axis: ``Scale`` has rank 1 and the logical size of dimension ``Axis``.
-    * Blocked: ``Scale`` has the logical shape except at ``Axis``, where it is
-      ``ceil(D / BlockSize)``.
+    * Per tensor: ``Blocks`` is ``None`` and ``Scale`` has rank 0.
+    * Per axis ``a``: ``Blocks`` is 1 at ``a`` and 0 elsewhere (:meth:`per_axis`), and ``Scale``
+      has rank 1 and the logical size of dimension ``a``.
+    * Blocked by ``b`` along ``a``: ``Blocks`` is ``b`` at ``a`` and 1 elsewhere
+      (:meth:`blocked`), and ``Scale`` has the logical shape except at ``a``, where it is
+      ``ceil(D / b)``.
+    * Blocks in several dimensions: ``Blocks`` ``[2, 3]`` for values ``[4, 6]`` has a ``Scale``
+      of ``[2, 2]``.
 
     The tensor fields hold a :class:`~esiur.data.Tensor` or a ``numpy.ndarray``; under the handle
-    API a field that was a head holds a ``TensorLease`` (:meth:`from_leased` loads them). The four
-    integer fields hold plain ``int`` values and are written as their declared unsigned types. A
-    decoded record keeps them as the wire gave them (a peer may send ``BlockSize`` as a ``UInt64``
-    or ``Null`` in ``Width``): rule 0 of :meth:`validate` checks them by value, and a field out of
-    its declared range is written again as it was received.
+    API a field that was a head holds a ``TensorLease`` (:meth:`from_leased` loads them).
+    ``Packing`` and ``Width`` hold plain ``int`` values and ``Blocks`` a plain ``list`` of them
+    (or ``None``); they are written as their declared unsigned types. A decoded record keeps its
+    fields as the wire gave them (a peer may send ``Width`` as a ``UInt64``, ``Null`` in
+    ``Packing`` or a list of floats in ``Blocks``): rule 0 of :meth:`validate` checks them by the
+    type they were sent as, then by value, and a field that fails is written again as it was
+    received. A list of zeros in ``Blocks`` means what ``None`` means and is kept as it is.
 
     The fields are named as on the wire and declared in the order of the definition, which is
     frozen at 4.0: a later form is a new definition with a new id, never a change to this one. A
     record is checked by :meth:`validate` where it meets a member, never by the parser, and it is
     not copied when it is set: it must not be changed in place afterwards."""
 
-    #: The dimension of the logical shape the scale runs along; ``None`` when the scale is per
-    #: tensor.
-    Axis: int | None = None
-    #: Elements per block along ``Axis`` for blocked quantization; 0 when not blocked.
-    BlockSize: int = 0
+    #: One item per dimension of the logical shape: the elements one scale covers along that
+    #: dimension, or 0 when one scale covers all of it. ``None`` when the scale is per tensor.
+    Blocks: list[int] | None = None
     #: How ``Values`` is packed (:class:`QuantizedPacking`); 0 when it is not.
     Packing: int = 0
-    #: The scale: a ``Float32`` tensor of rank 0 (per tensor), 1 (per axis) or the logical rank
-    #: (blocked).
+    #: The scale: a tensor of ``Float16``, ``BFloat16``, ``Float32`` or ``Float64`` with one
+    #: element per block: the logical shape without the dimensions whose block is 0, and
+    #: ``ceil(D[d] / Blocks[d])`` in each of the others.
     Scale: Any = None
     #: The quantized values: a tensor of ``Int8``, ``UInt8``, ``Int16``, ``UInt16``, ``Int32`` or
     #: an FP8 type; ``UInt8`` rows of 4-bit codes with a packing.
@@ -283,6 +338,28 @@ class QuantizedTensor:
     Width: int = 0
     #: A tensor of the shape of ``Scale``, or ``None`` for zero.
     ZeroPoint: Any = None
+
+    # ---- blocks -------------------------------------------------------------------------
+
+    @staticmethod
+    def per_axis(rank: int, axis: int) -> list[int]:
+        """The ``Blocks`` of a per-axis record: one scale per element along ``axis`` of a logical
+        shape of ``rank`` dimensions, 1 at ``axis`` and 0 elsewhere. ``Scale`` then has rank 1
+        and the size of that dimension. A per-tensor record has ``Blocks`` ``None``.
+
+        Raises ``ValueError`` ``Axis 3 is outside rank 2.``"""
+        return [block if d == axis else 0 for d, block in enumerate(_blocked(rank, axis, 1))]
+
+    @staticmethod
+    def blocked(rank: int, axis: int, block_size: int) -> list[int]:
+        """The ``Blocks`` of a record blocked along one axis: one scale per ``block_size``
+        elements along ``axis`` and per element along every other dimension, ``block_size`` at
+        ``axis`` and 1 elsewhere. ``Scale`` then has the logical shape except at ``axis``, where
+        it is ``ceil(D / block_size)``.
+
+        Raises ``ValueError`` ``Axis 3 is outside rank 2.`` or
+        ``Block size 0 is not from 1 to 4294967295.``"""
+        return _blocked(rank, axis, block_size)
 
     # ---- validation ---------------------------------------------------------------------
 
@@ -293,21 +370,25 @@ class QuantizedTensor:
         code this library does not know, the check is reduced to rule 1, ``Values`` of ``UInt8``
         with rank 1 or more, ``Width`` 0 only for an empty last dimension, and rule 3.
 
-        Rule 0 comes first: ``Axis`` (``None`` or 0 to 255), ``BlockSize`` (0 to 4294967295),
-        ``Packing`` (0 to 255) and ``Width`` (0 to 4294967295) hold integers in range, of
-        whatever integer type they were decoded as; a ``float`` with an integral value passes too.
+        Rule 0 comes first: ``Packing`` (0 to 255), ``Width`` (0 to 4294967295) and ``Blocks``
+        (``None`` or a list of integers from 0 to 4294967295), in that order, hold integers. A
+        decoded field passes when it was sent as an integer type (for ``Blocks``, a typed list
+        of one) and its value is in range: a float that arrived from the wire is refused,
+        whatever its value. A field set in code is judged by value, as in esiur-ts: an ``int``,
+        or a ``float`` with an integral value, in range passes; ``bool`` never does.
 
         Raises :class:`QuantizedTensorError` with the message of the first rule that fails."""
-        # Rule 0: the integer fields, whatever integer type they were decoded as.
-        axis, block_size, packing, width = _integer_fields(self)
+        # Rule 0: the integer fields, by the type they were sent as and then by value.
+        blocks, packing, width = _integer_fields(self)
 
         # Rule 1: the element of Values.
         values = _descriptor_of(self.Values)
         if values is None:
             _fail("`Values` must be a tensor of a quantized element type, not Null.")
+        if isinstance(values, _NotATensor):
+            _fail("`Values` must be a tensor of a quantized element type.")
         if isinstance(values, str):
             _fail(f"`Values` must be a tensor of a quantized element type, not {values}.")
-        assert isinstance(values, TruTensor)
         if values.element not in _QUANTIZED_ELEMENTS:
             _fail(
                 "`Values` must be a tensor of a quantized element type, not "
@@ -339,44 +420,30 @@ class QuantizedTensor:
         elif width != 0:
             _fail(f"`Width` must be 0 without a packing, not {width}.")
 
-        # Rule 3: a scale, and an axis inside the values.
+        # Rule 3: a scale of a floating element, and a block for each dimension. The field is
+        # declared Dynamic, so a decoded record can hold anything here; a scale of another
+        # element is refused, never converted.
         scale = _descriptor_of(self.Scale)
         if scale is None:
             _fail("`Scale` must not be null.")
-        if isinstance(scale, str):
-            _fail(f"`Scale` must be a tensor of Float32, not {scale}.")
-        assert isinstance(scale, TruTensor)
-        # The field is declared Tensor<Float32>; a scale of another element, which only a record
-        # built in code can hold, is refused rather than widened unrounded.
-        if scale.element != TruIdentifier.FLOAT32:
-            _fail(f"`Scale` must be a tensor of Float32, not {scale}.")
-        if axis is not None and axis >= len(logical):
-            _fail(f"`Axis` {axis} is outside values of rank {len(logical)}.")
+        if isinstance(scale, _NotATensor):
+            _fail(f"`Scale` must be a tensor of {_SCALE_ELEMENT_NAMES}.")
+        if isinstance(scale, str) or scale.element not in _SCALE_ELEMENTS:
+            _fail(f"`Scale` must be a tensor of {_SCALE_ELEMENT_NAMES}, not {scale}.")
+        if blocks is not None and len(blocks) != len(logical):
+            _fail(f"`Blocks` has {len(blocks)} items and the values have rank {len(logical)}.")
 
         if not known:
             return
 
-        # Rule 4: the scale has one of the three forms, chosen by its rank and the block size.
+        # Rule 4: one scale per block.
         scale_shape = _shape(scale)
-        if not scale_shape:
-            if axis is not None or block_size != 0:
-                _fail("`Scale` of rank 0 must have a null `Axis` and block size 0.")
-        elif axis is None:
-            _fail(f"`Scale` of rank {len(scale_shape)} needs an `Axis`.")
-        elif block_size == 0:
-            if len(scale_shape) != 1 or scale_shape[0] != logical[axis]:
-                _fail(
-                    f"`Scale` is {scale} and the values have {logical[axis]} along axis {axis}."
-                )
-        else:
-            needed_shape = tuple(
-                -(-size // block_size) if i == axis else size for i, size in enumerate(logical)
+        needed_shape = _scale_shape(logical, blocks)
+        if scale_shape != needed_shape:
+            _fail(
+                f"`Scale` is {scale}; blocks {'null' if blocks is None else _listed(blocks)} of "
+                f"{_listed(logical)} need {_listed(needed_shape)}."
             )
-            if scale_shape != needed_shape:
-                _fail(
-                    f"`Scale` is {scale}; block size {block_size} on axis {axis} of "
-                    f"{_listed(logical)} needs {_listed(needed_shape)}."
-                )
 
         # Rule 5: the zero point.
         zero_point = _descriptor_of(self.ZeroPoint)
@@ -392,7 +459,7 @@ class QuantizedTensor:
             else values.element
         )
         if zero_point is not None and (
-            isinstance(zero_point, str)
+            not isinstance(zero_point, TruTensor)
             or zero_point.element != element
             or _shape(zero_point) != scale_shape
         ):
@@ -420,16 +487,19 @@ class QuantizedTensor:
         """The real values, ``(Values[i] - ZeroPoint[j]) * Scale[j]``, as a ``numpy.ndarray`` of
         ``float32`` in the logical shape (docs/tensor-quantized.md, "Dequantization"). Evaluated
         in one order, so the bits are those of every library: value and zero point widened to
-        binary64 and subtracted (exact), multiplied by the scale widened to binary64 (one
-        rounding), and the product rounded once to ``float32``, nearest even. Packed 4-bit values
-        are unpacked first. This is ONNX ``DequantizeLinear``.
+        binary64 and subtracted (exact), multiplied by the scale widened to binary64 (exact for
+        each of its four elements; one rounding), and the product rounded once to ``float32``,
+        nearest even, whatever the element of ``Scale``. The scale of an element is the one of
+        its block: its index without the dimensions whose block is 0, and with
+        ``floor(i[d] / Blocks[d])`` in each of the others. Packed 4-bit values are unpacked
+        first. This is ONNX ``DequantizeLinear``.
 
         Raises :class:`QuantizedTensorError` with the message of :meth:`validate`, and
         ``ValueError`` ``Packing 9 is not known here.`` for a packing code this library does not
         know."""
         self.validate()
         numpy = _require_numpy("dequantize")
-        axis, block_size, packing, width = _integer_fields(self)
+        blocks, packing, width = _integer_fields(self)
         _known_packing(packing)
         values = _loaded(self.Values, "Values")
         scale = _loaded(self.Scale, "Scale")
@@ -438,11 +508,9 @@ class QuantizedTensor:
         logical = self.logical_shape
 
         real_values = _widened(values) if packing == 0 else _unpacked(values, packing, width)
-        scales = _expanded(_widened(scale), logical, axis, block_size)
+        scales = _expanded(_widened(scale), logical, blocks)
         zeros: Any = (
-            0.0
-            if zero_point is None
-            else _expanded(_widened(zero_point), logical, axis, block_size)
+            0.0 if zero_point is None else _expanded(_widened(zero_point), logical, blocks)
         )
         with numpy.errstate(all="ignore"):
             real = (real_values - zeros) * scales
@@ -463,7 +531,7 @@ class QuantizedTensor:
         Raises :class:`QuantizedTensorError` with the message of :meth:`validate`, ``TypeError``
         for a field that is a lease reference with no handle, and the error of a load."""
         record.validate()
-        axis, block_size, packing, width = _integer_fields(record)
+        blocks, packing, width = _integer_fields(record)
 
         async def load(field: Any, name: str) -> Any:
             if field is None or as_tensor_like(field):
@@ -482,8 +550,7 @@ class QuantizedTensor:
             load(record.ZeroPoint, "ZeroPoint"),
         )
         return cls(
-            Axis=axis,
-            BlockSize=block_size,
+            Blocks=blocks,
             Packing=packing,
             Scale=scale,
             Values=values,
@@ -494,15 +561,14 @@ class QuantizedTensor:
     # ---- PyTorch ------------------------------------------------------------------------
 
     @classmethod
-    def from_torch(cls, q: Any, strict: bool = False) -> QuantizedTensor:
+    def from_torch(cls, q: Any) -> QuantizedTensor:
         """A record from a PyTorch quantized tensor (``qint8``, ``quint8`` or ``qint32``, per
         tensor or per channel): ``Values`` from ``int_repr()``, ``Scale`` from ``q_scale()`` or
         ``q_per_channel_scales()``, ``ZeroPoint`` from the zero points (``None`` when all are 0)
-        and ``Axis`` from ``q_per_channel_axis()``.
+        and ``Blocks`` from ``q_per_channel_axis()`` (:meth:`per_axis`; ``None`` per tensor).
 
-        PyTorch keeps scales as binary64; the record keeps ``Float32``, rounded to nearest even,
-        which can change a scale in its last bits. With ``strict`` a scale that does not survive
-        that rounding is refused. ``torch`` is imported here."""
+        PyTorch keeps scales as binary64, and so does the record: ``Scale`` is ``Float64``, with
+        the bits PyTorch has. ``torch`` is imported here."""
         torch = importlib.import_module("torch")
         numpy = _require_numpy("from_torch")
         if not isinstance(q, torch.Tensor):
@@ -530,11 +596,11 @@ class QuantizedTensor:
         if scheme in ("per_tensor_affine", "per_tensor_symmetric"):
             scales = numpy.asarray(float(q.q_scale()), dtype=numpy.float64)
             zeros = numpy.asarray(int(q.q_zero_point()), dtype=numpy.int64)
-            axis: int | None = None
+            blocks: list[int] | None = None
         elif scheme in ("per_channel_affine", "per_channel_symmetric"):
             scales = q.q_per_channel_scales().detach().cpu().to(torch.float64).numpy()
             zeros = q.q_per_channel_zero_points().detach().cpu().to(torch.int64).numpy()
-            axis = int(q.q_per_channel_axis())
+            blocks = cls.per_axis(values.ndim, int(q.q_per_channel_axis()))
         elif scheme == "per_channel_affine_float_qparams":
             raise TypeError(
                 "from_torch: per_channel_affine_float_qparams is refused: the zero point is a "
@@ -542,12 +608,10 @@ class QuantizedTensor:
             )
         else:
             raise TypeError(f"from_torch: qscheme {scheme} is not supported.")
-        scale = _float32_scale(scales, strict, "from_torch")
         record = cls(
-            Axis=axis,
-            BlockSize=0,
+            Blocks=blocks,
             Packing=0,
-            Scale=scale,
+            Scale=_scale_tensor(scales, "from_torch"),
             Values=_tensor_of(values, element),
             Width=0,
             ZeroPoint=_zero_point(zeros, element, "from_torch"),
@@ -557,8 +621,10 @@ class QuantizedTensor:
 
     def to_torch(self) -> Any:
         """The PyTorch quantized tensor of a record whose ``Values`` is ``Int8``, ``UInt8`` or
-        ``Int32``, per tensor or per axis, with ``BlockSize`` 0 and no packing. The scale widens
-        to binary64 exactly. Any other record is refused with
+        ``Int32``, per tensor (``Blocks`` ``None`` or all zeros) or per axis (``Blocks`` 1 at one
+        dimension and 0 elsewhere), with no packing. The scale, whatever its element, widens to
+        binary64 exactly. Any other record, one blocked along an axis or in several dimensions
+        included, is refused with
         ``to_torch: PyTorch has no quantized tensor for this record.``"""
         self.validate()
         fields = _integer_fields(self)
@@ -571,11 +637,12 @@ class QuantizedTensor:
             TruIdentifier.UINT8: "uint8",
             TruIdentifier.INT32: "int32",
         }
+        form = _onnx_form(fields.blocks)
         if (
             values.element not in torch_types
             or fields.packing
-            or fields.block_size
-            or scale.rank > 1
+            or form is None
+            or form[1] != 0
         ):
             raise ValueError("to_torch: PyTorch has no quantized tensor for this record.")
         torch = importlib.import_module("torch")
@@ -598,36 +665,54 @@ class QuantizedTensor:
             int_repr,
             torch.from_numpy(numpy.array(scales, dtype=numpy.float64)),
             torch.from_numpy(numpy.array(zeros, dtype=numpy.int64)),
-            fields.axis or 0,
+            form[0] or 0,
         )
 
     @classmethod
     def from_float8(
-        cls, values: Any, scale: Any, axis: int | None = None, block_size: int = 0
+        cls,
+        values: Any,
+        scale: Any,
+        axis: int | None = None,
+        block_size: int = 0,
+        blocks: Sequence[int] | None = None,
     ) -> QuantizedTensor:
         """A record from FP8 values and a separate scale, the scaled-matmul convention of
         PyTorch (the real value is the element times the scale): ``values`` a
         ``torch.float8_e4m3fn`` or ``torch.float8_e5m2`` tensor (or an ``ndarray`` of the
-        ml_dtypes type of the same name), ``scale`` a tensor, an array or a number. The scale is
-        per tensor (rank 0), per axis or blocked along ``axis`` (per-token-group scales);
-        ``ZeroPoint`` is ``None``. ``axis`` is taken as by :func:`quantize_linear`. A
-        two-dimensional block scale is expanded by the caller."""
-        numpy = _require_numpy("from_float8")
+        ml_dtypes type of the same name), ``scale`` a tensor, an array or a number. The scale
+        keeps its type when it is ``float16``, ``bfloat16``, ``float32`` or ``float64`` (a Python
+        number is ``Float64``); ``ZeroPoint`` is ``None``.
+
+        The scale is per tensor (rank 0), per axis or blocked along ``axis`` (per-token-group
+        scales), with ``axis`` taken as by :func:`quantize_linear`; or it is laid out by
+        ``blocks``, one block size per dimension of ``values`` (:attr:`Blocks`), which also
+        states blocks in several dimensions: block-wise FP8 weights with ``blocks=[128, 128]``
+        have one scale per 128 by 128 block. ``blocks`` is given without ``axis`` and
+        ``block_size``."""
+        _require_numpy("from_float8")
         array = _plain_array(values)
         element = _VALUE_DTYPES.get(str(array.dtype))
         if element not in _FLOAT8:
             raise TypeError(
                 f"from_float8: the values are {array.dtype}, not float8_e4m3fn or float8_e5m2."
             )
-        scales = _plain_array(scale, numpy.float64)
-        per_axis = _scheme("from_float8", "values", array.shape, scales.shape, axis, block_size, True)
-        if per_axis is None:
-            scales = scales.reshape(())
+        scales = _plain_array(scale)
+        if blocks is not None:
+            if axis is not None or block_size != 0:
+                raise ValueError("from_float8: blocks is given without axis and block_size.")
+            given: list[int] | None = list(blocks)
+        else:
+            per_axis = _scheme(
+                "from_float8", "values", array.shape, scales.shape, axis, block_size, True
+            )
+            given = _blocks_of(array.ndim, per_axis, block_size)
+            if given is None:
+                scales = scales.reshape(())
         record = cls(
-            Axis=per_axis,
-            BlockSize=0 if per_axis is None else block_size,
+            Blocks=given,
             Packing=0,
-            Scale=_float32_scale(scales, False, "from_float8"),
+            Scale=_scale_tensor(scales, "from_float8"),
             Values=_tensor_of(array, element),
             Width=0,
             ZeroPoint=None,
@@ -638,8 +723,10 @@ class QuantizedTensor:
     def to_float8(self) -> tuple[Any, Any]:
         """The inverse of :meth:`from_float8`: for FP8 ``Values`` with ``ZeroPoint`` ``None``,
         the pair ``(values, scale)`` as ``torch`` tensors, the values as ``float8_e4m3fn`` or
-        ``float8_e5m2`` and the scale as ``float32`` in the record's shape. Any other record is
-        refused with ``to_float8: the record holds no FP8 values.``"""
+        ``float8_e5m2`` and the scale in its own type (``float16``, ``bfloat16``, ``float32`` or
+        ``float64``) and the record's shape; how the scale lies over the values is
+        :attr:`Blocks`. Any other record is refused with
+        ``to_float8: the record holds no FP8 values.``"""
         self.validate()
         values = _loaded(self.Values, "Values")
         scale = _loaded(self.Scale, "Scale")
@@ -650,11 +737,7 @@ class QuantizedTensor:
             or _integer_fields(self).packing
         ):
             raise ValueError("to_float8: the record holds no FP8 values.")
-        torch = importlib.import_module("torch")
-        numpy = _require_numpy("to_float8")
-        fp8 = to_torch(values, copy=True)
-        scales = numpy.frombuffer(scale.data, dtype="<f4").astype(numpy.float32)
-        return fp8, torch.from_numpy(scales.reshape(scale.shape))
+        return to_torch(values, copy=True), to_torch(scale, copy=True)
 
     # ---- ONNX ---------------------------------------------------------------------------
 
@@ -678,14 +761,17 @@ class QuantizedTensor:
           ``uint8`` array of the values or 4-bit codes when ``y_type`` names the ``TensorProto``
           type (22, 21 or 23). The FNUZ types, ``int2``, ``uint2`` and the 6-bit types are
           refused by name.
-        * ``y_scale`` of ``float32``, ``float16``, ``bfloat16`` or ``float8_e8m0fnu`` widens to
-          ``Float32`` exactly; its type is lost (see :meth:`onnx_parameters`).
+        * ``y_scale`` of ``float32``, ``float16``, ``bfloat16`` or ``float64`` is ``Scale`` of
+          the same element, so :meth:`onnx_parameters` gives its type back. ``float8_e8m0fnu``
+          widens to ``Float32`` exactly, since the record has no E8M0 scale.
         * ``y_zero_point`` absent or all zeros is ``None``.
         * The record is per tensor when ``y_scale`` is a scalar, whatever ``axis`` and
           ``block_size`` are, or when it has shape ``[1]``, ``block_size`` is 0, and ``axis`` is
           outside the rank of ``y`` or ``y.shape[axis]`` is not 1. Otherwise ``axis`` (negative
-          from the end) is normalized and must be inside ``y``, and the record is per axis or
-          blocked."""
+          from the end) is normalized and must be inside ``y``, and the record is per axis
+          (:meth:`per_axis`) or, with a ``block_size``, blocked along it (:meth:`blocked`).
+          ONNX states no blocks in several dimensions; such a record is built with
+          ``Blocks``."""
         _require_numpy("from_onnx")
         array = _plain_array(y)
         name = str(array.dtype)
@@ -727,7 +813,7 @@ class QuantizedTensor:
             scales = scales.reshape(())
             if zeros is not None and zeros.size == 1:
                 zeros = zeros.reshape(())
-        scale = _float32_scale(scales, False, "from_onnx")
+        scale = _scale_tensor(scales, "from_onnx")
 
         if packing:
             if not array.shape:
@@ -748,8 +834,7 @@ class QuantizedTensor:
             width = 0
             zero_point = None if zeros is None else _zero_point(zeros, element, "from_onnx")
         record = cls(
-            Axis=per_axis,
-            BlockSize=0 if per_axis is None else int(block_size),
+            Blocks=_blocks_of(array.ndim, per_axis, int(block_size)),
             Packing=packing,
             Scale=scale,
             Values=values,
@@ -759,32 +844,47 @@ class QuantizedTensor:
         record.validate()
         return record
 
-    def onnx_parameters(self, scale_dtype: Any = None) -> dict[str, Any]:
+    def onnx_parameters(self) -> dict[str, Any]:
         """The inputs and attributes of ONNX ``DequantizeLinear`` for this record, as a ``dict``
         of NumPy arrays and numbers in the form ``onnx.numpy_helper.from_array`` takes:
 
         * ``y``: the values in the logical shape; 4-bit values unpacked, as ``ml_dtypes.int4``,
           ``uint4`` or ``float4_e2m1fn``, which ``from_array`` packs as ONNX does;
-        * ``y_scale``: the scale in the record's shape (rank 0 per tensor), as ``scale_dtype``
-          (``float32``, the default, ``float16`` or ``bfloat16``): the record keeps only
-          ``Float32``, so a model whose ``DequantizeLinear`` produced ``float16`` names the type
-          again;
+        * ``y_scale``: the scale in the record's shape (rank 0 per tensor) and in its own type,
+          ``float16``, ``bfloat16`` (ml_dtypes), ``float32`` or ``float64``;
         * ``y_zero_point``: the zero points, zeros of the element type when ``ZeroPoint`` is
           ``None``, since ONNX infers the output type from it;
-        * ``axis``: ``Axis``, or 1 (ONNX's default, which a per-tensor scale ignores);
-        * ``block_size``: ``BlockSize``;
-        * ``output_dtype``: the ``TensorProto`` type of ``y``."""
+        * ``axis``: the axis of a per-axis or blocked record, or 1 (ONNX's default, which a
+          per-tensor scale ignores);
+        * ``block_size``: the block size along ``axis``, 0 when the record is not blocked;
+        * ``output_dtype``: the ``TensorProto`` type of ``y``.
+
+        ONNX states one axis and one block size. A record it cannot state, with blocks in
+        several dimensions (``Blocks`` ``[2, 3]``) or any other mix (``[0, 1, 2]``), is refused
+        with ``ValueError``
+        ``onnx_parameters: ONNX has one axis and one block size and cannot state blocks [2,3].``
+        ``Blocks`` that are all zeros are a per-tensor scale. Blocks of 1 in every dimension of
+        a rank of 2 or more are given as ``block_size`` 1 on ``axis`` 1; on rank 1, ``[1]`` is
+        per axis."""
         self.validate()
         numpy = _require_numpy("onnx_parameters")
-        axis, block_size, packing, width = _integer_fields(self)
+        blocks, packing, width = _integer_fields(self)
         _known_packing(packing)
+        form = _onnx_form(blocks)
+        if form is None:
+            assert blocks is not None
+            raise ValueError(
+                "onnx_parameters: ONNX has one axis and one block size and cannot state blocks "
+                f"{_listed(blocks)}."
+            )
+        axis, block_size = form
         values = _loaded(self.Values, "Values")
         scale = _loaded(self.Scale, "Scale")
         zero_point = _loaded(self.ZeroPoint, "ZeroPoint")
         assert values is not None and scale is not None
-        target = _scale_dtype(scale_dtype)
-        scales = numpy.frombuffer(scale.data, dtype="<f4").astype(numpy.float32)
-        y_scale = scales.reshape(scale.shape).astype(target)
+        if scale.element == TruIdentifier.BFLOAT16:
+            _require_ml_dtypes("onnx_parameters")
+        y_scale = numpy.array(scale.to_numpy())
 
         if packing:
             ml_dtypes = _require_ml_dtypes("onnx_parameters")
@@ -875,6 +975,8 @@ def quantize_linear(
     :class:`QuantizedTensor` of ``element`` (one of the seven ``Values`` elements, as a ``t``
     type, a :class:`~esiur.data.TruIdentifier` or a NumPy name; ``uint8`` by default, as in
     ONNX, or the type of ``zero_point``). ``ZeroPoint`` is ``None`` when every zero point is 0.
+    ``Scale`` keeps the type of ``scale`` when that is ``float16``, ``bfloat16``, ``float32`` or
+    ``float64``; a Python number is ``Float64``, the value the division uses.
 
     * Integer elements: ``x / scale`` rounded to an integer, nearest even, plus the zero point,
       clamped to the element's range (``saturate`` does not apply); an infinite quotient clamps,
@@ -900,9 +1002,9 @@ def quantize_linear(
         scales_given = scales_given.reshape(())
         if zeros_given is not None and zeros_given.size == 1:
             zeros_given = zeros_given.reshape(())
-    block = 0 if per_axis is None else block_size
-    scale_tensor = _float32_scale(scales_given, False, "quantize_linear")
-    divisor = _expanded(scales_given.astype(numpy.float64), xs.shape, per_axis, block)
+    blocks = _blocks_of(xs.ndim, per_axis, block_size)
+    scale_tensor = _scale_tensor(scales_given, "quantize_linear")
+    divisor = _expanded(_widened(scale_tensor), xs.shape, blocks)
     zero_tensor = (
         None
         if zeros_given is None
@@ -911,7 +1013,7 @@ def quantize_linear(
     zeros: Any = (
         0.0
         if zero_tensor is None
-        else _expanded(_widened(zero_tensor), xs.shape, per_axis, block)
+        else _expanded(_widened(zero_tensor), xs.shape, blocks)
     )
     with numpy.errstate(all="ignore"):
         quotient = numpy.broadcast_to(xs / divisor, xs.shape)
@@ -934,8 +1036,7 @@ def quantize_linear(
         ints = numpy.broadcast_to(rounded, xs.shape).astype(_FORMATS[target][1])
         values = _tensor_of(ints, target)
     record = QuantizedTensor(
-        Axis=per_axis,
-        BlockSize=block,
+        Blocks=blocks,
         Packing=0,
         Scale=scale_tensor,
         Values=values,
@@ -1010,6 +1111,10 @@ def _widened(tensor: Tensor) -> Any:
     if tensor.element in _FLOAT8:
         bits = numpy.frombuffer(tensor.data, dtype=numpy.uint8)
         return _float8_table(tensor.element)[bits].reshape(tensor.shape)
+    if tensor.element == TruIdentifier.BFLOAT16:
+        # A BFloat16 is the upper half of a binary32 (docs/tensor-bfloat16.md).
+        bits = numpy.frombuffer(tensor.data, dtype="<u2").astype(numpy.uint32) << 16
+        return bits.view(numpy.float32).astype(numpy.float64).reshape(tensor.shape)
     if tensor.element in _INTEGER_RANGES or tensor.element in (
         TruIdentifier.FLOAT32,
         TruIdentifier.FLOAT64,
@@ -1046,17 +1151,64 @@ def _unpacked(values: Tensor, packing: int, width: int) -> Any:
     return _from_codes(_codes(values, packing, width), packing)
 
 
-def _expanded(parameter: Any, logical: Sequence[int], axis: int | None, block_size: int) -> Any:
-    """A scale or zero point laid out to broadcast against values of the logical shape."""
+def _expanded(parameter: Any, logical: Sequence[int], blocks: Sequence[int] | None) -> Any:
+    """A scale or zero point laid out to broadcast against values of the logical shape: the
+    element at index ``i`` meets the one of its block, ``floor(i[d] / Blocks[d])`` along each
+    dimension whose block is not 0."""
     numpy = _require_numpy("dequantize")
-    if parameter.ndim == 0 or axis is None:
+    if blocks is None or not any(blocks):
         return parameter.reshape(())
+    # A dimension whose block is 0 is not one of the parameter's: it has size 1 here.
+    shaped = parameter.reshape(
+        [-(-size // block) if block else 1 for size, block in zip(logical, blocks, strict=True)]
+    )
+    index = [
+        numpy.arange(size) // block if block else numpy.zeros(1, dtype=numpy.intp)
+        for size, block in zip(logical, blocks, strict=True)
+    ]
+    return shaped[numpy.ix_(*index)]
+
+
+def _blocked(rank: int, axis: int, block_size: int) -> list[int]:
+    if _integer_value(axis) is None or not 0 <= axis < rank:
+        raise ValueError(f"Axis {axis} is outside rank {rank}.")
+    if _integer_value(block_size) is None or not 1 <= block_size <= _UINT32_MAX:
+        raise ValueError(f"Block size {block_size} is not from 1 to {_UINT32_MAX}.")
+    return [int(block_size) if d == axis else 1 for d in range(rank)]
+
+
+def _blocks_of(rank: int, axis: int | None, block_size: int) -> list[int] | None:
+    """The ``Blocks`` of what ONNX states with an axis and a block size: ``None`` per tensor
+    (``axis`` ``None``), per axis with ``block_size`` 0, blocked along ``axis`` otherwise."""
+    if axis is None:
+        return None
     if block_size == 0:
-        shape = [1] * len(logical)
-        shape[axis] = logical[axis]
-        return parameter.reshape(shape)
-    repeated = numpy.repeat(parameter, block_size, axis=axis)
-    return repeated.take(numpy.arange(logical[axis]), axis=axis)
+        return QuantizedTensor.per_axis(rank, axis)
+    return QuantizedTensor.blocked(rank, axis, block_size)
+
+
+def _onnx_form(blocks: Sequence[int] | None) -> tuple[int | None, int] | None:
+    """The axis and block size ONNX states these blocks with: ``(None, 0)`` per tensor
+    (``None``, or all zeros), ``(axis, 0)`` per axis (1 at ``axis`` and 0 elsewhere),
+    ``(axis, block_size)`` blocked along one axis (``block_size`` at ``axis`` and 1 elsewhere;
+    when every block is 1, on axis 1 as ONNX's default). ``None`` for any other blocks, which
+    ONNX cannot state."""
+    if blocks is None or not any(blocks):
+        return None, 0
+    rank = len(blocks)
+    zeros = sum(1 for block in blocks if block == 0)
+    if zeros == rank - 1:
+        axis = next(d for d, block in enumerate(blocks) if block != 0)
+        # On rank 1, a block of 1 is per axis and any other is blocked.
+        if blocks[axis] == 1:
+            return axis, 0
+        return (axis, blocks[axis]) if rank == 1 else None
+    if zeros:
+        return None
+    wide = [d for d, block in enumerate(blocks) if block != 1]
+    if len(wide) > 1:
+        return None
+    return (wide[0], blocks[wide[0]]) if wide else (1, 1)
 
 
 def _plain_array(value: Any, dtype: Any = None) -> Any:
@@ -1107,26 +1259,23 @@ def _tensor_of(array: Any, element: int) -> Tensor:
     return Tensor(element, typed.shape, bytearray(typed.tobytes()))
 
 
-def _float32_scale(scales: Any, strict: bool, who: str) -> Tensor:
-    """A scale as a ``Float32`` tensor: exact from ``float32``, ``float16``, ``bfloat16`` and
-    ``float8_e8m0fnu``, rounded to nearest even from binary64 (refused with ``strict`` when that
-    changes it)."""
+def _scale_tensor(scales: Any, who: str) -> Tensor:
+    """A scale as a tensor that keeps its type: ``float16``, ``bfloat16``, ``float32`` and
+    ``float64`` are the four ``Scale`` elements. ``float8_e8m0fnu`` widens to ``Float32``
+    exactly, since the record has no E8M0 scale; an integer, and any other float NumPy has,
+    becomes ``Float64``."""
     numpy = _require_numpy("conversion")
     array = numpy.asarray(scales)
     name = str(array.dtype)
-    if array.dtype.kind not in "fiu" and name not in ("bfloat16", "float8_e8m0fnu"):
-        raise TypeError(f"{who}: a scale of {name} is not a float scale.")
-    narrowed = array.astype(numpy.float32)
-    if strict:
-        wide = array.astype(numpy.float64)
-        with numpy.errstate(all="ignore"):
-            changed = (narrowed.astype(numpy.float64) != wide) & ~(
-                numpy.isnan(wide) & numpy.isnan(narrowed)
-            )
-        if numpy.any(changed):
-            first = float(wide.reshape(-1)[int(numpy.flatnonzero(changed.reshape(-1))[0])])
-            raise ValueError(f"{who}: the scale {first!r} does not round-trip through Float32.")
-    return _tensor_of(narrowed, TruIdentifier.FLOAT32)
+    if name == "float8_e8m0fnu":
+        array = array.astype(numpy.float32)
+    elif name not in _SCALE_DTYPES:
+        if array.dtype.kind not in "fiu":
+            raise TypeError(f"{who}: a scale of {name} is not a float scale.")
+        array = array.astype(numpy.float64)
+    converted = Tensor.from_numpy(numpy.array(array, order="C"))
+    # Its own, writable elements, as every tensor a conversion makes.
+    return Tensor(converted.element, converted.shape, bytearray(converted.data))
 
 
 def _all_zero(tensor: Tensor) -> bool:
@@ -1230,22 +1379,6 @@ def _scheme(
     if not inside:
         raise ValueError(f"{who}: axis {axis} is outside {noun} of rank {rank}.")
     return normalized
-
-
-def _scale_dtype(scale_dtype: Any) -> Any:
-    numpy = _require_numpy("onnx_parameters")
-    name = "float32" if scale_dtype is None else str(getattr(scale_dtype, "__name__", scale_dtype))
-    if hasattr(scale_dtype, "dtype") or isinstance(scale_dtype, numpy.dtype):
-        name = str(numpy.dtype(scale_dtype))
-    if name == "float32":
-        return numpy.float32
-    if name == "float16":
-        return numpy.float16
-    if name == "bfloat16":
-        return _require_ml_dtypes("onnx_parameters").bfloat16
-    raise ValueError(
-        f"onnx_parameters: scale_dtype {name} is not float32, float16 or bfloat16."
-    )
 
 
 def _refuse_dtype_name(who: str, name: str) -> None:

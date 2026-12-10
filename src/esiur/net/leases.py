@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import enum
 import functools
 import logging
 import sys
@@ -58,6 +59,54 @@ logger = logging.getLogger("esiur.net")
 #: which ends with the call and whose release sends nothing; ``"result"``, a lease the holder
 #: must release.
 HeldKind = Literal["argument", "result"]
+
+
+class LeaseCopies(str, enum.Enum):
+    """Which tensors an owner copies when it leases them (docs/tensor-arguments.md,
+    "LeaseCopies"). A lease is a snapshot: every read of it gives the bytes the tensor had when
+    it was registered.
+
+    * ``NONE``: every lease serves the owner's tensor by reference. A statement by the operator
+      that no function of this node returns a tensor that anything else can change.
+    * ``RESULTS`` (the default): a result lease is copied when it is registered; an argument
+      lease serves the caller's own tensor by reference, and ends with the call.
+    * ``ALL``: argument leases are copied too.
+
+    The members are the strings ``"none"``, ``"results"`` and ``"all"``, which the setting takes
+    as well."""
+
+    NONE = "none"
+    RESULTS = "results"
+    ALL = "all"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+def lease_copies_of(value: LeaseCopies | str | bool) -> LeaseCopies:
+    """The setting from what an option gives: a :class:`LeaseCopies`, one of its three strings,
+    or the boolean of the first previews, where ``True`` is ``ALL`` and ``False`` is ``NONE``.
+
+    Raises ``ValueError`` ``lease_copies is "none", "results" or "all", not maybe.`` for any
+    other value."""
+    if value is True:
+        return LeaseCopies.ALL
+    if value is False:
+        return LeaseCopies.NONE
+    if isinstance(value, str):
+        with contextlib.suppress(ValueError):
+            return LeaseCopies(value)
+    raise ValueError(f'lease_copies is "none", "results" or "all", not {value}.')
+
+
+def _conversion_copied(original: Any, tensor: Tensor) -> bool:
+    """Whether the tensor the library made from ``original`` to send it is already a copy: an
+    ``ndarray`` that is not C-contiguous and little-endian is copied when it is converted, and
+    that conversion is the copy of its lease."""
+    numpy = sys.modules.get("numpy")
+    if numpy is None or not isinstance(original, numpy.ndarray):
+        return False
+    return not numpy.may_share_memory(original, numpy.asarray(tensor.data))
 
 #: Bytes a region reply carries besides the elements: the list, the age and the descriptor.
 _REGION_REPLY_OVERHEAD = 64
@@ -175,7 +224,7 @@ class _OwnedLease:
     timer: asyncio.TimerHandle | None = None
     ended: bool = False
     #: What the code gave, which a return to owner gives back: the tensor or the ``ndarray``
-    #: itself, or the copy with ``lease_copies``.
+    #: itself, or the copy where ``lease_copies`` copies.
     source: Any = None
 
 
@@ -463,11 +512,12 @@ class ConnectionLeases:
     ) -> list[int]:
         """Register leases this side owns, before the message naming them is queued, since a
         read can arrive as soon as the head has (docs/tensor-arguments.md, "Sender: head or
-        inline"). A source is a tensor (a :class:`~esiur.data.Tensor` or an ``ndarray``), kept
-        by reference unless ``lease_copies`` is set; an array that is not contiguous is copied
-        once, here. With ``call`` the leases are argument leases of that call: they end with it
-        and have no idle deadline. Without it they are result leases. Either all are registered
-        or none.
+        inline"). A source is a tensor (a :class:`~esiur.data.Tensor` or an ``ndarray``), copied
+        or kept by reference as ``lease_copies`` says (:class:`LeaseCopies`: a result lease is
+        copied by default, an argument lease is not); an array that is not contiguous is copied
+        once, when it is converted, and never twice. With ``call`` the leases are argument leases
+        of that call: they end with it and have no idle deadline. Without it they are result
+        leases. Either all are registered or none.
 
         Returns the lease ids, in the order of ``sources``.
 
@@ -539,15 +589,23 @@ class ConnectionLeases:
                 f"connection past maximumLeases ({maximum_leases})."
             )
 
-        # A copy is made once, when the lease is created, and every copy before any table
+        # A lease is a snapshot (docs/tensor-arguments.md, "LeaseCopies"): a result lease is
+        # copied unless the setting is ``NONE``, an argument lease only when it is ``ALL``. A
+        # copy is made once, when the lease is created, and every copy before any table
         # changes: one that fails leaves nothing registered. The copy keeps the type the code
-        # gave, so a return to owner gives an ``ndarray`` for an ``ndarray`` with or without
-        # ``lease_copies``: one over the copy's elements.
-        if connection.lease_copies:
+        # gave, so a return to owner gives an ``ndarray`` for an ``ndarray`` with or without a
+        # copy: one over the copy's elements.
+        mode = lease_copies_of(connection.lease_copies)
+        if mode is LeaseCopies.ALL or (mode is LeaseCopies.RESULTS and idle):
             # A ragged value is copied whole, offsets and elements, and serves the values of
-            # its copy.
+            # its copy. A tensor the library made while it converted an array is already a
+            # copy, and is not copied again.
             copies = [
-                original.copy() if isinstance(original, RaggedTensor) else tensor.copy()
+                original.copy()
+                if isinstance(original, RaggedTensor)
+                else tensor
+                if _conversion_copied(original, tensor)
+                else tensor.copy()
                 for tensor, original in zip(served, originals, strict=True)
             ]
             served = [
@@ -608,7 +666,7 @@ class ConnectionLeases:
 
     def returned_value(self, lease_id: int) -> Any | None:
         """What the code leased under ``lease_id``, named by a message as a return to owner: the
-        tensor or ``ndarray`` it gave (the copy with ``lease_copies``), so a caller whose argument
+        tensor or ``ndarray`` it gave (the copy where ``lease_copies`` copies), so a caller whose argument
         comes back gets its own object. Its idle deadline starts again. ``None`` when the lease
         is not live, which fails the message with ``TRANSFER_FAILED``."""
         lease = self._owned.get(lease_id)
@@ -1582,4 +1640,11 @@ def _current_task() -> asyncio.Task[Any] | None:
     return None
 
 
-__all__ = ["ConnectionLeases", "HeldKind", "LeaseAdmission", "TensorLease"]
+__all__ = [
+    "ConnectionLeases",
+    "HeldKind",
+    "LeaseAdmission",
+    "LeaseCopies",
+    "TensorLease",
+    "lease_copies_of",
+]

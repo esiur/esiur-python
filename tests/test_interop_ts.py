@@ -472,8 +472,8 @@ async def test_a_python_client_with_no_registry_reads_fp8_and_quantized_properti
         assert _bytes_of(gradients) == [0x3C, 0x7C, 0x7E]
         weights = quantizer.weights
         assert isinstance(weights, QuantizedTensor)
-        assert weights.Axis is None and weights.ZeroPoint is None
-        assert (weights.BlockSize, weights.Packing, weights.Width) == (0, 0, 0)
+        assert weights.Blocks is None and weights.ZeroPoint is None
+        assert (weights.Packing, weights.Width) == (0, 0)
         assert as_tensor(weights.Values).element == t.f8e4m3.identifier  # type: ignore[union-attr]
         assert _bytes_of(weights.Values) == E4M3_VALUES
         assert _floats_of(weights.Scale) == [0.5]
@@ -498,7 +498,7 @@ async def test_a_ts_function_negates_fp8_values_of_a_python_record(
         # 1, NaN, -0, the largest finite value and the smallest subnormal, signs changed.
         assert _bytes_of(result.Values) == [byte ^ 0x80 for byte in values]
         assert _floats_of(result.Scale) == [1.0]
-        assert result.Axis is None and result.ZeroPoint is None
+        assert result.Blocks is None and result.ZeroPoint is None
 
 
 async def test_per_channel_int8_values_are_leased_to_ts_and_back(
@@ -518,7 +518,7 @@ async def test_per_channel_int8_values_are_leased_to_ts_and_back(
         record = per_channel(128, 64)
         result = await asyncio.wait_for(quantizer.negate(record), 20)
         assert reads, "the node read the leased Values"
-        assert result.Axis == 0
+        assert result.Blocks == [1, 0]
         assert as_tensor(result.Values).element == t.i8.identifier  # type: ignore[union-attr]
         assert _bytes_of(result.Values) == _bytes_of(record.Values)
         assert _floats_of(result.Scale) == [

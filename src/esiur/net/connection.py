@@ -119,7 +119,9 @@ from .hosting import HostedSession
 from .leases import (
     _MAXIMUM_LOADED_BYTES,
     ConnectionLeases,
+    LeaseCopies,
     TensorLease,
+    lease_copies_of,
 )
 from .packets import (
     EpAuthPacket,
@@ -238,7 +240,7 @@ class EpConnection:
         maximum_leases: int = 1024,
         lease_idle_timeout: float = 60.0,
         maximum_pending_lease_reads: int = 64,
-        lease_copies: bool = False,
+        lease_copies: LeaseCopies | str | bool = LeaseCopies.RESULTS,
         lease_read_window: int = 4,
         lease_stall_timeout: float = 30.0,
         send_bound: int = 16 * 1024 * 1024,
@@ -278,8 +280,6 @@ class EpConnection:
         self.lease_idle_timeout = lease_idle_timeout
         #: Owner: lease reads of this connection waiting behind the sender guard.
         self.maximum_pending_lease_reads = maximum_pending_lease_reads
-        #: Owner: copy a tensor when it is leased. Without it (the default) a leased tensor is
-        #: served by reference and must not change while it is leased.
         self.lease_copies = lease_copies
         #: Holder: lease reads outstanding on this connection, shared by every load and handle
         #: read; at least 1. Taken when the first read of a session is sent.
@@ -378,6 +378,23 @@ class EpConnection:
     # ---- state ----------------------------------------------------------------------------
 
     @property
+    def lease_copies(self) -> LeaseCopies:
+        """Owner: which tensors are copied when they are leased, so that every read of a lease
+        gives the bytes the tensor had when it was leased (docs/tensor-arguments.md,
+        "LeaseCopies"). :attr:`LeaseCopies.RESULTS` (the default) copies a result lease and
+        serves an argument lease by reference; ``ALL`` copies both; ``NONE`` copies neither, for
+        a node whose functions return tensors that nothing else can change.
+
+        It is set with a :class:`~esiur.net.LeaseCopies`, with ``"none"``, ``"results"`` or
+        ``"all"``, or with the boolean of the first previews (``True`` is ``ALL``, ``False`` is
+        ``NONE``); any other value raises ``ValueError``."""
+        return self._lease_copies
+
+    @lease_copies.setter
+    def lease_copies(self, value: LeaseCopies | str | bool) -> None:
+        self._lease_copies = lease_copies_of(value)
+
+    @property
     def is_connected(self) -> bool:
         return self._socket is not None and self._socket.state == SocketState.ESTABLISHED
 
@@ -469,7 +486,7 @@ class EpConnection:
         maximum_leases: int = 1024,
         lease_idle_timeout: float = 60.0,
         maximum_pending_lease_reads: int = 64,
-        lease_copies: bool = False,
+        lease_copies: LeaseCopies | str | bool = LeaseCopies.RESULTS,
         lease_read_window: int = 4,
         lease_stall_timeout: float = 30.0,
     ) -> EpConnection:

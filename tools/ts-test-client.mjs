@@ -257,8 +257,7 @@ if (options.quantized) {
   const index = (name) => quantizer.typeDef.getFunctionByName(name).index;
   const bytesOf = (tensor) => Array.from(tensor.data, Number);
   const describe = (record) => record instanceof QuantizedTensor ? {
-    axis: record.Axis ?? null,
-    blockSize: record.BlockSize,
+    blocks: record.Blocks ?? null,
     packing: record.Packing,
     width: record.Width,
     zeroPoint: record.ZeroPoint ?? null,
@@ -279,13 +278,13 @@ if (options.quantized) {
   // Per-channel Int8 values of [64, 64], 4 KiB: leased as an argument and as a result.
   const values = Int8Array.from({ length: 64 * 64 }, (_, i) => (i % 251) - 125);
   const perChannel = new QuantizedTensor({
-    Axis: 0,
+    Blocks: [1, 0],
     Scale: new Tensor(TruIdentifier.Float32, [64], Float32Array.from({ length: 64 }, (_, row) => 1 / (row + 1))),
     Values: new Tensor(TruIdentifier.Int8, [64, 64], values),
   });
   const leasedBack = await quantizer.negate(perChannel);
   result.perChannel = {
-    axis: leasedBack.Axis,
+    blocks: leasedBack.Blocks,
     type: leasedBack.Values.toString(),
     same: Array.from(leasedBack.Values.data).every((v, i) => v === values[i]),
     scale: Array.from(leasedBack.Scale.data).every((v, row) => v === Math.fround(Math.fround(1 / (row + 1)) * 2)),

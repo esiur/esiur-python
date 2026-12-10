@@ -236,7 +236,7 @@ def fp8_record(element: Any, values: list[int]) -> QuantizedTensor:
 def per_channel(rows: int, columns: int) -> QuantizedTensor:
     """Per-channel ``Int8`` values of shape ``[rows, columns]`` on axis 0, scale 1/(row+1)."""
     return QuantizedTensor(
-        Axis=0,
+        Blocks=[1, 0],
         Scale=Tensor.from_values(t.f32, (rows,), [1 / (row + 1) for row in range(rows)]),
         Values=Tensor(t.i8, (rows, columns), bytes(((i % 251) - 125) & 0xFF for i in range(rows * columns))),
     )
@@ -287,8 +287,7 @@ class Quantizer(Resource):
         assert values is not None and scale is not None
         fp8 = values.element in (t.f8e4m3.identifier, t.f8e5m2.identifier)
         return QuantizedTensor(
-            Axis=record.Axis,
-            BlockSize=record.BlockSize,
+            Blocks=record.Blocks,
             Packing=record.Packing,
             Scale=Tensor.from_values(t.f32, scale.shape, [2 * v for v in scale.values()]),
             Values=(

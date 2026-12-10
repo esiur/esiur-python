@@ -46,7 +46,7 @@ from esiur.data.leases import (
     read_call_request,
     read_leased_reply,
 )
-from esiur.net import EpConnection, EpResource, ParserConfiguration, TensorLease
+from esiur.net import EpConnection, EpResource, LeaseCopies, ParserConfiguration, TensorLease
 from esiur.net.connection import _Pending
 from esiur.net.packets import (
     EpAuthPacketHeader,
@@ -56,7 +56,7 @@ from esiur.net.packets import (
     EpPacketReply,
     EpPacketRequest,
 )
-from esiur.resource import Event, MemoryStore, Resource, Warehouse, function
+from esiur.resource import Event, MemoryStore, Property, Resource, Warehouse, function
 from esiur.security import AllowAll
 
 FIXTURE = json.loads(
@@ -166,6 +166,8 @@ REGISTRY.register_record(Layer, [("weights", t.tensor(t.f32)), ("label", t.strin
 
 class Model(Resource):
     ticks = Event(t.tensor(t.f32))
+    #: The weights the model serves and keeps training.
+    weights = Property(t.tensor(t.f32), default=None)
 
     def __init__(self) -> None:
         self.calls = 0
@@ -260,6 +262,12 @@ class Model(Resource):
         """:meth:`make` as an ``ndarray`` (the tests that call it need NumPy)."""
         self.calls += 1
         return counting((rows, columns)).to_numpy()
+
+    @function(t.tensor(t.f32))
+    def current(self) -> Any:
+        """The property's own tensor, not a copy of it."""
+        self.calls += 1
+        return self.weights
 
     @function(t.f64, [t.tensor(t.f32)], static=True)
     def static_sum(x: Tensor) -> float:  # type: ignore[misc]
@@ -664,6 +672,163 @@ async def test_with_lease_copies_a_result_lease_passed_back_keeps_the_type_the_f
         await eventually(lambda: node.server.leases.owned_count == 0, "the release")
     finally:
         await node.close()
+
+
+# ---- lease_copies -------------------------------------------------------------------------------
+
+
+def served(connection: EpConnection) -> list[Tensor]:
+    """The tensors a side serves its leases from."""
+    return [lease.tensor for lease in connection.leases._owned.values()]
+
+
+def fill(tensor: Tensor, value: float) -> None:
+    """Write every element of a tensor in place, as a region write does."""
+    tensor.data.cast("B")[:] = array("f", [value] * (tensor.data.nbytes // 4)).tobytes()
+
+
+async def test_the_caller_reads_the_old_bytes_of_a_propertys_own_tensor_written_while_it_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node = await Node.start(server={"inline_tensor_limit": 1024})
+    try:
+        assert node.server.lease_copies is LeaseCopies.RESULTS
+        weights = Tensor(t.f32, (64, 64), bytearray(counting((64, 64)).data))
+        node.model.weights = weights
+        handle = await node.remote.call_leased("current")
+        assert isinstance(handle, TensorLease)
+        (snapshot,) = served(node.server)
+        assert snapshot is not weights
+
+        # The caller has read the first rows; the model trains on, in place, and then replaces
+        # the property.
+        assert floats(await handle.get_region((0, 0), (1, 4))) == [0, 1, 2, 3]
+        fill(weights, -1.0)
+        node.model.weights = counting((2, 2))
+        assert floats(await handle.get_region((63, 60), (1, 4))) == [4092, 4093, 4094, 4095]
+        assert total(await handle.load()) == triangle(64 * 64)
+        handle.release()
+        await eventually(lambda: node.server.leases.owned_count == 0, "the release")
+
+        # The same through a plain call: the write lands as soon as the lease is registered,
+        # before the reply is sent and so before any read of the caller's load.
+        following = Tensor(t.f32, (64, 64), bytearray(counting((64, 64)).data))
+        node.model.weights = following
+        leases = node.server.leases
+        register = leases.register_owned_leases
+        written = 0
+
+        def registering(*args: Any, **kwargs: Any) -> list[int]:
+            nonlocal written
+            ids = register(*args, **kwargs)
+            fill(following, -1.0)
+            written += 1
+            return ids
+
+        monkeypatch.setattr(leases, "register_owned_leases", registering)
+        assert total(await node.remote.current()) == triangle(64 * 64)
+        assert written == 1
+        assert floats(following)[:2] == [-1, -1]
+    finally:
+        await node.close()
+
+
+async def test_with_none_a_result_is_served_by_reference() -> None:
+    node = await Node.start(server={"inline_tensor_limit": 1024, "lease_copies": "none"})
+    try:
+        assert node.server.lease_copies is LeaseCopies.NONE
+        weights = Tensor(t.f32, (64, 64), bytearray(counting((64, 64)).data))
+        node.model.weights = weights
+        handle = await node.remote.call_leased("current")
+        (lease,) = served(node.server)
+        assert lease is weights
+        fill(weights, -1.0)
+        # The operator's statement was false here, and the caller reads what was written.
+        assert floats(await handle.get_region((0, 0), (1, 4))) == [-1, -1, -1, -1]
+        handle.release()
+        await eventually(lambda: node.server.leases.owned_count == 0, "the release")
+    finally:
+        await node.close()
+
+
+async def test_an_argument_lease_is_not_copied_by_default_and_is_copied_with_all() -> None:
+    node = await Node.start(client={"inline_tensor_limit": 1024})
+    try:
+        assert node.client.lease_copies is LeaseCopies.RESULTS
+        argument = counting((64, 64))
+        release = gate(node.model)
+        first = asyncio.ensure_future(node.remote.sum(argument))
+        await eventually(lambda: node.model.calls == 1, "the function to run")
+        (lease,) = served(node.client)
+        assert lease is argument
+        release()
+        assert await first == triangle(64 * 64)
+
+        node.client.lease_copies = LeaseCopies.ALL
+        hold = gate(node.model)
+        second = asyncio.ensure_future(node.remote.sum(argument))
+        await eventually(lambda: node.model.calls == 2, "the function to run again")
+        (lease,) = served(node.client)
+        assert lease is not argument
+        hold()
+        assert await second == triangle(64 * 64)
+        assert node.client.leases.owned_count == 0
+    finally:
+        await node.close()
+
+
+async def test_an_array_the_library_converted_to_send_is_not_copied_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    numpy = pytest.importorskip("numpy")
+    node = await Node.start(server={"inline_tensor_limit": 1024})
+    try:
+        whole = numpy.array(counting((64, 64)).to_numpy())
+        strided = whole.T  # not contiguous: its conversion is a copy
+        copies: list[Tensor] = []
+        copy = Tensor.copy
+
+        def counted(self: Tensor) -> Tensor:
+            copies.append(self)
+            return copy(self)
+
+        monkeypatch.setattr(Tensor, "copy", counted)
+        node.model.weights = strided
+        handle = await node.remote.call_leased("current")
+        (lease,) = served(node.server)
+        assert copies == []
+        assert not numpy.may_share_memory(strided, numpy.asarray(lease.data))
+        whole[:] = -1.0
+        assert floats(await handle.get_region((0, 0), (1, 3))) == [0, 64, 128]
+        handle.release()
+        await eventually(lambda: node.server.leases.owned_count == 0, "the release")
+
+        # A contiguous array is not copied by its conversion, so it is copied once, here.
+        contiguous = numpy.array(counting((64, 64)).to_numpy())
+        node.model.weights = contiguous
+        handle = await node.remote.call_leased("current")
+        (lease,) = served(node.server)
+        assert len(copies) == 1
+        assert not numpy.may_share_memory(contiguous, numpy.asarray(lease.data))
+        handle.release()
+        await eventually(lambda: node.server.leases.owned_count == 0, "the release")
+    finally:
+        await node.close()
+
+
+def test_lease_copies_takes_the_three_values_and_the_boolean_of_the_first_previews() -> None:
+    assert EpConnection().lease_copies is LeaseCopies.RESULTS
+    assert EpConnection(lease_copies=True).lease_copies is LeaseCopies.ALL
+    assert EpConnection(lease_copies=False).lease_copies is LeaseCopies.NONE
+    assert EpConnection(lease_copies="results").lease_copies is LeaseCopies.RESULTS
+    assert EpConnection(lease_copies=LeaseCopies.NONE).lease_copies == "none"
+    connection = EpConnection()
+    connection.lease_copies = "all"
+    assert connection.lease_copies is LeaseCopies.ALL
+    with pytest.raises(ValueError, match='lease_copies is "none", "results" or "all", not some.'):
+        EpConnection(lease_copies="some")
+    with pytest.raises(ValueError, match='lease_copies is "none", "results" or "all", not 1.'):
+        connection.lease_copies = 1  # type: ignore[assignment]
 
 
 async def test_an_array_that_is_not_contiguous_is_converted_once_leased_or_inline(

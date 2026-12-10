@@ -84,7 +84,7 @@ def per_channel(rows: int, columns: int) -> QuantizedTensor:
     """Per-channel ``Int8`` values of shape ``[rows, columns]`` on axis 0, scale 1/(row+1)."""
     values = [(i % 251) - 125 for i in range(rows * columns)]
     return QuantizedTensor(
-        Axis=0,
+        Blocks=[1, 0],
         Scale=f32((rows,), [1 / (row + 1) for row in range(rows)]),
         Values=bits(t.i8, (rows, columns), values),
     )
@@ -141,8 +141,7 @@ class Quantizer(Resource):
         assert values is not None and scale is not None
         fp8 = values.element in (t.f8e4m3.identifier, t.f8e5m2.identifier)
         return QuantizedTensor(
-            Axis=record.Axis,
-            BlockSize=record.BlockSize,
+            Blocks=record.Blocks,
             Packing=record.Packing,
             Scale=Tensor.from_values(t.f32, scale.shape, [2 * v for v in scale.values()]),
             Values=(
@@ -292,7 +291,7 @@ async def test_an_fp8_tensor_property_and_a_quantized_tensor_property_are_read_b
 
         weights = node.remote.weights
         assert isinstance(weights, QuantizedTensor)
-        assert weights.Axis is None
+        assert weights.Blocks is None
         assert as_tensor(weights.Values).element == t.f8e4m3.identifier  # type: ignore[union-attr]
         assert bytes_of(weights.Values) == E4M3_VALUES
         assert floats_of(weights.Scale) == [0.5]
@@ -377,7 +376,7 @@ async def test_negates_fp8_values_and_doubles_the_scale_nan_and_minus_0_included
         assert as_tensor(result.Values).element == element.identifier  # type: ignore[union-attr]
         assert bytes_of(result.Values) == negated(values)
         assert floats_of(result.Scale) == [1.0]
-        assert result.Axis is None and result.ZeroPoint is None
+        assert result.Blocks is None and result.ZeroPoint is None
         # The node received the bits as they were sent.
         assert bytes_of(node.quantizer.received[0].Values) == values
         if element is t.f8e4m3:
@@ -399,7 +398,7 @@ async def test_per_channel_int8_values_above_the_inline_limit_are_leased_both_wa
         # Position 6, read by the node; position 8, read by the caller.
         assert reads_sent(node.server_socket) > 0
         assert reads_sent(node.client_socket) > 0
-        assert result.Axis == 0
+        assert result.Blocks == [1, 0]
         assert as_tensor(result.Values).element == t.i8.identifier  # type: ignore[union-attr]
         assert bytes_of(result.Values) == bytes_of(record.Values)
         assert floats_of(result.Scale) == [
@@ -715,7 +714,7 @@ async def test_an_argument_that_breaks_the_rules_is_answered_and_the_next_call_i
         error = await failure(node.remote.negate(unchecked(broken())))
         assert refusal(error) == refused(BROKEN)
         assert node.quantizer.received == []
-        assert (await node.remote.negate(per_channel(2, 3))).Axis == 0
+        assert (await node.remote.negate(per_channel(2, 3))).Blocks == [1, 0]
     finally:
         await node.close()
 
@@ -776,7 +775,9 @@ async def test_a_leased_reply_fails_from_its_heads_and_releases_its_leases_so_do
         await node.close()
 
 
-async def test_a_replys_heads_are_checked_first_then_the_record_then_the_result_load() -> None:
+async def test_a_replys_record_is_checked_from_its_heads_before_any_read_then_the_result_load() -> (
+    None
+):
     node = await Node.start(server_inline=1024)
     try:
         big = bits(t.i8, (4096,), [0] * 4096)
@@ -787,15 +788,17 @@ async def test_a_replys_heads_are_checked_first_then_the_record_then_the_result_
                 node.id, make, (), return_type=t.quantized_tensor, function_name="make"
             )
 
-        # A Scale head of another element than the declared Float32, in a record that also
-        # breaks a rule.
+        # `Scale` is declared `Dynamic`, so no declaration refuses its head: the record's own
+        # rule 3 does, from the head alone and before any read.
+        start = len(node.client_socket.sent)
         node.quantizer.result = unchecked(
-            QuantizedTensor(Scale=big, Values=bits(t.i8, (3,), [1, 2, 3]), Width=3)
+            QuantizedTensor(Scale=big, Values=bits(t.i8, (3,), [1, 2, 3]))
         )
         assert refusal(await failure(call())) == refused(
-            "Field `Scale` of return value of `make` is declared Tensor<Float32> and cannot hold "
-            "Tensor<Int8>[4096]."
+            "QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, "
+            "not Tensor<Int8>[4096]."
         )
+        assert reads_sent(node.client_socket, start) == 0
         await eventually(lambda: node.server.leases.owned_count == 0, "the release")
 
         # A record that breaks a rule, with a head above maximum_result_load.
@@ -853,7 +856,7 @@ async def test_a_property_modified_that_breaks_the_rules_is_dropped_and_nothing_
         # The next record that passes is applied.
         node.quantizer.weights = per_channel(2, 3)
         await eventually(lambda: len(changes) == 1, "the next record")
-        assert node.remote.weights.Axis == 0
+        assert node.remote.weights.Blocks == [1, 0]
     finally:
         await node.close()
 
@@ -868,7 +871,7 @@ async def test_an_event_that_breaks_the_rules_is_dropped() -> None:
         await eventually(lambda: len(occurrences) == 1, "the event")
         await asyncio.sleep(0.02)
         assert len(occurrences) == 1
-        assert occurrences[0].Axis == 0
+        assert occurrences[0].Blocks == [1, 0]
     finally:
         await node.close()
 
@@ -974,7 +977,7 @@ async def test_the_fixtures_leased_replies_are_handed_over_under_the_handle_api(
                     record = await future
                     assert isinstance(record, QuantizedTensor)
                     leased = {head["member"]: head for head in entry["heads"]}
-                    for member, field in enumerate(("Scale", "Values"), start=3):
+                    for member, field in enumerate(("Scale", "Values"), start=2):
                         value = getattr(record, field)
                         if member in leased:
                             assert isinstance(value, TensorLease)

@@ -36,10 +36,17 @@
   client with no warehouse serves the leases of its arguments.
 - **Settings**, keyword arguments and attributes of the connection: `maximum_argument_load`,
   `maximum_result_load` and `maximum_leased_bytes` (256 MiB each), `maximum_leases` (1024),
-  `lease_idle_timeout` (60 s), `maximum_pending_lease_reads` (64), `lease_copies` (False),
+  `lease_idle_timeout` (60 s), `maximum_pending_lease_reads` (64), `lease_copies` (`"results"`),
   `lease_read_window` (4) and `lease_stall_timeout` (30 s); `Warehouse.maximum_leased_bytes` (0)
   bounds the process. 0 is no bound, or never for a timeout. `inline_tensor_limit` is a setting of
   every connection; a server's value is the default of its connections, and a client sets its own.
+- **`lease_copies` has three values**, `"none"`, `"results"` (the default) and `"all"`, also
+  `esiur.net.LeaseCopies.NONE`, `RESULTS` and `ALL`. A leased result is copied when it is
+  registered, so a caller that loads it reads the elements it had when the function returned,
+  whatever the node writes to the tensor afterwards; a leased argument is served by reference
+  unless the value is `"all"`; and an array the library already converted or copied to send is
+  not copied twice. `"none"` serves everything by reference, as the earlier default did. The
+  boolean of the first previews is still taken: `True` is `"all"` and `False` is `"none"`.
 - **Events above the limits are refused on the sender.** An event argument the peer's limits
   refuse skips that connection, is reported to `on_event_refused` and counted in
   `refused_events`; the other subscribers receive it and the receiver no longer closes the
@@ -64,20 +71,30 @@
 - **The well-known record `Esiur.QuantizedTensor`.** TypeDef ids `0xFFFFFFFFFFFFFF00` to
   `0xFFFFFFFFFFFFFFFF` are reserved for definitions built into every library;
   `esiur.data.QuantizedTensor`, a dataclass, is `0xFFFFFFFFFFFFFF01`, a record of the quantized
-  values and their parameters with the fields `Axis`, `BlockSize`, `Packing`
-  (`QuantizedPacking.INT4`, ...), `Scale` (a `Float32` tensor), `Values`, `Width` and `ZeroPoint`,
-  named as on the wire. It covers per-tensor, per-axis and blocked quantization and 4-bit values
-  packed two to a byte. `t.quantized_tensor` declares a member of it. It is the first record this
+  values and their parameters with the fields `Blocks`, `Packing`
+  (`QuantizedPacking.INT4`, ...), `Scale`, `Values`, `Width` and `ZeroPoint`,
+  named as on the wire. `Blocks` is `None` or one block size per dimension of the values (0 for
+  a dimension one scale covers), so it covers per-tensor and per-axis quantization and blocks in
+  any number of dimensions, and 4-bit values packed two to a byte;
+  `QuantizedTensor.per_axis(rank, axis)` and `QuantizedTensor.blocked(rank, axis, block_size)`
+  make the list of the two common forms. `Scale` is a tensor of `Float16`, `BFloat16`, `Float32`
+  or `Float64` and keeps its type. (The fields `Axis` and `BlockSize` of the earlier previews
+  are gone, and the definition's signature changed with them.) `t.quantized_tensor` declares a member of it. It is the first record this
   library decodes from a .NET or esiur-ts peer: the definition is built in, so a connection with no
   registry composes, decodes and leases it. It is written as `LocalType64` with its integer fields
-  as `UInt8` and `UInt32`, is never fetched, and `TypeDefById` answers it with a fixed
+  as `UInt8`, `UInt32` and a `TypedList<UInt32>`, is never fetched, and `TypeDefById` answers it with a fixed
   `TypeDefInfo`. A definition a peer sends for an id in the range is refused, and so are
   `RemoteType64` with such an id and an id with no built-in definition. `register_record` and `add`
   refuse an id in the range and the name `Esiur.QuantizedTensor`.
-- **Rule 0 of `QuantizedTensor` validation.** `Axis`, `BlockSize`, `Packing` and `Width` are
-  judged by value before the other rules: any integer type in its declared range passes, and
-  anything else is refused with ``QuantizedTensor `Packing` must be an integer from 0 to 255, not
-  300.`` and the like. The fixture gains `quantizedFields` (9 entries, 1019 in all). A `None` `BlockSize`, `Packing` or `Width` is no longer taken as 0, and the composer writes a decoded field that is out of range as it was received instead of raising `OverflowError`.
+- **Rule 0 of `QuantizedTensor` validation.** `Packing`, `Width` and `Blocks` are judged before
+  the other rules, by the type they arrived as: any integer type in the declared range passes
+  (and any typed list of integers for `Blocks`), an integer out of range is refused with
+  ``QuantizedTensor `Packing` must be an integer from 0 to 255, not 300.``, and anything else,
+  a float from the wire whatever its value and a boolean included, with the same message
+  without its tail. A record built in code is judged by value: `4.0` is the integer 4 and a
+  `bool` never passes. A `None` `Packing` or `Width` is not taken as 0, and the composer writes a
+  decoded field that does not pass as it was received, so a relay forwards it unchanged. The
+  fixture has 1197 entries.
 - **Validation at the member boundary.** `validate()` checks the shapes and element types of the
   fields, never the elements, and raises `QuantizedTensorError` (a `TensorDeclarationError`) with
   the rule's message. It runs on a top-level record when a property is set, an event is emitted or
@@ -89,12 +106,16 @@
   `await QuantizedTensor.from_leased(record)` loads the `TensorLease` fields of a record taken under
   the handle API.
 - **PyTorch and ONNX conversions**, which import `torch` only when called and never import `onnx`:
-  `QuantizedTensor.from_torch(q, strict=False)` and `to_torch()` for per-tensor and per-channel
-  `qint8`, `quint8` and `qint32`; `from_float8(values, scale, axis=None, block_size=0)` and
-  `to_float8()` for FP8 values with a separate scale; `from_onnx(y, y_scale, y_zero_point=None,
-  axis=1, block_size=0, y_type=None)` and `onnx_parameters(scale_dtype=None)` for the
+  `QuantizedTensor.from_torch(q)` and `to_torch()` for per-tensor and per-channel
+  `qint8`, `quint8` and `qint32`; `from_float8(values, scale, axis=None, block_size=0,
+  blocks=None)` and `to_float8()` for FP8 values with a separate scale; `from_onnx(y, y_scale,
+  y_zero_point=None, axis=1, block_size=0, y_type=None)` and `onnx_parameters()` for the
   `QuantizeLinear` / `DequantizeLinear` parameters, 4-bit types included; and
   `quantize_linear(x, scale, ...)`, `QuantizeLinear` in NumPy with the division in binary64.
+  The scale keeps its type in every direction, so the `strict` parameter of `from_torch` and
+  the `scale_dtype` parameter of `onnx_parameters` are gone: a PyTorch scale stays the
+  `Float64` it is. `onnx_parameters()` and `to_torch()` refuse a record they cannot state, such
+  as blocks in two dimensions.
 - **Breaking for previews.** An earlier preview such as 0.2.0b1 rejects a tensor of `0x1A` or
   `0x1B` and cannot decode TypeDef `0xFFFFFFFFFFFFFF01`.
 - **Ragged tensors** (workstream C of `docs/ml-roadmap.md`; `docs/tensor-ragged.md` of
