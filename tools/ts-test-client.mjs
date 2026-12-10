@@ -23,7 +23,8 @@
 // and writes rows, calls with ragged values inline and leased, and has a ragged value as a region
 // refused (docs/tensor-ragged.md); it reports them under "ragged".
 // With {deadlines: true} it calls sys/waiter with deadlines, its own and ones that only the node
-// watches (docs/call-deadline.md), and reports the outcomes under "deadlines".
+// watches (docs/call-deadline.md), and reports the outcomes under "deadlines". With {cancel: true}
+// it cancels calls of sys/waiter (docs/call-deadline.md, "Cancel") and reports them under "cancel".
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -218,6 +219,38 @@ if (options.deadlines) {
   result.caller = await refused(() => wait(5000, 300));
   result.node = await refused(() => ask(5000, 300));
   result.passed = await refused(() => ask(5000, 0));
+  result.state = Array.from(await waiter.state());
+}
+// With {cancel: true} it cancels a call of sys/waiter that runs, with the signal of its options, and
+// sends TerminateExecution for one itself (docs/call-deadline.md, "Cancel"); it reports the outcomes
+// under "cancel".
+if (options.cancel) {
+  const waiter = await connection.get("sys/waiter");
+  const id = waiter.ResourceInstanceId;
+  const index = waiter.typeDef.getFunctionByName("wait").index;
+  const result = (out.cancel = {});
+  const [started] = await waiter.state();
+  const waitStarted = async (count) => {
+    for (let i = 0; i < 500 && (await waiter.state())[0] < count; i++) await sleep(10);
+  };
+  const controller = new AbortController();
+  const call = connection.invokeWith(id, index, [5000], { signal: controller.signal });
+  await waitStarted(started + 1);
+  const since = performance.now();
+  controller.abort();
+  result.caller = await refused(() => call);
+  result.callerMs = performance.now() - since;
+  // One with no cancel of its own, and the request sent here.
+  const { reply, callbackId } = connection.sendComposedRequest(
+    EpPacketRequest.InvokeFunction,
+    composeCallRequest([u32(id), u16(index)], [5000], { senderParity: 0 }).value,
+  );
+  await waitStarted(started + 2);
+  result.terminated = await refused(() => connection.sendRequest(EpPacketRequest.TerminateExecution, callbackId));
+  result.node = await refused(() => reply);
+  result.again = await refused(() => connection.sendRequest(EpPacketRequest.TerminateExecution, callbackId));
+  result.unknown = await refused(() => connection.sendRequest(EpPacketRequest.TerminateExecution, 99999));
+  await sleep(100);
   result.state = Array.from(await waiter.state());
 }
 if (options.calls) {

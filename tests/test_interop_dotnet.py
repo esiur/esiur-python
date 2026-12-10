@@ -1159,6 +1159,34 @@ async def test_a_python_client_calls_a_dotnet_node_with_deadlines(dotnet_node: s
         await counted(3, 2)
 
 
+async def test_a_python_client_cancels_a_call_of_a_dotnet_node(dotnet_node: str) -> None:
+    # docs/call-deadline.md, "Cancel": cancelling the task that awaits a call sends
+    # TerminateExecution, which the esiur-dotnet node honours by cancelling the function.
+    async with await EpConnection.connect(dotnet_node) as connection:
+        probe = await connection.get("sys/deadline")
+        started, cancelled = await probe.Started(), await probe.Cancelled()
+
+        async def counted(starts: int, cancels: int) -> None:
+            until = time.monotonic() + 3
+            expected = (started + starts, cancelled + cancels)
+            while (found := (await probe.Started(), await probe.Cancelled())) != expected:
+                assert time.monotonic() < until, f"{found}, not {expected}"
+                await asyncio.sleep(0.02)
+
+        async def slow() -> Any:
+            return await probe.Slow(5000)
+
+        task = asyncio.ensure_future(slow())
+        await counted(1, 0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Told well before its 5 s are up.
+        await counted(1, 1)
+        assert connection.is_connected
+        assert await probe.Slow(10) == 10
+
+
 class DeadlineNode(Resource):
     """What DeadlineClient.cs calls, but for its stream."""
 

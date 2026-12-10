@@ -80,7 +80,7 @@ from esiur.resource import (
 )
 from esiur.security.permissions import ActionType
 
-from .call_deadline import ServedDeadline, deadline_exceeded
+from .call_deadline import ServedDeadline
 from .call_leases import declared_at, lease_positions, place_of_head, replace_lease_refs
 from .leases import _MAXIMUM_LOADED_BYTES, LeaseAdmission, TensorLease, _current_task
 from .packets import (
@@ -185,7 +185,12 @@ class HostedSession:
             EpPacketRequest.GET_PROPERTY_REGION: self._get_property_region,
             EpPacketRequest.SUBSCRIBE: self._subscribe,
             EpPacketRequest.UNSUBSCRIBE: self._unsubscribe,
+            EpPacketRequest.TERMINATE_EXECUTION: self._terminate_execution,
         }
+        #: The calls this node serves that are in progress, by callback id: from when their
+        #: request is read until they are answered, or ended by their deadline or a cancel. What
+        #: a ``TerminateExecution`` cancels (docs/call-deadline.md, "Cancel").
+        self._served_calls: dict[int, ServedDeadline] = {}
         #: The requests that run a function, which may carry a deadline.
         self._call_handlers: dict[int, CallHandler] = {
             EpPacketRequest.INVOKE_FUNCTION: self._invoke,
@@ -203,9 +208,17 @@ class HostedSession:
         call = self._call_handlers.get(action)
         if call is not None:
             session = self.connection.leases.session_token
+            served = self._served_calls
+
+            def done() -> None:
+                if served.get(callback_id) is deadline:
+                    del served[callback_id]
+
+            # The call is in progress, and can be cancelled, until it is answered or ends.
             deadline = ServedDeadline(
-                lambda milliseconds: self._answer_deadline(session, callback_id, milliseconds)
+                lambda _, ending: self._answer_ending(session, callback_id, ending), done
             )
+            served[callback_id] = deadline
             return self._run_call(call, callback_id, tdu, deadline, session)
         handler = self._handlers.get(action)
         return None if handler is None else self._run(handler, callback_id, tdu)
@@ -230,14 +243,14 @@ class HostedSession:
         deadline: ServedDeadline,
         session: object,
     ) -> None:
-        """:meth:`_run` for a call, whose deadline cancels it: what it waits for, or the
-        function it runs."""
+        """:meth:`_run` for a call, whose deadline or ``TerminateExecution`` cancels it: what
+        it waits for, or the function it runs."""
         is_session = self.connection.leases.is_session
         task = asyncio.current_task()
 
         def stop() -> None:
             # A connection that closed has cancelled it. A call that finds its own deadline
-            # passed returns by itself.
+            # passed, or that was cancelled before it started, returns by itself.
             if task is not None and task is not _current_task() and is_session(session):
                 task.cancel()
 
@@ -245,9 +258,9 @@ class HostedSession:
         try:
             await handler(callback_id, tdu, deadline)
         except asyncio.CancelledError:
-            # By the close of the connection; by the deadline, which answered the call; or by
-            # something else, such as work the function shared with a call that was cancelled,
-            # and then the call is answered here, with a deadline or without.
+            # By the close of the connection; by the deadline or a cancel, which answered the
+            # call; or by something else, such as work the function shared with a call that was
+            # cancelled, and then the call is answered here, with a deadline or without.
             if not is_session(session):
                 raise
             if not deadline.check():
@@ -258,11 +271,11 @@ class HostedSession:
         finally:
             deadline.clear()
 
-    def _answer_deadline(self, session: object, callback_id: int, milliseconds: int) -> None:
+    def _answer_ending(self, session: object, callback_id: int, error: AsyncException) -> None:
+        """Answer a call its deadline or a cancel ended."""
         connection = self.connection
         if not connection.leases.is_session(session):
             return
-        error = deadline_exceeded(milliseconds)
         try:
             connection.send_error(error.type, callback_id, error.code, error.message)
         except Exception:
@@ -310,9 +323,19 @@ class HostedSession:
                 f"{type(error).__name__}: {error}",
             )
 
+    def answered(self, callback_id: int) -> None:
+        """An error was sent for ``callback_id``: a call of that id is answered, and can no
+        longer be cancelled."""
+        served = self._served_calls.get(callback_id)
+        if served is not None:
+            served.clear()
+
     def close(self) -> None:
         """The connection ended: stop watching every resource."""
         stops, self._attached = list(self._attached.values()), {}
+        # The calls of the closed session end as a close ends them (docs/call-deadline.md, "A
+        # closed connection"); a TerminateExecution of the next session does not reach them.
+        self._served_calls.clear()
         self._events.clear()
         self._unfit.clear()
         for stop in stops:
@@ -699,6 +722,24 @@ class HostedSession:
             raise _refuse(ExceptionCode.METHOD_NOT_FOUND)
         self._permit(None, ActionType.EXECUTE, function, ExceptionCode.INVOKE_DENIED)
         await self._serve_call(callback_id, function, None, call, session, deadline)
+
+    async def _terminate_execution(self, callback_id: int, tdu: ParsedTdu | None) -> None:
+        """``TerminateExecution``: cancel a call in progress (docs/call-deadline.md, "Cancel").
+        It ends as at its deadline, answered ``CANCELLED``: its argument reads stop, its task is
+        cancelled, and a result it gives later is dropped; a call that waits for admission or
+        loads never runs. Then the request itself is answered ``Completed``. A call that is not in
+        progress, or whose deadline is due, is answered ``NOT_ALLOWED``, and so is a request the
+        managers refuse, which leaves the call running. This library has no streams."""
+        target = self._integer(self._values(tdu, 1)[0], "callback id")
+        if target not in self._served_calls:
+            raise _refuse(ExceptionCode.NOT_ALLOWED)
+        self._permit(None, ActionType.TERMINATE_EXECUTION, None, ExceptionCode.NOT_ALLOWED)
+        # Answers the call CANCELLED and tells what works for it; false for a call that was
+        # answered meanwhile, or that its deadline ends first.
+        served = self._served_calls.get(target)
+        if served is None or not served.cancel():
+            raise _refuse(ExceptionCode.NOT_ALLOWED)
+        self.connection.send_reply(EpPacketReply.COMPLETED, callback_id)
 
     async def _serve_call(
         self,

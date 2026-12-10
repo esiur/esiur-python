@@ -210,6 +210,8 @@ class _CallState:
     deadline: _CallDeadline | None = None
     #: The handles of a ``Leased`` result the caller has not been given yet.
     result: list[TensorLease] = field(default_factory=list)
+    #: Whether the request was sent: a call cancelled before it tells the node nothing.
+    sent: bool = False
 
 
 class EpConnection:
@@ -872,8 +874,11 @@ class EpConnection:
         A ``Leased`` result is checked against ``return_type`` (``function_name`` names it in the
         message) and loaded, within ``maximum_result_load``; with ``leased`` the future resolves at
         once with handles in place of the leased tensors, and releasing them is the caller's
-        job. Cancelling the future gives the call up: its argument leases end with
-        ``LeaseEnded``, and a ``Leased`` reply that arrives later is released.
+        job. Cancelling the future, or the task that awaits it, gives the call up: its argument
+        leases end with ``LeaseEnded``, and a ``Leased`` reply that arrives later is released. A
+        call that was sent and has no ending reply yet is also cancelled at the node with
+        ``TerminateExecution`` (docs/call-deadline.md, "Cancel"), whose answer is not waited for;
+        the awaiting code sees ``asyncio.CancelledError``.
 
         ``deadline`` is the seconds the call may take, loading a leased result included
         (docs/call-deadline.md); a fraction of a millisecond is dropped. Then it fails here with
@@ -1073,6 +1078,7 @@ class EpConnection:
                 maximum_packet_size=self.remote_limit(EpAuthPacketHeader.MAXIMUM_PACKET_SIZE),
                 deadline=deadline.milliseconds if deadline is not None else None,
             )
+            state.sent = True
             self.send(EpPacket.compose_request(state.action, callback_id, composed.value))
         except Exception as error:
             self._fail_call(callback_id, pending, _composition_failure(error))
@@ -1174,9 +1180,32 @@ class EpConnection:
         """The caller gives a call up (docs/tensor-arguments.md, "Caller", step 3): cancelling
         its future while it is pending forgets it, so a late reply is one to an unknown id, and
         ends its argument leases with ``LeaseEnded``, so a node still loading them stops and
-        never runs the function."""
-        if pending.future.cancelled():
-            self._give_up_call(callback_id, pending)
+        never runs the function.
+
+        It is also how a call is cancelled (docs/call-deadline.md, "Cancel"): a call that was
+        sent and has no ending reply yet is ended at the node with ``TerminateExecution``, and
+        neither answer is waited for. A call cancelled before it is sent, while handles of
+        another connection load, or after its ending reply, while its result decodes or loads,
+        tells the node nothing."""
+        if not pending.future.cancelled():
+            return
+        unanswered = self._requests.get(callback_id) is pending
+        self._give_up_call(callback_id, pending)
+        state = pending.call
+        if unanswered and state is not None and state.sent and self.is_connected:
+            self._terminate_call(callback_id)
+
+    def _terminate_call(self, callback_id: int) -> None:
+        """Send ``TerminateExecution`` for a call this side gave up. Its answer is ignored:
+        ``NOT_ALLOWED`` from a node that cancels only streams, or none at a close."""
+        try:
+            terminated = self.send_request(
+                EpPacketRequest.TERMINATE_EXECUTION, UInt32(callback_id), resolve_resources=False
+            )
+        except Exception:
+            logger.debug("EP could not cancel a call", exc_info=True)
+            return
+        terminated.add_done_callback(lambda done: done.cancelled() or done.exception())
 
     def _give_up_call(self, callback_id: int, pending: _Pending) -> None:
         if self._requests.get(callback_id) is not pending:
@@ -1356,6 +1385,9 @@ class EpConnection:
     ) -> None:
         """Answer a request with an error: ``MANAGEMENT`` and ``EXCEPTION`` end it, ``WARNING``
         does not."""
+        if type != ErrorType.WARNING and self._hosted is not None:
+            # An error answers a call this node serves: it can no longer be cancelled.
+            self._hosted.answered(callback_id)
         action = {
             ErrorType.MANAGEMENT: EpPacketReply.PERMISSION_ERROR,
             ErrorType.EXCEPTION: EpPacketReply.EXECUTION_ERROR,

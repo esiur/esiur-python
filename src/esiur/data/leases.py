@@ -107,6 +107,9 @@ class LeaseErrors:
     #: The ``Deadline`` of a call request is no integer in its range (docs/call-deadline.md).
     DEADLINE = "The deadline must be an integer from 0 to 2147483647."
 
+    #: A call its caller cancelled (docs/call-deadline.md, "Cancel").
+    CANCELLED = "The call was cancelled."
+
     @staticmethod
     def deadline_exceeded(milliseconds: int) -> str:
         """A call whose deadline passed, by the ``Deadline`` its request carried."""

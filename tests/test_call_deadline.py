@@ -187,9 +187,13 @@ async def test_a_deadline_answers_once_by_the_clock_and_not_once_cleared(
 ) -> None:
     now = [100.0]
     monkeypatch.setattr(module, "monotonic_now", lambda: now[0])
-    answers: list[int] = []
+    answers: list[int | None] = []
     told: list[str] = []
-    deadline = ServedDeadline(answers.append)
+
+    def answer(milliseconds: int | None, ending: AsyncException) -> None:
+        answers.append(milliseconds)
+
+    deadline = ServedDeadline(answer)
     assert not deadline.is_set and not deadline.check()
     now[0] = 100.2  # what passed since the request arrived counts
     deadline.start(250)
@@ -202,14 +206,14 @@ async def test_a_deadline_answers_once_by_the_clock_and_not_once_cleared(
     deadline.when_passed(lambda: told.append("after"))
     assert answers == [250] and told == ["before", "after"]
 
-    cleared = ServedDeadline(answers.append)
+    cleared = ServedDeadline(answer)
     cleared.start(250)
     cleared.clear()
     now[0] = 200.0
     assert not cleared.check()
 
     # 0 has passed as it arrives.
-    ServedDeadline(answers.append).start(0)
+    ServedDeadline(answer).start(0)
     assert answers == [250, 0]
 
 

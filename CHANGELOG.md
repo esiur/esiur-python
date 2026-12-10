@@ -183,6 +183,21 @@
   the error, cancels an `async` function (which sees `asyncio.CancelledError`) and drops a late
   result, with no lease. A plain function blocks the event loop and runs to its end. There is no
   default, and a call without a deadline has the bytes it had.
+- **Cancelling a call** (`docs/call-deadline.md` of esiur-ts, "Cancel"; item 2 of
+  `docs/review-follow-ups.md`). No new request: a node now answers `TerminateExecution` (0x1D),
+  which it answered `NOT_IMPLEMENTED` before, for any call in progress on the connection, from when
+  its request is read until it is answered. The managers are asked for
+  `ActionType.TERMINATE_EXECUTION` first; a refusal answers `NOT_ALLOWED` and the call goes on.
+  Otherwise the call ends as at its deadline, with the new exception code `CANCELLED` (51, "The
+  call was cancelled."): it is answered, its argument reads stop, its task is cancelled (an
+  `async` function sees `asyncio.CancelledError`), a later result is dropped with no lease, and a
+  call that waits for admission or loads its arguments never runs and gives back its place. Then
+  the request is answered `Completed`. A callback id with no call in progress, or one whose
+  deadline is due, is answered `NOT_ALLOWED`. At the caller, cancelling the task that awaits a
+  call, or its future (`asyncio.wait_for` and `asyncio.timeout` do), gives the call up as before
+  (its argument leases end with `LeaseEnded`) and, when the request was sent and has no ending
+  reply yet, sends `TerminateExecution` for it; neither answer is waited for. The awaiting code
+  sees `asyncio.CancelledError`, not `CANCELLED`.
 - **A `QuantizedTensor` inside another value is checked on receipt** (`docs/review-follow-ups.md`
   of esiur-ts, the follow-ups of 2026-12-10), breaking for earlier 4.0 previews, which accepted
   it. A record in a list, a map value, a tuple or a field of another record, at any depth, is
